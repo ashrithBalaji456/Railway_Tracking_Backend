@@ -11,6 +11,14 @@ public interface RailwayDataProvider {
     default List<TrainDto> getCompressedTrainsLookup() {
         return List.of();
     }
+
+    default java.util.Map<String, Integer> getSuburbanCities() {
+        return java.util.Map.of();
+    }
+
+    default java.util.Map<String, String> getLocalTrainsByCity(String city) {
+        return java.util.Map.of();
+    }
     
     TrainDto getTrainDetails(String trainNumber);
     

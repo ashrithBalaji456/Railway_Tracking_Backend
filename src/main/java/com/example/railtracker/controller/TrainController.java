@@ -1,6 +1,7 @@
 package com.example.railtracker.controller;
 
 import com.example.railtracker.dto.*;
+import com.example.railtracker.service.SuburbanTrainService;
 import com.example.railtracker.service.TrainCatalogSyncService;
 import com.example.railtracker.service.TrainService;
 import com.example.railtracker.config.DataInitializer;
@@ -21,6 +22,17 @@ public class TrainController {
     private final DataInitializer dataInitializer;
     private final com.example.railtracker.service.BrevoEmailService brevoEmailService;
     private final TrainCatalogSyncService trainCatalogSyncService;
+    private final SuburbanTrainService suburbanTrainService;
+
+    public TrainController(
+            TrainService trainService,
+            TrainRepository trainRepository,
+            StationRepository stationRepository,
+            DataInitializer dataInitializer,
+            com.example.railtracker.service.BrevoEmailService brevoEmailService,
+            TrainCatalogSyncService trainCatalogSyncService) {
+        this(trainService, trainRepository, stationRepository, dataInitializer, brevoEmailService, trainCatalogSyncService, null);
+    }
 
     @org.springframework.beans.factory.annotation.Autowired
     public TrainController(
@@ -29,13 +41,15 @@ public class TrainController {
             StationRepository stationRepository,
             @org.springframework.beans.factory.annotation.Autowired(required = false) DataInitializer dataInitializer,
             com.example.railtracker.service.BrevoEmailService brevoEmailService,
-            @org.springframework.beans.factory.annotation.Autowired(required = false) TrainCatalogSyncService trainCatalogSyncService) {
+            @org.springframework.beans.factory.annotation.Autowired(required = false) TrainCatalogSyncService trainCatalogSyncService,
+            @org.springframework.beans.factory.annotation.Autowired(required = false) SuburbanTrainService suburbanTrainService) {
         this.trainService = trainService;
         this.trainRepository = trainRepository;
         this.stationRepository = stationRepository;
         this.dataInitializer = dataInitializer;
         this.brevoEmailService = brevoEmailService;
         this.trainCatalogSyncService = trainCatalogSyncService;
+        this.suburbanTrainService = suburbanTrainService;
     }
 
     @GetMapping("/count")
@@ -89,6 +103,46 @@ public class TrainController {
                 ? trainCatalogSyncService.getSyncStatus()
                 : Map.of("status", "UNAVAILABLE");
         return ResponseEntity.ok(ApiResponse.success("Train catalog sync status retrieved successfully", status));
+    }
+
+    @GetMapping("/local/cities")
+    public ResponseEntity<ApiResponse<List<SuburbanDtos.SuburbanCityDto>>> getLocalTrainCities() {
+        List<SuburbanDtos.SuburbanCityDto> cities = suburbanTrainService != null
+                ? suburbanTrainService.getSupportedCities()
+                : List.of();
+        return ResponseEntity.ok(ApiResponse.success("Suburban rail cities retrieved successfully", cities));
+    }
+
+    @GetMapping("/local")
+    public ResponseEntity<ApiResponse<SuburbanDtos.SuburbanTrainsResponseDto>> getLocalTrainsByCity(
+            @RequestParam(value = "city", defaultValue = "Hyderabad") String city,
+            @RequestParam(value = "q", required = false) String query,
+            @RequestParam(value = "limit", required = false) Integer limit) {
+        SuburbanDtos.SuburbanTrainsResponseDto data = suburbanTrainService != null
+                ? suburbanTrainService.getLocalTrains(city, query, limit)
+                : new SuburbanDtos.SuburbanTrainsResponseDto(city, "Suburban Local Network", 0, 0, true, System.currentTimeMillis(), List.of());
+        return ResponseEntity.ok(ApiResponse.success("Local suburban trains retrieved successfully", data));
+    }
+
+    @GetMapping("/local/station")
+    public ResponseEntity<ApiResponse<SuburbanDtos.SuburbanTrainsResponseDto>> getLocalTrainsByAnyStation(
+            @RequestParam("stationCode") String stationCode,
+            @RequestParam(value = "q", required = false) String query,
+            @RequestParam(value = "limit", required = false) Integer limit) {
+        SuburbanDtos.SuburbanTrainsResponseDto data = suburbanTrainService != null
+                ? suburbanTrainService.getLocalTrainsForAnyStation(stationCode, query, limit)
+                : new SuburbanDtos.SuburbanTrainsResponseDto(stationCode, "All India Local Trains", 0, 0, true, System.currentTimeMillis(), List.of());
+        return ResponseEntity.ok(ApiResponse.success("Station local & MEMU trains retrieved successfully", data));
+    }
+
+    @GetMapping("/local/search")
+    public ResponseEntity<ApiResponse<SuburbanDtos.SuburbanTrainsResponseDto>> searchPanIndiaLocalTrains(
+            @RequestParam("q") String query,
+            @RequestParam(value = "limit", required = false) Integer limit) {
+        SuburbanDtos.SuburbanTrainsResponseDto data = suburbanTrainService != null
+                ? suburbanTrainService.searchPanIndiaCatalogLocalTrains(query, limit)
+                : new SuburbanDtos.SuburbanTrainsResponseDto("India", "All India Local Catalog", 0, 0, true, System.currentTimeMillis(), List.of());
+        return ResponseEntity.ok(ApiResponse.success("Pan-India local trains search completed", data));
     }
 
     @GetMapping("/between")
