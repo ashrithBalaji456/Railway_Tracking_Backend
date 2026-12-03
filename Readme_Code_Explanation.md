@@ -3456,7 +3456,7 @@ Because RailRadar's public API has no pan-India bounding-box live stream, `Radar
    - Executes **at most 1 call** to `stationService.getStationLiveBoard(focalCode, 2, "ALL")` only when `focalCode` is uncached or expired, while zero-cost merging pins from any *already-cached* hubs inside the current viewport (capped at 80 pins).
 4. **Local Vector & Corridor Offset Computation:**
    - `computeCorridorBearing(...)` derives directional heading degrees (`0–360°`) from source/destination/hub coordinates.
-   - `estimatePositionAlongCorridor(...)` positions trains upstream (`UPCOMING`), near-platform (`AT_STATION` / `ARRIVED`), or downstream (`DEPARTED`) using `StationBoardTrainDto.currentStatus()` with subtle deterministic lateral spread so parallel trains remain clickable.
+   - `estimatePositionAlongCorridor(...)` positions trains upstream (`10–54 km`), near-platform (`2–7.6 km`), or downstream (`10–47 km`) along their corridor bearing with ±14° lane fan dispersion using `StationBoardTrainDto.currentStatus()` so directional arrows spread clearly around busy hubs without clustering.
 - Verified by `RadarServiceQuotaTest` (`times(1)` invocation enforcement across viewport pans).
 
 ---
