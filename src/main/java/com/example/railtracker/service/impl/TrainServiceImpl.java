@@ -413,6 +413,11 @@ public class TrainServiceImpl implements TrainService {
     }
 
     @Override
+    @Cacheable(
+            value = "train:details",
+            key = "#trainNumber + '_' + (#journeyDate != null && !#journeyDate.isBlank() ? #journeyDate.trim() : 'default')",
+            unless = "#result == null"
+    )
     public TrainDto getTrainDetails(String trainNumber, String journeyDate) {
         if (journeyDate == null || journeyDate.isBlank()) {
             return getTrainDetails(trainNumber);
@@ -455,6 +460,11 @@ public class TrainServiceImpl implements TrainService {
     }
 
     @Override
+    @Cacheable(
+            value = "train:route",
+            key = "#trainNumber + '_' + (#journeyDate != null && !#journeyDate.isBlank() ? #journeyDate.trim() : 'default')",
+            unless = "#result == null"
+    )
     public TrainRouteDto getTrainRoute(String trainNumber, String journeyDate) {
         if (journeyDate == null || journeyDate.isBlank()) {
             return getTrainRoute(trainNumber);

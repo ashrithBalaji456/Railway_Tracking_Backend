@@ -477,7 +477,11 @@ cp .env.example .env     # then edit values
 | Frontend | Vercel | https://railway-tracking-frontend.vercel.app/ |
 | Backend | Render (most likely) | wording in `.env.example` |
 | Database | Managed PostgreSQL | `.env.example` |
-| Cache | Managed Redis (optional) | `.env.example` |
+| Cache | Managed Redis + automatic in-memory TTL fallback (`CacheConfig`) | `.env.example`, `CacheConfig.java` |
+
+Backend quota protection highlights:
+- `CacheConfig` (`FallbackResilientCacheManager` / `ResilientTtlCache`): preserves `2m` `/live`, `12h` `/details`, `1h` `/route`, and `6h` `/delay` TTL caches automatically in RAM when Redis is offline (`app.cache.in-memory-fallback=true`).
+- `RailRadarDataProvider.fetchRawTrainCached()` + `TrainServiceImpl`: caches `journeyDate` `/details` & `/route` calls and deduplicates consecutive `/details` → `/route` fetches down to 1 external RailRadar request.
 
 Set every variable from the table above in your host's dashboard. Make sure `FRONTEND_URL` includes the exact Vercel URL so CORS allows the browser.
 

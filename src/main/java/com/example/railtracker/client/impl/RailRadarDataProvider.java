@@ -11,16 +11,40 @@ import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.format.DateTimeFormatter;
 import java.util.List;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Collectors;
 
 @Service
 public class RailRadarDataProvider implements RailwayDataProvider {
 
     private static final org.slf4j.Logger logger = org.slf4j.LoggerFactory.getLogger(RailRadarDataProvider.class);
+    private static final long RAW_DETAILS_CACHE_TTL_MS = 5 * 60 * 1000L;
     private final RailRadarClient client;
+    private final ConcurrentHashMap<String, CachedRawTrain> rawTrainCache = new ConcurrentHashMap<>();
+
+    private record CachedRawTrain(RailRadarTrain train, long fetchedAtMs) {}
 
     public RailRadarDataProvider(RailRadarClient client) {
         this.client = client;
+    }
+
+    private RailRadarTrain fetchRawTrainCached(String trainNumber, String journeyDate) {
+        String key = (trainNumber != null ? trainNumber.trim() : "") + "_" + (journeyDate != null && !journeyDate.isBlank() ? journeyDate.trim() : "default");
+        CachedRawTrain existing = rawTrainCache.get(key);
+        long now = System.currentTimeMillis();
+        if (existing != null && (now - existing.fetchedAtMs()) < RAW_DETAILS_CACHE_TTL_MS) {
+            return existing.train();
+        }
+        RailRadarTrain fetched = (journeyDate != null && !journeyDate.isBlank())
+                ? client.getTrainDetails(trainNumber, journeyDate)
+                : client.getTrainDetails(trainNumber);
+        if (fetched != null) {
+            if (rawTrainCache.size() > 300) {
+                rawTrainCache.entrySet().removeIf(e -> (now - e.getValue().fetchedAtMs()) >= RAW_DETAILS_CACHE_TTL_MS);
+            }
+            rawTrainCache.put(key, new CachedRawTrain(fetched, now));
+        }
+        return fetched;
     }
 
     private LocalTime parseTime(String timeStr) {
@@ -164,7 +188,7 @@ public class RailRadarDataProvider implements RailwayDataProvider {
             return getTrainDetails(trainNumber);
         }
         try {
-            RailRadarTrain t = client.getTrainDetails(trainNumber, journeyDate);
+            RailRadarTrain t = fetchRawTrainCached(trainNumber, journeyDate);
             if (t == null || t.trainNumber() == null || t.trainName() == null || t.trainName().isBlank()) {
                 throw new ResourceNotFoundException("RailRadar did not return train details for " + trainNumber + " on date " + journeyDate);
             }
@@ -190,7 +214,7 @@ public class RailRadarDataProvider implements RailwayDataProvider {
     @Override
     public TrainDto getTrainDetails(String trainNumber) {
         try {
-            RailRadarTrain t = client.getTrainDetails(trainNumber);
+            RailRadarTrain t = fetchRawTrainCached(trainNumber, null);
             if (t == null || t.trainNumber() == null || t.trainName() == null || t.trainName().isBlank()) {
                 throw new ResourceNotFoundException("RailRadar did not return train details for " + trainNumber);
             }
@@ -242,7 +266,7 @@ public class RailRadarDataProvider implements RailwayDataProvider {
         try {
             RailRadarTrain trainDetails = null;
             try {
-                trainDetails = client.getTrainDetails(trainNumber, journeyDate);
+                trainDetails = fetchRawTrainCached(trainNumber, journeyDate);
                 if (trainDetails != null && trainDetails.stations() != null && !trainDetails.stations().isEmpty()) {
                     return buildRouteFromDetails(trainNumber, trainDetails);
                 }
@@ -340,7 +364,7 @@ public class RailRadarDataProvider implements RailwayDataProvider {
         try {
             RailRadarTrain trainDetails = null;
             try {
-                trainDetails = client.getTrainDetails(trainNumber);
+                trainDetails = fetchRawTrainCached(trainNumber, null);
                 if (trainDetails != null && trainDetails.stations() != null && !trainDetails.stations().isEmpty()) {
                     return buildRouteFromDetails(trainNumber, trainDetails);
                 }

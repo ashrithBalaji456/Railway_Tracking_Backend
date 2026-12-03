@@ -3476,5 +3476,18 @@ Because RailRadar's public API has no pan-India bounding-box live stream, `Radar
 4. `GET /api/v1/trains/local/search?q=...` — Queries only PostgreSQL `TrainRepository` filtered by `isLocalOrCommuterTrain(...)` (**0 external API calls**).
 - Verified by `SuburbanTrainServiceQuotaTest`.
 
+---
+
+## 26. Quota-Saving Caching Fallback & Route Deduplication (`CacheConfig`, `RailRadarDataProvider`, `TrainServiceImpl`)
+
+### 26.1. Redis + Bounded In-Memory TTL Fallback (`CacheConfig.java`)
+- `CacheConfig.cacheManager()` wraps `RedisCacheManager` inside `FallbackResilientCacheManager` / `ResilientTtlCache` (`MAX_ENTRIES = 1000`, `60s` Redis circuit cooldown).
+- Whenever Redis is unconfigured or offline (controlled by `${app.cache.in-memory-fallback:true}`, set to `false` in `application-test.yml`), `@Cacheable` tiers (`train:live` 2m, `train:details` 12h, `train:route` 1h, `train:delay` 6h, `train:fare` 24h) automatically cache in bounded memory instead of falling through directly to RailRadar.
+
+### 26.2. Raw Train Deduplication & `journeyDate` Caching (`RailRadarDataProvider.java`, `TrainServiceImpl.java`)
+- `RailRadarDataProvider.fetchRawTrainCached(trainNumber, journeyDate)` shares a 5-minute in-memory `RailRadarTrain` snapshot between `getTrainDetails()` and `getTrainRoute()`, preventing duplicate `GET /v1/trains/{trainNumber}` upstream calls when both endpoints are requested together.
+- `TrainServiceImpl.getTrainDetails(trainNumber, journeyDate)` and `getTrainRoute(trainNumber, journeyDate)` are annotated with `@Cacheable` (`train:details` / `train:route`).
+- Verified by `QuotaCachingOptimizationTest`.
+
 
 
