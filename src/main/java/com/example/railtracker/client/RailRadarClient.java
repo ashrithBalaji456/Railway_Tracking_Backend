@@ -21,6 +21,7 @@ import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import com.example.railtracker.dto.LiveStationBoardResponse;
 import com.example.railtracker.dto.StationPassType;
 import com.example.railtracker.dto.StationTrainLiveStatus;
@@ -234,6 +235,91 @@ public class RailRadarClient {
             list.add(new RailRadarCompressedTrain(num, name, src, dst));
         }
         return list;
+    }
+
+    /**
+     * Fetches supported suburban rail cities & train counts via GET /v1/lookup/trains/local/cities.
+     */
+    public Map<String, Integer> getSuburbanCities() {
+        JsonNode responseNode = executeGet("/lookup/trains/local/cities");
+        JsonNode dataNode = dataNode(responseNode);
+        Map<String, Integer> result = new LinkedHashMap<>();
+        if (dataNode == null || dataNode.isNull()) {
+            return result;
+        }
+        if (dataNode.isObject()) {
+            JsonNode citiesNode = dataNode.has("cities") ? dataNode.get("cities") : dataNode;
+            if (citiesNode.isArray()) {
+                for (JsonNode entry : citiesNode) {
+                    if (entry.isTextual()) {
+                        result.put(entry.asText(), 0);
+                    } else {
+                        String name = text(entry, "city", "name");
+                        int count = entry.has("count") ? entry.get("count").asInt(0)
+                                : entry.has("trainCount") ? entry.get("trainCount").asInt(0) : 0;
+                        if (name != null && !name.isBlank()) {
+                            result.put(name.trim(), count);
+                        }
+                    }
+                }
+            } else if (citiesNode.isObject()) {
+                citiesNode.fields().forEachRemaining(e -> {
+                    int count = e.getValue().isNumber() ? e.getValue().asInt(0)
+                            : e.getValue().has("count") ? e.getValue().get("count").asInt(0) : 0;
+                    result.put(e.getKey().trim(), count);
+                });
+            }
+        } else if (dataNode.isArray()) {
+            for (JsonNode entry : dataNode) {
+                if (entry.isTextual()) {
+                    result.put(entry.asText(), 0);
+                } else {
+                    String name = text(entry, "city", "name");
+                    int count = entry.has("count") ? entry.get("count").asInt(0)
+                            : entry.has("trainCount") ? entry.get("trainCount").asInt(0) : 0;
+                    if (name != null && !name.isBlank()) {
+                        result.put(name.trim(), count);
+                    }
+                }
+            }
+        }
+        return result;
+    }
+
+    /**
+     * Fetches suburban/local train numbers & names for a city via GET /v1/lookup/trains/local?city={city}.
+     */
+    public Map<String, String> getLocalTrainsByCity(String city) {
+        if (city == null || city.isBlank()) {
+            return Map.of();
+        }
+        JsonNode responseNode = executeGet("/lookup/trains/local?city=" + encode(city.trim()));
+        JsonNode dataNode = dataNode(responseNode);
+        Map<String, String> result = new LinkedHashMap<>();
+        if (dataNode == null || dataNode.isNull()) {
+            return result;
+        }
+        JsonNode mapNode = dataNode.has("trains") && dataNode.get("trains").isObject()
+                ? dataNode.get("trains")
+                : dataNode;
+        if (mapNode.isObject()) {
+            mapNode.fields().forEachRemaining(e -> {
+                String num = e.getKey() != null ? e.getKey().trim() : "";
+                String name = e.getValue() != null ? e.getValue().asText("").trim() : "";
+                if (!num.isEmpty()) {
+                    result.put(num, name.isEmpty() ? ("Local " + num) : name);
+                }
+            });
+        } else if (dataNode.isArray()) {
+            for (JsonNode item : dataNode) {
+                String num = text(item, "trainNumber", "number");
+                String name = text(item, "trainName", "name");
+                if (num != null && !num.isBlank()) {
+                    result.put(num.trim(), name != null && !name.isBlank() ? name.trim() : "Local " + num.trim());
+                }
+            }
+        }
+        return result;
     }
 
     private List<RailRadarTrain> mapTrainLookup(JsonNode responseNode, String query) {

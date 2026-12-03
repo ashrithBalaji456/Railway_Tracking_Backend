@@ -124,6 +124,7 @@ This document is engineered for software engineers, systems architects, students
 22. [🏙️ Multi-Station Corridor Clusters & Dynamic Nearby Discovery Engine](#22-multi-station-corridor-clusters--dynamic-nearby-discovery-engine)
 23. [🔄 Scheduled 24-Hour Compressed Train Catalog Sync & Live Registry Fallback](#23-scheduled-24-hour-compressed-train-catalog-sync--live-registry-fallback)
 24. [📡 Quota-Safe Regional Live Radar Engine (`RadarService` & `/api/v1/stations/radar`)](#24-quota-safe-regional-live-radar-engine-radarservice--apiv1stationsradar)
+25. [🚊 Pan-India Suburban, MEMU/DEMU & Local Train Discovery (`SuburbanTrainService`)](#25-pan-india-suburban-memudemu--local-train-discovery-suburbantrainservice)
 
 ## 1. High-Level Architecture & Request Flow
 
@@ -3457,5 +3458,23 @@ Because RailRadar's public API has no pan-India bounding-box live stream, `Radar
    - `computeCorridorBearing(...)` derives directional heading degrees (`0–360°`) from source/destination/hub coordinates.
    - `estimatePositionAlongCorridor(...)` positions trains upstream (`UPCOMING`), near-platform (`AT_STATION` / `ARRIVED`), or downstream (`DEPARTED`) using `StationBoardTrainDto.currentStatus()` with subtle deterministic lateral spread so parallel trains remain clickable.
 - Verified by `RadarServiceQuotaTest` (`times(1)` invocation enforcement across viewport pans).
+
+---
+
+## 25. Pan-India Suburban, MEMU/DEMU & Local Train Discovery (`SuburbanTrainService`)
+
+### 25.1. Provider Integration (`RailRadarClient` & `RailRadarDataProvider`)
+- `getSuburbanCities()` calls `GET /v1/lookup/trains/local/cities` to retrieve active train counts for **Mumbai, Kolkata, Chennai, and Hyderabad (MMTS)**.
+- `getLocalTrainsByCity(city)` calls `GET /v1/lookup/trains/local?city={city}` to retrieve city-level local train dictionaries.
+
+### 25.2. Four Quota-Safe Endpoints (`TrainController` + `SuburbanTrainService` + `SuburbanDtos`)
+1. `GET /api/v1/trains/local/cities` — Cached for **24 hours** (at most 1 upstream call per day) with static fallback if upstream is unavailable.
+2. `GET /api/v1/trains/local?city=...&q=...&limit=...` — Enforces a **24-hour per-city memory cache** (`CACHE_TTL_MS = 24 * 60 * 60 * 1000L`) and **5-minute error cooldown**; all search/filtering inside the UI runs against cached data with 0 extra API calls.
+3. `GET /api/v1/trains/local/station?stationCode=...&q=...` — **On-demand pan-India discovery** across all 10,794 Indian Railways stations:
+   - Lazily wraps `stationService.getStationTrains(code, "ALL", false)` inside a **24-hour per-station memory cache** (`stationLocalCache`) so opening a station uses at most 1 RailRadar call per day (or 0 if already warm in Redis `station:trains`), supplemented from local `TrainRepository`.
+   - Filters strictly to commuter/local services via `isLocalOrCommuterTrain(...)` (`MEMU`, `DEMU`, `EMU`, `MMTS`, `Suburban`, `Local`, `Passenger`, and `4xxxx`/`5xxxx`/`6xxxx`/`7xxxx`/`9xxxx` series).
+4. `GET /api/v1/trains/local/search?q=...` — Queries only PostgreSQL `TrainRepository` filtered by `isLocalOrCommuterTrain(...)` (**0 external API calls**).
+- Verified by `SuburbanTrainServiceQuotaTest`.
+
 
 

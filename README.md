@@ -441,6 +441,10 @@ cp .env.example .env     # then edit values
 | **Trains** | `GET` | `/api/v1/trains` | ❌ | Search trains by name or number |
 | **Trains** | `GET` | `/api/v1/trains/catalog` | ❌ | Retrieve compact synchronized train catalog string |
 | **Trains** | `GET` | `/api/v1/trains/sync-status` | ❌ | Check 24-hour compressed train catalog sync status |
+| **Trains** | `GET` | `/api/v1/trains/local/cities` | ❌ | List suburban rail cities & active train counts (24h cached) |
+| **Trains** | `GET` | `/api/v1/trains/local` | ❌ | Search Mumbai/Kolkata/Chennai/Hyderabad suburban locals (24h cached) |
+| **Trains** | `GET` | `/api/v1/trains/local/station` | ❌ | On-demand 24h-cached Local/MEMU/DEMU/Passenger trains for any Indian station |
+| **Trains** | `GET` | `/api/v1/trains/local/search` | ❌ | Search MEMU/DEMU/EMU/Passenger trains across local catalog (0 API calls) |
 | **Trains** | `GET` | `/api/v1/trains/{trainNumber}` | ❌ | Full train schedule & metadata |
 | **Trains** | `GET` | `/api/v1/trains/{trainNumber}/live` | ❌ | Real-time GPS location, run status & delay |
 | **Trains** | `GET` | `/api/v1/trains/{trainNumber}/route` | ❌ | Station-by-station route schedule |

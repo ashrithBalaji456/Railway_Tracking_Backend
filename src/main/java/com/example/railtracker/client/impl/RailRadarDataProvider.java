@@ -138,6 +138,26 @@ public class RailRadarDataProvider implements RailwayDataProvider {
             return List.of();
         }
     }
+
+    @Override
+    public java.util.Map<String, Integer> getSuburbanCities() {
+        try {
+            return client.getSuburbanCities();
+        } catch (Exception e) {
+            logger.warn("Failed to fetch suburban cities from RailRadar: {}", e.getMessage());
+            return java.util.Map.of();
+        }
+    }
+
+    @Override
+    public java.util.Map<String, String> getLocalTrainsByCity(String city) {
+        try {
+            return client.getLocalTrainsByCity(city);
+        } catch (Exception e) {
+            logger.warn("Failed to fetch local trains for city '{}' from RailRadar: {}", city, e.getMessage());
+            return java.util.Map.of();
+        }
+    }
     @Override
     public TrainDto getTrainDetails(String trainNumber, String journeyDate) {
         if (journeyDate == null || journeyDate.isBlank()) {
