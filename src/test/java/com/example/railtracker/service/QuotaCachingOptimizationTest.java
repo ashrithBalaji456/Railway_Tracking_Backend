@@ -43,6 +43,34 @@ class QuotaCachingOptimizationTest {
     }
 
     @Test
+    void railRadarProviderCoalescesConcurrentDetailsAndRouteCalls() throws Exception {
+        RailRadarClient client = mock(RailRadarClient.class);
+        RailRadarClient.RailRadarStationInfo st1 = new RailRadarClient.RailRadarStationInfo("SC", "Secunderabad", 17.43, 78.50);
+        RailRadarClient.RailRadarStationInfo st2 = new RailRadarClient.RailRadarStationInfo("MCI", "Mancherial", 18.86, 79.46);
+        List<RailRadarClient.RailRadarTrainStation> stops = List.of(
+                new RailRadarClient.RailRadarTrainStation(1, st1, true, null, "18:00", 0, 0, 0.0, 70.0),
+                new RailRadarClient.RailRadarTrainStation(2, st2, true, "21:30", "21:32", 0, 0, 240.0, 0.0)
+        );
+        RailRadarTrain mockTrain = new RailRadarTrain(
+                "12951", "Rajdhani", "Rajdhani", "RAJDHANI",
+                "MMCT", "NDLS", 1386, 940, "Daily", true, "ENG-H1", stops
+        );
+        when(client.getTrainDetails("12951")).thenAnswer(inv -> {
+            Thread.sleep(150);
+            return mockTrain;
+        });
+
+        RailRadarDataProvider provider = new RailRadarDataProvider(client);
+        var exec = java.util.concurrent.Executors.newFixedThreadPool(2);
+        var f1 = exec.submit(() -> provider.getTrainDetails("12951"));
+        var f2 = exec.submit(() -> provider.getTrainRoute("12951"));
+        assertNotNull(f1.get());
+        assertEquals(2, f2.get().stations().size());
+        exec.shutdown();
+        verify(client, times(1)).getTrainDetails("12951");
+    }
+
+    @Test
     void resilientTtlCacheStoresAndExpiresLocallyWhenRedisUnavailable() throws Exception {
         Class<?> cacheClass = Class.forName("com.example.railtracker.config.CacheConfig$ResilientTtlCache");
         Constructor<?> ctor = cacheClass.getDeclaredConstructor(

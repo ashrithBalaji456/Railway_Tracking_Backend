@@ -11,6 +11,9 @@ import com.example.railtracker.repository.TrainRepository;
 import com.example.railtracker.repository.TrainStationRepository;
 import com.example.railtracker.service.TrainService;
 import com.example.railtracker.util.TrainCategoryHelper;
+import jakarta.persistence.EntityManager;
+import jakarta.persistence.PersistenceContext;
+import jakarta.persistence.Query;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -32,6 +35,9 @@ public class TrainServiceImpl implements TrainService {
     private final TrainStationRepository trainStationRepository;
     private final RailwayDataProvider railwayDataProvider;
     private final CacheManager cacheManager;
+
+    @PersistenceContext
+    private EntityManager entityManager;
 
     public TrainServiceImpl(
             TrainRepository trainRepository,
@@ -420,7 +426,7 @@ public class TrainServiceImpl implements TrainService {
     )
     public TrainDto getTrainDetails(String trainNumber, String journeyDate) {
         if (journeyDate == null || journeyDate.isBlank()) {
-            return getTrainDetails(trainNumber);
+            return loadTrainDetails(trainNumber);
         }
         logger.info("Retrieving details for train: {} with journeyDate: {}", trainNumber, journeyDate);
         TrainDto dto = railwayDataProvider.getTrainDetails(trainNumber, journeyDate);
@@ -432,6 +438,10 @@ public class TrainServiceImpl implements TrainService {
     @Transactional
     @Cacheable(value = "train:details", key = "#trainNumber")
     public TrainDto getTrainDetails(String trainNumber) {
+        return loadTrainDetails(trainNumber);
+    }
+
+    private TrainDto loadTrainDetails(String trainNumber) {
         logger.debug("Retrieving details for train: {}", trainNumber);
         TrainDto ext = null;
         // Verify with live RailRadar provider to heal any outdated train names or routes
@@ -467,24 +477,26 @@ public class TrainServiceImpl implements TrainService {
     )
     public TrainRouteDto getTrainRoute(String trainNumber, String journeyDate) {
         if (journeyDate == null || journeyDate.isBlank()) {
-            return getTrainRoute(trainNumber);
+            return loadTrainRoute(trainNumber);
         }
         logger.info("Retrieving dynamic route for train: {} on date: {}", trainNumber, journeyDate);
         TrainRouteDto routeDto = railwayDataProvider.getTrainRoute(trainNumber, journeyDate);
         saveTrainIfMissing(routeDto);
 
-        // Enrich halts and stop types from the local database to prevent losing halt classification
+        // Enrich halts and stop types from the local database using a single JOIN FETCH query
         if (routeDto != null && routeDto.stations() != null) {
-            List<TrainStation> localStations = trainStationRepository.findByTrainTrainNumberOrderBySequenceNumberAsc(trainNumber);
+            List<TrainStation> localStations = trainStationRepository.findByTrainNumberWithStationsOrderBySequenceNumberAsc(trainNumber);
             if (localStations != null && !localStations.isEmpty()) {
+                Map<String, TrainStation> localByCode = new HashMap<>();
+                for (TrainStation lh : localStations) {
+                    if (lh.getStation() != null && lh.getStation().getStationCode() != null) {
+                        localByCode.putIfAbsent(lh.getStation().getStationCode().trim().toUpperCase(), lh);
+                    }
+                }
                 List<RouteStationDto> enrichedStations = routeDto.stations().stream()
                         .map(s -> {
-                            TrainStation localHalt = localStations.stream()
-                                    .filter(lh -> lh.getStation() != null && lh.getStation().getStationCode() != null &&
-                                            lh.getStation().getStationCode().equalsIgnoreCase(s.stationCode()))
-                                    .findFirst()
-                                    .orElse(null);
-
+                            String code = s.stationCode() != null ? s.stationCode().trim().toUpperCase() : "";
+                            TrainStation localHalt = localByCode.get(code);
                             if (localHalt != null) {
                                 boolean isHalt = Boolean.TRUE.equals(localHalt.getIsHalt());
                                 String stopType = isHalt ? "STOPPING" : "PASS_THROUGH";
@@ -530,17 +542,21 @@ public class TrainServiceImpl implements TrainService {
     @Transactional
     @Cacheable(value = "train:route", key = "#trainNumber")
     public TrainRouteDto getTrainRoute(String trainNumber) {
+        return loadTrainRoute(trainNumber);
+    }
+
+    private TrainRouteDto loadTrainRoute(String trainNumber) {
         logger.debug("Retrieving route for train: {}", trainNumber);
-        
+
         // Ensure the Train entity exists locally first
         Train train = trainRepository.findByTrainNumber(trainNumber)
                 .orElseGet(() -> {
-                    TrainDto details = getTrainDetails(trainNumber);
+                    TrainDto details = loadTrainDetails(trainNumber);
                     return trainRepository.findByTrainNumber(details.trainNumber())
                             .orElseThrow(() -> new ResourceNotFoundException("Train not found: " + trainNumber));
                 });
 
-        List<TrainStation> cachedRoute = trainStationRepository.findByTrainTrainNumberOrderBySequenceNumberAsc(trainNumber);
+        List<TrainStation> cachedRoute = trainStationRepository.findByTrainNumberWithStationsOrderBySequenceNumberAsc(trainNumber);
 
         if (!cachedRoute.isEmpty()) {
             logger.debug("Serving cached route for train {}", trainNumber);
@@ -579,44 +595,160 @@ public class TrainServiceImpl implements TrainService {
 
         logger.info("Route cache miss for train {}. Loading route externally.", trainNumber);
         TrainRouteDto externalRoute = railwayDataProvider.getTrainRoute(trainNumber);
+        if (externalRoute != null && externalRoute.stations() != null && !externalRoute.stations().isEmpty()) {
+            persistRouteStationsBatched(train, externalRoute.stations());
+        }
+        return externalRoute;
+    }
 
-        for (RouteStationDto stationDto : externalRoute.stations()) {
-            Station station = stationRepository.findByStationCode(stationDto.stationCode())
-                    .orElseGet(() -> {
-                        // Dynamically create station stub if missing locally
-                        Station newStation = new Station(
-                                stationDto.stationCode(),
-                                stationDto.stationName(),
-                                "", "", stationDto.latitude(), stationDto.longitude()
-                        );
-                        return stationRepository.save(newStation);
-                    });
+    private void persistRouteStationsBatched(Train train, List<RouteStationDto> stationDtos) {
+        Set<String> codes = new LinkedHashSet<>();
+        for (RouteStationDto dto : stationDtos) {
+            if (dto.stationCode() != null && !dto.stationCode().isBlank()) {
+                codes.add(dto.stationCode().trim().toUpperCase());
+            }
+        }
+        if (codes.isEmpty()) {
+            return;
+        }
 
-            if (hasRealCoordinates(stationDto.latitude(), stationDto.longitude())
+        // 1 SQL SELECT for all stations on the route
+        Map<String, Station> stationByCode = new HashMap<>();
+        List<Station> existingStations = stationRepository.findByStationCodeIn(codes);
+        if (existingStations != null) {
+            for (Station st : existingStations) {
+                if (st.getStationCode() != null) {
+                    stationByCode.put(st.getStationCode().trim().toUpperCase(), st);
+                }
+            }
+        }
+
+        List<Station> stationsToSave = new ArrayList<>();
+        Map<String, Station> pendingNewByCode = new HashMap<>();
+        for (RouteStationDto stationDto : stationDtos) {
+            if (stationDto.stationCode() == null || stationDto.stationCode().isBlank()) continue;
+            String code = stationDto.stationCode().trim().toUpperCase();
+            Station station = stationByCode.get(code);
+            if (station == null) {
+                station = new Station(
+                        code,
+                        stationDto.stationName() != null ? stationDto.stationName() : code,
+                        "", "", stationDto.latitude(), stationDto.longitude()
+                );
+                stationByCode.put(code, station);
+                pendingNewByCode.put(code, station);
+                stationsToSave.add(station);
+            } else if (hasRealCoordinates(stationDto.latitude(), stationDto.longitude())
                     && !hasRealCoordinates(station.getLatitude(), station.getLongitude())) {
                 station.setLatitude(stationDto.latitude());
                 station.setLongitude(stationDto.longitude());
-                stationRepository.save(station);
+                if (pendingNewByCode.get(code) == null) {
+                    stationsToSave.add(station);
+                }
             }
-
-            TrainStation trainStation = new TrainStation(
-                    train,
-                    station,
-                    stationDto.sequenceNumber(),
-                    stationDto.arrivalTime(),
-                    stationDto.departureTime(),
-                    stationDto.arrivalDay(),
-                    stationDto.departureDay(),
-                    stationDto.haltMinutes(),
-                    stationDto.stopType(),
-                    stationDto.isHalt(),
-                    stationDto.distance(),
-                    stationDto.speedToNextStationKmph()
-            );
-            trainStationRepository.save(trainStation);
         }
 
-        return externalRoute;
+        if (!stationsToSave.isEmpty()) {
+            List<Station> saved = stationRepository.saveAll(stationsToSave);
+            if (saved != null) {
+                for (Station st : saved) {
+                    if (st.getStationCode() != null) {
+                        stationByCode.put(st.getStationCode().trim().toUpperCase(), st);
+                    }
+                }
+            }
+        }
+
+        List<TrainStation> trainStations = new ArrayList<>(stationDtos.size());
+        for (RouteStationDto stationDto : stationDtos) {
+            if (stationDto.stationCode() == null || stationDto.stationCode().isBlank()) continue;
+            Station station = stationByCode.get(stationDto.stationCode().trim().toUpperCase());
+            if (station == null) continue;
+            trainStations.add(new TrainStation(
+                    train,
+                    station,
+                    stationDto.sequenceNumber() != null ? stationDto.sequenceNumber() : 0,
+                    stationDto.arrivalTime(),
+                    stationDto.departureTime(),
+                    stationDto.arrivalDay() != null ? stationDto.arrivalDay() : 0,
+                    stationDto.departureDay() != null ? stationDto.departureDay() : 0,
+                    stationDto.haltMinutes() != null ? stationDto.haltMinutes() : 0,
+                    stationDto.stopType() != null ? stationDto.stopType() : "STOPPING",
+                    stationDto.isHalt() != null ? stationDto.isHalt() : true,
+                    stationDto.distance() != null ? stationDto.distance() : 0.0,
+                    stationDto.speedToNextStationKmph() != null ? stationDto.speedToNextStationKmph() : 0.0
+            ));
+        }
+
+        if (trainStations.isEmpty()) {
+            return;
+        }
+
+        if (entityManager != null && train.getId() != null && trainStations.stream().allMatch(ts -> ts.getStation().getId() != null)) {
+            insertTrainStationsMultiRow(trainStations);
+        } else {
+            trainStationRepository.saveAll(trainStations);
+        }
+    }
+
+    private void insertTrainStationsMultiRow(List<TrainStation> rows) {
+        final int chunkSize = 100;
+        for (int start = 0; start < rows.size(); start += chunkSize) {
+            int end = Math.min(start + chunkSize, rows.size());
+            List<TrainStation> chunk = rows.subList(start, end);
+
+            StringBuilder sql = new StringBuilder(
+                    "INSERT INTO train_stations " +
+                    "(train_id, station_id, sequence_number, arrival_time, departure_time, " +
+                    "arrival_day, departure_day, halt_minutes, stop_type, is_halt, distance, speed_to_next_station_kmph) VALUES "
+            );
+            List<Object> params = new ArrayList<>(chunk.size() * 12);
+            int p = 1;
+            for (int i = 0; i < chunk.size(); i++) {
+                TrainStation ts = chunk.get(i);
+                if (i > 0) sql.append(", ");
+                sql.append('(');
+                sql.append('?').append(p++).append(", ");
+                params.add(ts.getTrain().getId());
+                sql.append('?').append(p++).append(", ");
+                params.add(ts.getStation().getId());
+                sql.append('?').append(p++).append(", ");
+                params.add(ts.getSequenceNumber());
+                if (ts.getArrivalTime() != null) {
+                    sql.append('?').append(p++).append(", ");
+                    params.add(java.sql.Time.valueOf(ts.getArrivalTime()));
+                } else {
+                    sql.append("NULL, ");
+                }
+                if (ts.getDepartureTime() != null) {
+                    sql.append('?').append(p++).append(", ");
+                    params.add(java.sql.Time.valueOf(ts.getDepartureTime()));
+                } else {
+                    sql.append("NULL, ");
+                }
+                sql.append('?').append(p++).append(", ");
+                params.add(ts.getArrivalDay());
+                sql.append('?').append(p++).append(", ");
+                params.add(ts.getDepartureDay());
+                sql.append('?').append(p++).append(", ");
+                params.add(ts.getHaltMinutes());
+                sql.append('?').append(p++).append(", ");
+                params.add(ts.getStopType());
+                sql.append('?').append(p++).append(", ");
+                params.add(ts.getIsHalt());
+                sql.append('?').append(p++).append(", ");
+                params.add(ts.getDistance());
+                sql.append('?').append(p++);
+                params.add(ts.getSpeedToNextStationKmph());
+                sql.append(')');
+            }
+
+            Query query = entityManager.createNativeQuery(sql.toString());
+            for (int i = 0; i < params.size(); i++) {
+                query.setParameter(i + 1, params.get(i));
+            }
+            query.executeUpdate();
+        }
     }
 
     @Override

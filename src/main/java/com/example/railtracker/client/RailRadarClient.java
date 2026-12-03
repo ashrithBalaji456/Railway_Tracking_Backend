@@ -44,6 +44,7 @@ public class RailRadarClient {
     private final ObjectMapper objectMapper;
     private final String baseUrl;
     private final String apiKey;
+    private final java.net.http.HttpClient httpClient;
 
     public RailRadarClient(
             WebClient.Builder webClientBuilder,
@@ -68,16 +69,16 @@ public class RailRadarClient {
                 .defaultHeader("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
                 .exchangeStrategies(strategies)
                 .build();
+        this.httpClient = java.net.http.HttpClient.newBuilder()
+                .connectTimeout(java.time.Duration.ofSeconds(5))
+                .followRedirects(java.net.http.HttpClient.Redirect.ALWAYS)
+                .build();
         String maskedKey = (apiKey == null || apiKey.isBlank()) ? "NOT SET" : (apiKey.length() > 6 ? apiKey.substring(0, 4) + "..." + apiKey.substring(apiKey.length() - 2) : "***");
         logger.info("Initialized RailRadarClient with baseUrl: '{}' and apiKey: '{}'", baseUrl, maskedKey);
     }
 
     private JsonNode executeGet(String path) {
         try {
-            java.net.http.HttpClient httpClient = java.net.http.HttpClient.newBuilder()
-                    .connectTimeout(java.time.Duration.ofSeconds(5))
-                    .followRedirects(java.net.http.HttpClient.Redirect.ALWAYS)
-                    .build();
             java.net.http.HttpRequest request = java.net.http.HttpRequest.newBuilder()
                     .uri(java.net.URI.create(baseUrl + path))
                     .timeout(java.time.Duration.ofSeconds(10))
@@ -111,10 +112,6 @@ public class RailRadarClient {
 
     public JsonNode executePost(String path, Object body) {
         try {
-            java.net.http.HttpClient httpClient = java.net.http.HttpClient.newBuilder()
-                    .connectTimeout(java.time.Duration.ofSeconds(5))
-                    .followRedirects(java.net.http.HttpClient.Redirect.ALWAYS)
-                    .build();
             String jsonPayload = this.objectMapper.writeValueAsString(body);
             java.net.http.HttpRequest request = java.net.http.HttpRequest.newBuilder()
                     .uri(java.net.URI.create(baseUrl + path))

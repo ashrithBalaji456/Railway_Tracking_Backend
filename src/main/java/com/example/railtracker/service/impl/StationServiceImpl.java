@@ -112,6 +112,8 @@ public class StationServiceImpl implements StationService {
 
     private org.springframework.cache.CacheManager cacheManager;
 
+    private final java.util.concurrent.ConcurrentHashMap<String, Object> stationTrainsLocks = new java.util.concurrent.ConcurrentHashMap<>();
+
 
 
     public void setCacheManager(org.springframework.cache.CacheManager cacheManager) {
@@ -336,170 +338,119 @@ public class StationServiceImpl implements StationService {
 
 
 
+    private List<StationBoardTrainDto> filterTrainsByType(List<StationBoardTrainDto> allTrains, String type) {
+        if (allTrains == null) return List.of();
+        if (type == null || type.equalsIgnoreCase("ALL")) {
+            return allTrains;
+        } else if (type.equalsIgnoreCase("STOPPING")) {
+            return allTrains.stream().filter(StationBoardTrainDto::isHalt).collect(Collectors.toList());
+        } else if (type.equalsIgnoreCase("NON_STOP")) {
+            return allTrains.stream().filter(t -> !t.isHalt()).collect(Collectors.toList());
+        }
+        return allTrains;
+    }
+
     @Override
-
     public List<StationBoardTrainDto> getStationTrains(String stationCode, String type, boolean forceRefresh) {
-
         logger.debug("Retrieving trains for station: {} with filter: {} (forceRefresh={})", stationCode, type, forceRefresh);
-
-        String cacheKey = (stationCode != null ? stationCode.trim().toUpperCase() : "") + ":" + (type != null ? type.trim().toUpperCase() : "ALL");
-
-
+        String cleanCode = stationCode != null ? stationCode.trim().toUpperCase() : "";
+        String normType = (type != null && !type.isBlank()) ? type.trim().toUpperCase() : "ALL";
+        String cacheKey = cleanCode + ":" + normType;
+        String allCacheKey = cleanCode + ":ALL";
 
         if (!forceRefresh && cacheManager != null) {
-
             try {
-
                 var cache = cacheManager.getCache("station:trains");
-
                 if (cache != null) {
-
                     var wrapper = cache.get(cacheKey);
-
                     if (wrapper != null && wrapper.get() instanceof List<?> cachedList) {
-
                         logger.debug("Cache hit for station:trains key: {}", cacheKey);
-
                         @SuppressWarnings("unchecked")
-
                         List<StationBoardTrainDto> typed = (List<StationBoardTrainDto>) cachedList;
-
                         return typed;
-
                     }
-
-                }
-
-            } catch (Exception e) {
-
-                logger.warn("Cache read error for station:trains: {}", e.getMessage());
-
-            }
-
-        }
-
-
-
-        List<StationBoardTrainDto> allTrains = null;
-
-        try {
-
-            try {
-
-                getStationDetails(stationCode);
-
-            } catch (ResourceNotFoundException e) {
-
-                logger.warn("Station {} is not available in lookup data. Continuing with empty/remote board lookup.", stationCode, e);
-
-            }
-
-
-
-            allTrains = railwayDataProvider.getStationBoard(stationCode, true);
-
-            if (allTrains != null) {
-
-                allTrains = allTrains.stream()
-
-                        .map(t -> ensureOriginDestHalts(t, stationCode))
-
-                        .collect(Collectors.toList());
-
-                saveStationTrainsIfMissing(allTrains);
-
-            }
-
-            allTrains = enrichArrivalDays(allTrains, stationCode);
-
-
-
-            List<StationBoardTrainDto> result;
-
-            if (type == null || type.equalsIgnoreCase("ALL")) {
-
-                result = allTrains;
-
-            } else if (type.equalsIgnoreCase("STOPPING")) {
-
-                result = allTrains.stream()
-
-                        .filter(StationBoardTrainDto::isHalt)
-
-                        .collect(Collectors.toList());
-
-            } else if (type.equalsIgnoreCase("NON_STOP")) {
-
-                result = allTrains.stream()
-
-                        .filter(t -> !t.isHalt())
-
-                        .collect(Collectors.toList());
-
-            } else {
-
-                result = allTrains;
-
-            }
-
-
-
-            if (cacheManager != null && result != null && !result.isEmpty()) {
-
-                try {
-
-                    var cache = cacheManager.getCache("station:trains");
-
-                    if (cache != null) {
-
-                        cache.put(cacheKey, result);
-
-                    }
-
-                } catch (Exception e) {
-
-                    logger.warn("Cache write error for station:trains: {}", e.getMessage());
-
-                }
-
-            }
-
-            return result;
-
-        } catch (Exception e) {
-
-            if (forceRefresh && cacheManager != null) {
-
-                try {
-
-                    var cache = cacheManager.getCache("station:trains");
-
-                    if (cache != null) {
-
-                        var wrapper = cache.get(cacheKey);
-
-                        if (wrapper != null && wrapper.get() instanceof List<?> cachedList) {
-
-                            logger.warn("Preserving existing cached station:trains on error for key {}: {}", cacheKey, e.getMessage());
-
+                    if (!"ALL".equals(normType)) {
+                        var allWrapper = cache.get(allCacheKey);
+                        if (allWrapper != null && allWrapper.get() instanceof List<?> allCachedList) {
+                            logger.debug("Derived cache hit for station:trains key: {} from {}", cacheKey, allCacheKey);
                             @SuppressWarnings("unchecked")
-
-                            List<StationBoardTrainDto> typed = (List<StationBoardTrainDto>) cachedList;
-
-                            return typed;
-
+                            List<StationBoardTrainDto> typedAll = (List<StationBoardTrainDto>) allCachedList;
+                            return filterTrainsByType(typedAll, normType);
                         }
-
                     }
-
-                } catch (Exception ignored) {}
-
+                }
+            } catch (Exception e) {
+                logger.warn("Cache read error for station:trains: {}", e.getMessage());
             }
-
-            throw e;
-
         }
 
+        Object lock = stationTrainsLocks.computeIfAbsent(cleanCode, k -> new Object());
+        synchronized (lock) {
+            if (!forceRefresh && cacheManager != null) {
+                try {
+                    var cache = cacheManager.getCache("station:trains");
+                    if (cache != null) {
+                        var wrapper = cache.get(allCacheKey);
+                        if (wrapper != null && wrapper.get() instanceof List<?> allCachedList) {
+                            @SuppressWarnings("unchecked")
+                            List<StationBoardTrainDto> typedAll = (List<StationBoardTrainDto>) allCachedList;
+                            return filterTrainsByType(typedAll, normType);
+                        }
+                    }
+                } catch (Exception ignored) {}
+            }
+
+            List<StationBoardTrainDto> allTrains = null;
+            try {
+                try {
+                    getStationDetails(stationCode);
+                } catch (ResourceNotFoundException e) {
+                    logger.warn("Station {} is not available in lookup data. Continuing with empty/remote board lookup.", stationCode, e);
+                }
+
+                allTrains = railwayDataProvider.getStationBoard(stationCode, true);
+                if (allTrains != null) {
+                    allTrains = allTrains.stream()
+                            .map(t -> ensureOriginDestHalts(t, stationCode))
+                            .collect(Collectors.toList());
+                    saveStationTrainsIfMissing(allTrains);
+                }
+                allTrains = enrichArrivalDays(allTrains, stationCode);
+
+                List<StationBoardTrainDto> result = filterTrainsByType(allTrains, normType);
+
+                if (cacheManager != null && allTrains != null && !allTrains.isEmpty()) {
+                    try {
+                        var cache = cacheManager.getCache("station:trains");
+                        if (cache != null) {
+                            cache.put(allCacheKey, allTrains);
+                            if (!"ALL".equals(normType) && result != null && !result.isEmpty()) {
+                                cache.put(cacheKey, result);
+                            }
+                        }
+                    } catch (Exception e) {
+                        logger.warn("Cache write error for station:trains: {}", e.getMessage());
+                    }
+                }
+                return result;
+            } catch (Exception e) {
+                if (forceRefresh && cacheManager != null) {
+                    try {
+                        var cache = cacheManager.getCache("station:trains");
+                        if (cache != null) {
+                            var wrapper = cache.get(cacheKey);
+                            if (wrapper != null && wrapper.get() instanceof List<?> cachedList) {
+                                logger.warn("Preserving existing cached station:trains on error for key {}: {}", cacheKey, e.getMessage());
+                                @SuppressWarnings("unchecked")
+                                List<StationBoardTrainDto> typed = (List<StationBoardTrainDto>) cachedList;
+                                return typed;
+                            }
+                        }
+                    } catch (Exception ignored) {}
+                }
+                throw e;
+            }
+        }
     }
 
 
@@ -527,19 +478,10 @@ public class StationServiceImpl implements StationService {
         List<StationBoardTrainDto> liveBoard = railwayDataProvider.getStationLiveBoard(stationCode, hoursAhead, type);
 
         if (liveBoard != null) {
-
             liveBoard = liveBoard.stream()
-
                     .map(t -> ensureOriginDestHalts(t, stationCode))
-
                     .collect(Collectors.toList());
-
-            for (StationBoardTrainDto t : liveBoard) {
-
-                saveTrainIfMissing(t);
-
-            }
-
+            saveStationTrainsIfMissing(liveBoard);
         }
 
         return enrichArrivalDays(liveBoard, stationCode);
@@ -2361,148 +2303,120 @@ public class StationServiceImpl implements StationService {
 
 
 
-    private List<StationBoardTrainDto> enrichArrivalDays(List<StationBoardTrainDto> trains, String stationCode) {
-
-        if (trains == null) return List.of();
-
-        try {
-
-            List<TrainStation> savedStations = trainStationRepository.findByStationCodeWithDetails(stationCode);
-
-            Map<String, Integer> arrivalDayMap = (savedStations != null && !savedStations.isEmpty())
-
-                    ? savedStations.stream().filter(ts -> ts.getTrain() != null && ts.getTrain().getTrainNumber() != null && ts.getArrivalDay() != null)
-
-                            .collect(Collectors.toMap(
-
-                                    ts -> ts.getTrain().getTrainNumber().trim().toUpperCase(),
-
-                                    ts -> ts.getArrivalDay(),
-
-                                    (existing, replacement) -> existing
-
-                            ))
-
-                    : Map.of();
-
-            Map<String, Integer> departureDayMap = (savedStations != null && !savedStations.isEmpty())
-
-                    ? savedStations.stream().filter(ts -> ts.getTrain() != null && ts.getTrain().getTrainNumber() != null && ts.getDepartureDay() != null)
-
-                            .collect(Collectors.toMap(
-
-                                    ts -> ts.getTrain().getTrainNumber().trim().toUpperCase(),
-
-                                    ts -> ts.getDepartureDay(),
-
-                                    (existing, replacement) -> existing
-
-                            ))
-
-                    : Map.of();
-
-
-
-            return trains.stream()
-
-                    .map(t -> {
-
-                        String tn = t.trainNumber() != null ? t.trainNumber().trim().toUpperCase() : "";
-
-                        Integer dbArrivalDay = arrivalDayMap.get(tn);
-
-                        Integer finalArrivalDay = (dbArrivalDay != null) ? dbArrivalDay : t.arrivalDay();
-
-                        Integer dbDepDay = departureDayMap.get(tn);
-
-                        Integer finalDepDay = (dbDepDay != null) ? dbDepDay : (t.departureDay() != null ? t.departureDay() : finalArrivalDay);
-
-                        return new StationBoardTrainDto(
-
-                                t.trainNumber(),
-
-                                t.trainName(),
-
-                                t.trainType(),
-
-                                t.runningDays(),
-
-                                resolveStationName(t.sourceStation()),
-
-                                resolveStationName(t.destinationStation()),
-
-                                t.scheduledArrival(),
-
-                                t.scheduledDeparture(),
-
-                                t.actualArrival(),
-
-                                t.actualDeparture(),
-
-                                t.delayMinutes(),
-
-                                t.stopType(),
-
-                                t.isHalt(),
-
-                                t.currentStatus(),
-
-                                finalArrivalDay,
-
-                                finalDepDay,
-
-                                t.platform()
-
-                        );
-
-                    })
-
-                    .collect(Collectors.toList());
-
-        } catch (Exception e) {
-
-            logger.warn("Failed to enrich arrival days from database for station: {}", stationCode, e);
-
-            return trains.stream()
-
-                    .map(t -> new StationBoardTrainDto(
-
-                            t.trainNumber(),
-
-                            t.trainName(),
-
-                            t.trainType(),
-
-                            t.runningDays(),
-
-                            resolveStationName(t.sourceStation()),
-
-                            resolveStationName(t.destinationStation()),
-
-                            t.scheduledArrival(),
-
-                            t.scheduledDeparture(),
-
-                            t.actualArrival(),
-
-                            t.actualDeparture(),
-
-                            t.delayMinutes(),
-
-                            t.stopType(),
-
-                            t.isHalt(),
-
-                            t.currentStatus(),
-
-                            t.arrivalDay()
-
-                    ))
-
-                    .collect(Collectors.toList());
-
+    private Map<String, String> resolveStationNamesBatch(List<StationBoardTrainDto> trains) {
+        if (trains == null || trains.isEmpty()) return Map.of();
+        Set<String> codes = new HashSet<>();
+        for (StationBoardTrainDto t : trains) {
+            if (t == null) continue;
+            if (t.sourceStation() != null) {
+                String cleanSrc = t.sourceStation().trim();
+                if (cleanSrc.matches("^[A-Za-z0-9]{1,6}$")) codes.add(cleanSrc.toUpperCase());
+            }
+            if (t.destinationStation() != null) {
+                String cleanDst = t.destinationStation().trim();
+                if (cleanDst.matches("^[A-Za-z0-9]{1,6}$")) codes.add(cleanDst.toUpperCase());
+            }
         }
+        if (codes.isEmpty()) return Map.of();
+        Map<String, String> resolved = new HashMap<>();
+        List<Station> found = stationRepository.findByStationCodeIn(codes);
+        if (found != null) {
+            for (Station st : found) {
+                if (st != null && st.getStationCode() != null) {
+                    String upper = st.getStationCode().trim().toUpperCase();
+                    resolved.putIfAbsent(upper, formatStationDisplayName(st.getStationName(), st.getStationCode()));
+                }
+            }
+        }
+        return resolved;
+    }
 
+    private String resolveStationNameFromMap(String codeOrName, Map<String, String> stationNamesByCode) {
+        if (codeOrName == null || codeOrName.isBlank()) {
+            return codeOrName;
+        }
+        String clean = codeOrName.trim();
+        if (clean.matches("^[A-Za-z0-9]{1,6}$")) {
+            return stationNamesByCode.getOrDefault(clean.toUpperCase(), clean);
+        }
+        return clean;
+    }
+
+    private List<StationBoardTrainDto> enrichArrivalDays(List<StationBoardTrainDto> trains, String stationCode) {
+        if (trains == null) return List.of();
+        Map<String, String> stationNamesByCode = Map.of();
+        try {
+            stationNamesByCode = resolveStationNamesBatch(trains);
+            final Map<String, String> nameMap = stationNamesByCode;
+            List<TrainStation> savedStations = trainStationRepository.findByStationCodeWithDetails(stationCode);
+            Map<String, Integer> arrivalDayMap = (savedStations != null && !savedStations.isEmpty())
+                    ? savedStations.stream().filter(ts -> ts.getTrain() != null && ts.getTrain().getTrainNumber() != null && ts.getArrivalDay() != null)
+                            .collect(Collectors.toMap(
+                                    ts -> ts.getTrain().getTrainNumber().trim().toUpperCase(),
+                                    ts -> ts.getArrivalDay(),
+                                    (existing, replacement) -> existing
+                            ))
+                    : Map.of();
+            Map<String, Integer> departureDayMap = (savedStations != null && !savedStations.isEmpty())
+                    ? savedStations.stream().filter(ts -> ts.getTrain() != null && ts.getTrain().getTrainNumber() != null && ts.getDepartureDay() != null)
+                            .collect(Collectors.toMap(
+                                    ts -> ts.getTrain().getTrainNumber().trim().toUpperCase(),
+                                    ts -> ts.getDepartureDay(),
+                                    (existing, replacement) -> existing
+                            ))
+                    : Map.of();
+
+            return trains.stream()
+                    .map(t -> {
+                        String tn = t.trainNumber() != null ? t.trainNumber().trim().toUpperCase() : "";
+                        Integer dbArrivalDay = arrivalDayMap.get(tn);
+                        Integer finalArrivalDay = (dbArrivalDay != null) ? dbArrivalDay : t.arrivalDay();
+                        Integer dbDepDay = departureDayMap.get(tn);
+                        Integer finalDepDay = (dbDepDay != null) ? dbDepDay : (t.departureDay() != null ? t.departureDay() : finalArrivalDay);
+                        return new StationBoardTrainDto(
+                                t.trainNumber(),
+                                t.trainName(),
+                                t.trainType(),
+                                t.runningDays(),
+                                resolveStationNameFromMap(t.sourceStation(), nameMap),
+                                resolveStationNameFromMap(t.destinationStation(), nameMap),
+                                t.scheduledArrival(),
+                                t.scheduledDeparture(),
+                                t.actualArrival(),
+                                t.actualDeparture(),
+                                t.delayMinutes(),
+                                t.stopType(),
+                                t.isHalt(),
+                                t.currentStatus(),
+                                finalArrivalDay,
+                                finalDepDay,
+                                t.platform()
+                        );
+                    })
+                    .collect(Collectors.toList());
+        } catch (Exception e) {
+            logger.warn("Failed to enrich arrival days from database for station: {}", stationCode, e);
+            final Map<String, String> fallbackNameMap = stationNamesByCode;
+            return trains.stream()
+                    .map(t -> new StationBoardTrainDto(
+                            t.trainNumber(),
+                            t.trainName(),
+                            t.trainType(),
+                            t.runningDays(),
+                            resolveStationNameFromMap(t.sourceStation(), fallbackNameMap),
+                            resolveStationNameFromMap(t.destinationStation(), fallbackNameMap),
+                            t.scheduledArrival(),
+                            t.scheduledDeparture(),
+                            t.actualArrival(),
+                            t.actualDeparture(),
+                            t.delayMinutes(),
+                            t.stopType(),
+                            t.isHalt(),
+                            t.currentStatus(),
+                            t.arrivalDay()
+                    ))
+                    .collect(Collectors.toList());
+        }
     }
 
 

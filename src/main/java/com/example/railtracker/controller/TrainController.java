@@ -158,7 +158,9 @@ public class TrainController {
     public ResponseEntity<ApiResponse<TrainDto>> getTrainDetails(
             @PathVariable("trainNumber") String trainNumber,
             @RequestParam(value = "journeyDate", required = false) String journeyDate) {
-        TrainDto train = trainService.getTrainDetails(trainNumber, journeyDate);
+        TrainDto train = (journeyDate == null || journeyDate.isBlank())
+                ? trainService.getTrainDetails(trainNumber)
+                : trainService.getTrainDetails(trainNumber, journeyDate);
         return ResponseEntity.ok(ApiResponse.success("Train details retrieved successfully", train));
     }
 
@@ -168,7 +170,9 @@ public class TrainController {
             @RequestParam(value = "journeyDate", required = false) String journeyDate,
             @RequestParam(value = "date", required = false) String date) {
         String effectiveDate = (journeyDate != null && !journeyDate.isBlank()) ? journeyDate : date;
-        TrainRouteDto route = trainService.getTrainRoute(trainNumber, effectiveDate);
+        TrainRouteDto route = (effectiveDate == null || effectiveDate.isBlank())
+                ? trainService.getTrainRoute(trainNumber)
+                : trainService.getTrainRoute(trainNumber, effectiveDate);
         return ResponseEntity.ok(ApiResponse.success("Train route schedule retrieved successfully", route));
     }
 
@@ -178,7 +182,9 @@ public class TrainController {
             @RequestParam(value = "journeyDate", required = false) String journeyDate,
             @RequestParam(value = "date", required = false) String date) {
         String effectiveDate = (journeyDate != null && !journeyDate.isBlank()) ? journeyDate : date;
-        TrainLiveStatusDto liveStatus = trainService.getTrainLiveStatus(trainNumber, effectiveDate);
+        TrainLiveStatusDto liveStatus = (effectiveDate == null || effectiveDate.isBlank())
+                ? trainService.getTrainLiveStatus(trainNumber)
+                : trainService.getTrainLiveStatus(trainNumber, effectiveDate);
         return ResponseEntity.ok(ApiResponse.success("Live train status retrieved successfully", liveStatus));
     }
 

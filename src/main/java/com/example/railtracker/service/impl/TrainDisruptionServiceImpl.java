@@ -36,6 +36,27 @@ public class TrainDisruptionServiceImpl implements TrainDisruptionService {
             return List.of();
         }
 
+        java.util.Set<String> trainNumbers = new java.util.HashSet<>();
+        for (TrainExceptionDTO dto : rawList) {
+            if (dto.trainNumber() != null && !dto.trainNumber().isBlank()) {
+                trainNumbers.add(dto.trainNumber().trim());
+            }
+        }
+        java.util.Map<String, Train> existingByNum = new java.util.HashMap<>();
+        if (!trainNumbers.isEmpty()) {
+            try {
+                for (Train tr : trainRepository.findByTrainNumberIn(trainNumbers)) {
+                    if (tr != null && tr.getTrainNumber() != null) {
+                        existingByNum.put(tr.getTrainNumber().trim(), tr);
+                    }
+                }
+            } catch (Exception e) {
+                logger.warn("Batch disruption train lookup failed: {}", e.getMessage());
+            }
+        }
+
+        List<Train> trainsToInsert = new ArrayList<>();
+        java.util.Set<String> pendingInsertNums = new java.util.HashSet<>();
         List<TrainExceptionDTO> enrichedList = new ArrayList<>(rawList.size());
         for (TrainExceptionDTO dto : rawList) {
             if (dto.trainNumber() == null || dto.trainNumber().isBlank()) {
@@ -44,9 +65,9 @@ public class TrainDisruptionServiceImpl implements TrainDisruptionService {
             }
 
             try {
-                Optional<Train> existingTrainOpt = trainRepository.findByTrainNumber(dto.trainNumber());
-                if (existingTrainOpt.isPresent()) {
-                    Train existing = existingTrainOpt.get();
+                String normNum = dto.trainNumber().trim();
+                Train existing = existingByNum.get(normNum);
+                if (existing != null) {
                     String finalSrcCode = dto.sourceStationCode() != null && !dto.sourceStationCode().isBlank()
                             ? dto.sourceStationCode() : existing.getSourceStation();
                     String finalSrcName = dto.sourceStationName() != null && !dto.sourceStationName().isBlank()
@@ -81,7 +102,6 @@ public class TrainDisruptionServiceImpl implements TrainDisruptionService {
                             finalDur
                     ));
                 } else {
-                    // Train is missing from Neon DB -> Auto-inject into Neon DB!
                     String days = dto.runningDays() != null && !dto.runningDays().isBlank()
                             ? dto.runningDays() : "Mon,Tue,Wed,Thu,Fri,Sat,Sun";
                     String src = dto.sourceStationCode() != null && !dto.sourceStationCode().isBlank()
@@ -90,19 +110,19 @@ public class TrainDisruptionServiceImpl implements TrainDisruptionService {
                             ? dto.destinationStationCode() : (dto.destinationStationName() != null ? dto.destinationStationName() : "-");
                     String typeStr = dto.trainType() != null && !dto.trainType().isBlank() ? dto.trainType() : "Express";
 
-                    Train newTrain = new Train(
-                            dto.trainNumber(),
-                            dto.trainName() != null && !dto.trainName().isBlank() ? dto.trainName() : "Train " + dto.trainNumber(),
-                            typeStr,
-                            "DISRUPTED",
-                            src,
-                            dst,
-                            dto.distance() != null ? dto.distance() : 0,
-                            dto.duration() != null ? dto.duration() : 0,
-                            days
-                    );
-                    trainRepository.save(newTrain);
-                    logger.info("Auto-injected missing disrupted train {} ({}) into Neon DB", dto.trainNumber(), dto.trainName());
+                    if (pendingInsertNums.add(normNum)) {
+                        trainsToInsert.add(new Train(
+                                normNum,
+                                dto.trainName() != null && !dto.trainName().isBlank() ? dto.trainName() : "Train " + normNum,
+                                typeStr,
+                                "DISRUPTED",
+                                src,
+                                dst,
+                                dto.distance() != null ? dto.distance() : 0,
+                                dto.duration() != null ? dto.duration() : 0,
+                                days
+                        ));
+                    }
 
                     enrichedList.add(new TrainExceptionDTO(
                             dto.trainNumber(),
@@ -124,8 +144,16 @@ public class TrainDisruptionServiceImpl implements TrainDisruptionService {
                     ));
                 }
             } catch (Exception e) {
-                logger.warn("Failed to check or auto-inject train {} into DB: {}", dto.trainNumber(), e.getMessage());
+                logger.warn("Failed to check or enrich disrupted train {}: {}", dto.trainNumber(), e.getMessage());
                 enrichedList.add(dto);
+            }
+        }
+        if (!trainsToInsert.isEmpty()) {
+            try {
+                trainRepository.saveAll(trainsToInsert);
+                logger.info("Batch auto-injected {} missing disrupted trains into Neon DB", trainsToInsert.size());
+            } catch (Exception e) {
+                logger.warn("Batch save of disrupted trains failed: {}", e.getMessage());
             }
         }
 

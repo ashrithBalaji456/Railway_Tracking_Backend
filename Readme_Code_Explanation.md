@@ -3489,5 +3489,17 @@ Because RailRadar's public API has no pan-India bounding-box live stream, `Radar
 - `TrainServiceImpl.getTrainDetails(trainNumber, journeyDate)` and `getTrainRoute(trainNumber, journeyDate)` are annotated with `@Cacheable` (`train:details` / `train:route`).
 - Verified by `QuotaCachingOptimizationTest`.
 
+### 26.3. N+1 Query Elimination, Connection Pooling & Request Coalescing (`TrainServiceImpl`, `StationServiceImpl`, `TrainDisruptionServiceImpl`, `JourneyServiceImpl`, `RailRadarClient`)
+- **Pooled Upstream HTTP Client (`RailRadarClient.java`):** Replaced per-request `HttpClient.newBuilder()` allocations inside `executeGet()` / `executePost()` with a single shared `HttpClient` instance to reuse TCP/TLS Keep-Alive connections across RailRadar calls.
+- **Train Route Batching & Proxy Fix (`TrainStationRepository.java`, `TrainController.java`, `TrainServiceImpl.java`, `RailRadarDataProvider.java`):**
+  - Added `findByTrainNumberWithStationsOrderBySequenceNumberAsc(...)` (`JOIN FETCH ts.station`) to load cached DB routes in a single SQL query instead of per-station lazy `SELECT`s.
+  - Updated `TrainController` to invoke the 1-arg `getTrainDetails(trainNumber)`, `getTrainRoute(trainNumber)`, and `getTrainLiveStatus(trainNumber)` when no date is passed so `@Transactional` / `@Cacheable` Spring proxies activate cleanly.
+  - Replaced per-station Neon SQL loops in `getTrainRoute(trainNumber)` with `stationRepository.findByStationCodeIn(codes)` + `saveAll(...)` and chunked 100-row multi-value native SQL inserts (`insertTrainStationsMultiRow`), alongside per-key `rawTrainKeyLocks` coalescing for parallel `/details` + `/route` requests.
+- **Station Board, Disruptions & Connecting Journey Batching (`StationServiceImpl.java`, `TrainDisruptionServiceImpl.java`, `JourneyServiceImpl.java`):**
+  - Replaced N+1 `resolveStationName()` queries inside `StationServiceImpl.enrichArrivalDays()` with a single `resolveStationNamesBatch()` (`findByStationCodeIn`) lookup, replaced per-train `saveTrainIfMissing` in `getStationLiveBoard()` with `saveStationTrainsIfMissing()`, and added per-station coalescing (`stationTrainsLocks`) + `CODE:ALL` cache derivation (`filterTrainsByType`) in `getStationTrains()`.
+  - Batched `TrainDisruptionServiceImpl.getExceptions()` lookups and inserts using `trainRepository.findByTrainNumberIn` + `saveAll`.
+  - Memoized `haltsByTrain` with `findByTrainNumberWithStationsOrderBySequenceNumberAsc()` inside `JourneyServiceImpl.planJourney()`.
+- Verified by 46 passing tests across `StationServiceLiveBoardReconciliationTest`, `StationServiceRegressionAndQuotaTest`, `StationControllerTest`, `TrainControllerTest`, `QuotaCachingOptimizationTest`, `RailRadarDataProviderTest`, `TrainCatalogSyncAndSearchTest`, and `TrainServiceMultiRakeLiveTrackingTest`.
+
 
 

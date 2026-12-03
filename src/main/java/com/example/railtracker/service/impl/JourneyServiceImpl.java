@@ -277,7 +277,8 @@ public class JourneyServiceImpl implements JourneyService {
                 }
             }
 
-            // Connecting Trains (1 transfer) from local DB
+            // Connecting Trains (1 transfer) from local DB (memoized + JOIN FETCH to eliminate N+1 SQL inside nested loop)
+            Map<String, List<TrainStation>> haltsByTrain = new HashMap<>();
             for (TrainStation sHalt : sourceHalts) {
                 for (TrainStation dHalt : destHalts) {
                     if (sHalt.getTrain().getId().equals(dHalt.getTrain().getId())) {
@@ -291,12 +292,18 @@ public class JourneyServiceImpl implements JourneyService {
                         }
                     }
 
-                    List<TrainStation> haltsA = trainStationRepository.findByTrainTrainNumberOrderBySequenceNumberAsc(sHalt.getTrain().getTrainNumber())
+                    String trainANum = sHalt.getTrain().getTrainNumber();
+                    String trainBNum = dHalt.getTrain().getTrainNumber();
+                    List<TrainStation> haltsA = haltsByTrain.computeIfAbsent(
+                                    trainANum,
+                                    k -> trainStationRepository.findByTrainNumberWithStationsOrderBySequenceNumberAsc(k))
                             .stream()
                             .filter(ts -> ts.getSequenceNumber() > sHalt.getSequenceNumber())
                             .collect(Collectors.toList());
 
-                    List<TrainStation> haltsB = trainStationRepository.findByTrainTrainNumberOrderBySequenceNumberAsc(dHalt.getTrain().getTrainNumber())
+                    List<TrainStation> haltsB = haltsByTrain.computeIfAbsent(
+                                    trainBNum,
+                                    k -> trainStationRepository.findByTrainNumberWithStationsOrderBySequenceNumberAsc(k))
                             .stream()
                             .filter(ts -> ts.getSequenceNumber() < dHalt.getSequenceNumber())
                             .collect(Collectors.toList());

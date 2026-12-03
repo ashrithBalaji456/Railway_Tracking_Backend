@@ -479,9 +479,10 @@ cp .env.example .env     # then edit values
 | Database | Managed PostgreSQL | `.env.example` |
 | Cache | Managed Redis + automatic in-memory TTL fallback (`CacheConfig`) | `.env.example`, `CacheConfig.java` |
 
-Backend quota protection highlights:
+Backend quota & latency protection highlights:
 - `CacheConfig` (`FallbackResilientCacheManager` / `ResilientTtlCache`): preserves `2m` `/live`, `12h` `/details`, `1h` `/route`, and `6h` `/delay` TTL caches automatically in RAM when Redis is offline (`app.cache.in-memory-fallback=true`).
-- `RailRadarDataProvider.fetchRawTrainCached()` + `TrainServiceImpl`: caches `journeyDate` `/details` & `/route` calls and deduplicates consecutive `/details` → `/route` fetches down to 1 external RailRadar request.
+- `RailRadarDataProvider.fetchRawTrainCached()` + `TrainServiceImpl` + `TrainController`: coalesces concurrent `/details` & `/route` requests with per-key locking (`rawTrainKeyLocks`), eliminates Spring `@Cacheable`/`@Transactional` proxy self-invocation misses, uses `JOIN FETCH` (`findByTrainNumberWithStationsOrderBySequenceNumberAsc`), and persists route stops via batch `findByStationCodeIn` + chunked multi-row native SQL inserts instead of N+1 remote inserts.
+- `StationServiceImpl`, `TrainDisruptionServiceImpl`, `JourneyServiceImpl`, & `RailRadarClient`: batch `stationRepository.findByStationCodeIn` / `trainRepository.findByTrainNumberIn` lookups eliminate N+1 SQL waterfalls on station timetables (`enrichArrivalDays`), live boards, disruptions, and transfer route searches (`haltsByTrain` memoization), while `RailRadarClient` reuses a shared pooled `HttpClient` across all upstream calls.
 
 Set every variable from the table above in your host's dashboard. Make sure `FRONTEND_URL` includes the exact Vercel URL so CORS allows the browser.
 

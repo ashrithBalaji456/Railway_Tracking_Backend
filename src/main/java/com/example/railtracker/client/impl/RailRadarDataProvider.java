@@ -21,6 +21,7 @@ public class RailRadarDataProvider implements RailwayDataProvider {
     private static final long RAW_DETAILS_CACHE_TTL_MS = 5 * 60 * 1000L;
     private final RailRadarClient client;
     private final ConcurrentHashMap<String, CachedRawTrain> rawTrainCache = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, Object> rawTrainKeyLocks = new ConcurrentHashMap<>();
 
     private record CachedRawTrain(RailRadarTrain train, long fetchedAtMs) {}
 
@@ -35,16 +36,25 @@ public class RailRadarDataProvider implements RailwayDataProvider {
         if (existing != null && (now - existing.fetchedAtMs()) < RAW_DETAILS_CACHE_TTL_MS) {
             return existing.train();
         }
-        RailRadarTrain fetched = (journeyDate != null && !journeyDate.isBlank())
-                ? client.getTrainDetails(trainNumber, journeyDate)
-                : client.getTrainDetails(trainNumber);
-        if (fetched != null) {
-            if (rawTrainCache.size() > 300) {
-                rawTrainCache.entrySet().removeIf(e -> (now - e.getValue().fetchedAtMs()) >= RAW_DETAILS_CACHE_TTL_MS);
+        // Coalesce concurrent requests (e.g. parallel /trains/{id} + /trains/{id}/route) into 1 upstream call
+        Object keyLock = rawTrainKeyLocks.computeIfAbsent(key, k -> new Object());
+        synchronized (keyLock) {
+            long lockedNow = System.currentTimeMillis();
+            CachedRawTrain doubleChecked = rawTrainCache.get(key);
+            if (doubleChecked != null && (lockedNow - doubleChecked.fetchedAtMs()) < RAW_DETAILS_CACHE_TTL_MS) {
+                return doubleChecked.train();
             }
-            rawTrainCache.put(key, new CachedRawTrain(fetched, now));
+            RailRadarTrain fetched = (journeyDate != null && !journeyDate.isBlank())
+                    ? client.getTrainDetails(trainNumber, journeyDate)
+                    : client.getTrainDetails(trainNumber);
+            if (fetched != null) {
+                if (rawTrainCache.size() > 300) {
+                    rawTrainCache.entrySet().removeIf(e -> (lockedNow - e.getValue().fetchedAtMs()) >= RAW_DETAILS_CACHE_TTL_MS);
+                }
+                rawTrainCache.put(key, new CachedRawTrain(fetched, lockedNow));
+            }
+            return fetched;
         }
-        return fetched;
     }
 
     private LocalTime parseTime(String timeStr) {
