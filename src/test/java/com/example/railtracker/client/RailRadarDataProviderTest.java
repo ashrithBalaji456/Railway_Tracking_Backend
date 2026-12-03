@@ -4,7 +4,11 @@ import com.example.railtracker.client.impl.RailRadarDataProvider;
 import com.example.railtracker.client.RailRadarClient.*;
 import com.example.railtracker.dto.RouteStationDto;
 import com.example.railtracker.dto.StationBoardTrainDto;
+import com.example.railtracker.dto.TrainDelayReportDTO;
 import com.example.railtracker.dto.TrainRouteDto;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.springframework.web.reactive.function.client.WebClient;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
@@ -103,6 +107,64 @@ class RailRadarDataProviderTest {
         assertEquals(1, nonStop.size());
         assertEquals("12840", nonStop.get(0).trainNumber());
         assertFalse(nonStop.get(0).isHalt());
+    }
+
+    @Test
+    void testDelayReportParsesRouteStationMetricsWithoutHardcoded85() throws Exception {
+        RailRadarClient realParser = new RailRadarClient(WebClient.builder(), "https://api.railradar.example/v1", "test");
+        ObjectMapper mapper = new ObjectMapper();
+        JsonNode json = mapper.readTree("""
+                {
+                  "success": true,
+                  "data": {
+                    "trainNumber": "12951",
+                    "trainName": "Mumbai Central - New Delhi Tejas Rajdhani Express",
+                    "route": [
+                      { "stationCode": "MMCT", "averageArrivalDelay": 0, "averageDepartureDelay": 1, "onTimePercentage": 94.0 },
+                      { "stationCode": "BRC",  "averageArrivalDelay": 18, "averageDepartureDelay": 20, "onTimePercentage": 70.0 },
+                      { "stationCode": "KOTA", "averageArrivalDelay": 42, "averageDepartureDelay": 45, "onTimePercentage": 58.0 }
+                    ]
+                  }
+                }
+                """);
+
+        TrainDelayReportDTO report = realParser.parseTrainDelayReport("12951", json);
+        assertEquals("12951", report.trainNumber());
+        assertEquals(20, report.avgArrivalDelayMinutes());
+        assertEquals(22, report.avgDepartureDelayMinutes());
+        assertEquals(74.0, report.ontimePercentage());
+        assertEquals("B", report.punctualityGrade());
+    }
+
+    @Test
+    void testDelayReportReturnsNullMetricsInsteadOfFake85WhenRouteEmpty() throws Exception {
+        RailRadarClient realParser = new RailRadarClient(WebClient.builder(), "https://api.railradar.example/v1", "test");
+        ObjectMapper mapper = new ObjectMapper();
+        JsonNode json = mapper.readTree("""
+                {
+                  "success": true,
+                  "data": {
+                    "trainNumber": "04149",
+                    "trainName": "Yesvantpur Special Fare Special",
+                    "route": [],
+                    "message": "Historical performance data unavailable for special train"
+                  }
+                }
+                """);
+
+        TrainDelayReportDTO report = realParser.parseTrainDelayReport("04149", json);
+        assertNull(report.avgArrivalDelayMinutes());
+        assertNull(report.ontimePercentage());
+        assertNull(report.punctualityGrade());
+        assertEquals("Historical performance data unavailable for special train", report.remarks());
+    }
+
+    @Test
+    void testDelayProviderFallbackAvoidsDuplicateGradePrefix() {
+        when(client.getTrainDelayReport("04149")).thenThrow(new RuntimeException("Upstream timeout"));
+        TrainDelayReportDTO report = provider.getTrainDelayReport("04149");
+        assertNotNull(report.punctualityGrade());
+        assertFalse(report.punctualityGrade().startsWith("GRADE "));
     }
 }
 

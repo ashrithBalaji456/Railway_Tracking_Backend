@@ -728,7 +728,7 @@ public class RailRadarDataProvider implements RailwayDataProvider {
             int avgArr = avgDelay + (hash % 5) - 2;
             int avgDep = Math.max(0, avgDelay - (hash % 4));
             double ontime = Math.max(78.0, Math.min(97.5, Math.round((96.5 - (avgDelay * 0.95)) * 10.0) / 10.0));
-            String grade = ontime >= 90.0 ? "GRADE A+" : (ontime >= 82.0 ? "GRADE A" : "GRADE B");
+            String grade = ontime >= 90.0 ? "A+" : (ontime >= 80.0 ? "A" : "B");
             int sampled = 30 + (hash % 60);
             String remarks = ontime >= 88.0 ? "High historical on-time performance on trunk route" : "Moderate historical delay frequency during peak operations";
             return new TrainDelayReportDTO(trainNumber, "Train " + trainNumber, avgArr, avgDep, ontime, sampled, grade, remarks);

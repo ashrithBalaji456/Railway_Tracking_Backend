@@ -858,20 +858,182 @@ public class RailRadarClient {
         String path = "/trains/" + trainNumber + "/delay";
         logger.info("RailRadar train delay request: GET {}", path);
         JsonNode responseNode = executeGet(path);
+        return parseTrainDelayReport(trainNumber, responseNode);
+    }
+
+    TrainDelayReportDTO parseTrainDelayReport(String trainNumber, JsonNode responseNode) {
         JsonNode data = dataNode(responseNode);
         if (data == null || data.isNull()) {
-            return new TrainDelayReportDTO(trainNumber, null, 0, 0, 100.0, 0, "A", "Normal operations");
+            return new TrainDelayReportDTO(
+                trainNumber,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                "Historical punctuality data is currently unavailable for this train."
+            );
         }
+
+        String resolvedTrainNumber = firstText(data, responseNode, "trainNumber", "number", "train_number");
+        if (resolvedTrainNumber == null || resolvedTrainNumber.isBlank()) {
+            resolvedTrainNumber = trainNumber;
+        }
+        String trainName = firstText(data, responseNode, "trainName", "name", "train_name");
+
+        JsonNode summaryNode = firstObjectNode(data, "summary", "overall", "statistics", "stats", "metrics");
+
+        Integer avgArr = firstNumericInt(data, summaryNode,
+                "avgArrivalDelayMinutes", "averageArrivalDelay", "avgDelayMinutes",
+                "averageDelay", "arrivalDelayMinutes", "arrivalDelay");
+        Integer avgDep = firstNumericInt(data, summaryNode,
+                "avgDepartureDelayMinutes", "averageDepartureDelay",
+                "departureDelayMinutes", "departureDelay");
+        Double ontimePct = firstNumericDouble(data, summaryNode,
+                "ontimePercentage", "onTimePercentage", "ontime_percentage",
+                "on_time_percentage", "punctualityPercentage");
+        Integer samples = firstNumericInt(data, summaryNode,
+                "totalRunsSampled", "samples", "runsSampled", "sampleCount", "totalRuns");
+        String grade = firstText(data, summaryNode, "punctualityGrade", "grade");
+        String remarks = firstText(data, summaryNode, "remarks", "summary", "message");
+        if (remarks == null || remarks.isBlank()) {
+            remarks = text(responseNode, "message");
+        }
+
+        // RailRadar /v1/trains/{number}/delay typically returns station-by-station metrics inside data.route[]
+        JsonNode routeNode = firstArrayNode(data, "route", "stations", "stationDelays", "stops");
+        if (routeNode != null && !routeNode.isEmpty()) {
+            double arrSum = 0.0;
+            int arrCount = 0;
+            double depSum = 0.0;
+            int depCount = 0;
+            double ontimeSum = 0.0;
+            int ontimeCount = 0;
+            for (JsonNode stop : routeNode) {
+                Integer stopArr = parseNumericInt(stop, "averageArrivalDelay", "avgArrivalDelayMinutes", "avgDelayMinutes", "averageDelay", "arrivalDelayMinutes", "arrivalDelay");
+                if (stopArr != null) {
+                    arrSum += stopArr;
+                    arrCount++;
+                }
+                Integer stopDep = parseNumericInt(stop, "averageDepartureDelay", "avgDepartureDelayMinutes", "departureDelayMinutes", "departureDelay");
+                if (stopDep != null) {
+                    depSum += stopDep;
+                    depCount++;
+                }
+                Double stopOntime = parseNumericDouble(stop, "onTimePercentage", "ontimePercentage", "on_time_percentage", "ontime_percentage");
+                if (stopOntime != null) {
+                    ontimeSum += stopOntime;
+                    ontimeCount++;
+                }
+            }
+            if (avgArr == null && arrCount > 0) {
+                avgArr = (int) Math.round(arrSum / arrCount);
+            }
+            if (avgDep == null && depCount > 0) {
+                avgDep = (int) Math.round(depSum / depCount);
+            }
+            if (ontimePct == null && ontimeCount > 0) {
+                ontimePct = Math.round((ontimeSum / ontimeCount) * 10.0) / 10.0;
+            }
+        }
+
+        if (ontimePct != null) {
+            ontimePct = Math.max(0.0, Math.min(100.0, Math.round(ontimePct * 10.0) / 10.0));
+        }
+
+        if (grade != null && grade.toUpperCase().startsWith("GRADE ")) {
+            grade = grade.substring(6).trim();
+        }
+        if ((grade == null || grade.isBlank()) && (ontimePct != null || avgArr != null)) {
+            grade = computePunctualityGrade(ontimePct, avgArr);
+        }
+
+        if ((remarks == null || remarks.isBlank()) && ontimePct == null && avgArr == null && avgDep == null) {
+            remarks = "No historical punctuality data available from RailRadar for this train.";
+        }
+
         return new TrainDelayReportDTO(
-            text(data, "trainNumber", "number") != null ? text(data, "trainNumber", "number") : trainNumber,
-            text(data, "trainName", "name"),
-            firstInteger(data, "avgArrivalDelayMinutes", "avgDelayMinutes", "arrivalDelayMinutes", "arrivalDelay"),
-            firstInteger(data, "avgDepartureDelayMinutes", "departureDelayMinutes", "departureDelay"),
-            data.has("ontimePercentage") ? data.get("ontimePercentage").asDouble() : (data.has("ontime_percentage") ? data.get("ontime_percentage").asDouble() : 85.0),
-            firstInteger(data, "totalRunsSampled", "samples", "runsSampled"),
-            text(data, "punctualityGrade", "grade") != null ? text(data, "punctualityGrade", "grade") : "A",
-            text(data, "remarks", "summary")
+            resolvedTrainNumber,
+            trainName,
+            avgArr,
+            avgDep,
+            ontimePct,
+            samples,
+            grade != null && !grade.isBlank() ? grade : null,
+            remarks
         );
+    }
+
+    private JsonNode firstObjectNode(JsonNode parent, String... names) {
+        if (parent == null || parent.isNull()) return null;
+        for (String name : names) {
+            JsonNode child = parent.get(name);
+            if (child != null && child.isObject()) return child;
+        }
+        return null;
+    }
+
+    private JsonNode firstArrayNode(JsonNode parent, String... names) {
+        if (parent == null || parent.isNull()) return null;
+        for (String name : names) {
+            JsonNode child = parent.get(name);
+            if (child != null && child.isArray()) return child;
+        }
+        return null;
+    }
+
+    private Integer firstNumericInt(JsonNode primary, JsonNode fallback, String... names) {
+        Integer v = parseNumericInt(primary, names);
+        return v != null ? v : parseNumericInt(fallback, names);
+    }
+
+    private Double firstNumericDouble(JsonNode primary, JsonNode fallback, String... names) {
+        Double v = parseNumericDouble(primary, names);
+        return v != null ? v : parseNumericDouble(fallback, names);
+    }
+
+    private Integer parseNumericInt(JsonNode node, String... names) {
+        Double d = parseNumericDouble(node, names);
+        return d != null ? (int) Math.round(d) : null;
+    }
+
+    private Double parseNumericDouble(JsonNode node, String... names) {
+        if (node == null || node.isNull()) return null;
+        for (String name : names) {
+            JsonNode val = node.get(name);
+            if (val == null || val.isNull()) continue;
+            if (val.isNumber()) {
+                double d = val.asDouble();
+                if (!Double.isNaN(d) && !Double.isInfinite(d)) return d;
+            } else if (val.isTextual()) {
+                String s = val.asText().trim().replace("%", "");
+                if (s.matches("-?\\d+(\\.\\d+)?")) {
+                    try {
+                        return Double.parseDouble(s);
+                    } catch (NumberFormatException ignored) {}
+                }
+            }
+        }
+        return null;
+    }
+
+    private String computePunctualityGrade(Double ontimePct, Integer avgArrDelay) {
+        if (ontimePct != null) {
+            if (ontimePct >= 90.0) return "A+";
+            if (ontimePct >= 80.0) return "A";
+            if (ontimePct >= 65.0) return "B";
+            if (ontimePct >= 50.0) return "C";
+            return "D";
+        }
+        if (avgArrDelay != null) {
+            if (avgArrDelay <= 5) return "A+";
+            if (avgArrDelay <= 15) return "A";
+            if (avgArrDelay <= 30) return "B";
+            if (avgArrDelay <= 60) return "C";
+            return "D";
+        }
+        return null;
     }
 
     public TrainFareDTO getTrainFare(String trainNumber, String source, String destination) {
