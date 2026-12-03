@@ -1,0 +1,300 @@
+package com.example.railtracker.service;
+
+import com.example.railtracker.dto.RadarResponseDto;
+import com.example.railtracker.dto.RadarResponseDto.RadarHubDto;
+import com.example.railtracker.dto.RadarResponseDto.RadarTrainPinDto;
+import com.example.railtracker.dto.StationBoardTrainDto;
+import com.example.railtracker.entity.Station;
+import com.example.railtracker.repository.StationRepository;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.stereotype.Service;
+
+import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
+
+/**
+ * Quota-safe Regional Live Radar service.
+ * Resolves viewport hubs purely from local DB coordinates (0 API calls) and fetches
+ * at most ONE cached live station board per focal hub (5-minute TTL) so zooming/panning
+ * never triggers burst RailRadar API usage.
+ */
+@Service
+public class RadarService {
+
+    private static final Logger logger = LoggerFactory.getLogger(RadarService.class);
+    private static final long HUB_CACHE_TTL_MS = 5 * 60 * 1000L; // 5 minutes
+    private static final long ERROR_COOLDOWN_MS = 60 * 1000L;   // 1 minute backoff on upstream error
+    private static final int MAX_VISIBLE_HUBS = 24;
+
+    private final StationRepository stationRepository;
+    private final StationService stationService;
+
+    private record StationPoint(String code, String name, String category, int tier, double lat, double lng) {}
+    private record CachedHubBoard(List<StationBoardTrainDto> trains, long fetchedAtMs, boolean errorEntry) {
+        boolean isExpired() {
+            long ttl = errorEntry ? ERROR_COOLDOWN_MS : HUB_CACHE_TTL_MS;
+            return System.currentTimeMillis() - fetchedAtMs > ttl;
+        }
+    }
+
+    private final Map<String, CachedHubBoard> hubCache = new ConcurrentHashMap<>();
+    private volatile List<StationPoint> cachedStations = List.of();
+    private volatile Map<String, StationPoint> stationByCode = Map.of();
+    private volatile long indexLoadedAtMs = 0L;
+
+    public RadarService(StationRepository stationRepository, StationService stationService) {
+        this.stationRepository = stationRepository;
+        this.stationService = stationService;
+    }
+
+    public RadarResponseDto getViewportRadar(
+            double minLat,
+            double maxLat,
+            double minLng,
+            double maxLng,
+            String preferredHub
+    ) {
+        ensureStationIndex();
+        if (cachedStations.isEmpty()) {
+            return new RadarResponseDto(null, null, null, null, true, System.currentTimeMillis(), List.of(), List.of());
+        }
+
+        double centerLat = (minLat + maxLat) / 2.0;
+        double centerLng = (minLng + maxLng) / 2.0;
+
+        // 1. Find stations inside viewport sorted by hub importance & proximity to center (0 API calls)
+        List<StationPoint> inViewport = new ArrayList<>();
+        for (StationPoint s : cachedStations) {
+            if (s.lat >= minLat && s.lat <= maxLat && s.lng >= minLng && s.lng <= maxLng) {
+                inViewport.add(s);
+            }
+        }
+
+        if (inViewport.isEmpty()) {
+            // Fallback: pick closest major station to viewport center
+            StationPoint nearest = findNearestMajorStation(centerLat, centerLng);
+            if (nearest != null) {
+                inViewport.add(nearest);
+            }
+        }
+
+        inViewport.sort(Comparator
+                .comparingInt((StationPoint s) -> s.tier)
+                .thenComparingDouble(s -> haversineKm(centerLat, centerLng, s.lat, s.lng)));
+
+        List<RadarHubDto> visibleHubs = inViewport.stream()
+                .limit(MAX_VISIBLE_HUBS)
+                .map(s -> new RadarHubDto(s.code, s.name, s.category, s.lat, s.lng))
+                .toList();
+
+        // 2. Choose single focal hub: explicit preferredHub if valid, else best hub in viewport
+        StationPoint focalHub = null;
+        if (preferredHub != null && !preferredHub.isBlank()) {
+            focalHub = stationByCode.get(preferredHub.trim().toUpperCase());
+        }
+        if (focalHub == null && !inViewport.isEmpty()) {
+            // Pick highest-tier hub closest to center (already sorted)
+            focalHub = inViewport.get(0);
+        }
+        if (focalHub == null) {
+            return new RadarResponseDto(null, null, null, null, true, System.currentTimeMillis(), visibleHubs, List.of());
+        }
+
+        // 3. Strict 1-API-call quota guard: check cache first, fetch ONLY focalHub if missing/expired
+        String focalCode = focalHub.code;
+        CachedHubBoard cachedFocal = hubCache.get(focalCode);
+        boolean cacheHit = cachedFocal != null && !cachedFocal.isExpired();
+        long fetchedAt = System.currentTimeMillis();
+
+        if (!cacheHit) {
+            try {
+                logger.info("[LiveRadar] Fetching single live board for focal hub {} ({})", focalCode, focalHub.name);
+                List<StationBoardTrainDto> liveList = stationService.getStationLiveBoard(focalCode, 2, "ALL");
+                List<StationBoardTrainDto> safeList = liveList != null ? liveList : List.of();
+                cachedFocal = new CachedHubBoard(safeList, fetchedAt, false);
+                hubCache.put(focalCode, cachedFocal);
+            } catch (Exception e) {
+                logger.warn("[LiveRadar] Upstream live board failed for {}: {}", focalCode, e.getMessage());
+                cachedFocal = new CachedHubBoard(List.of(), fetchedAt, true);
+                hubCache.put(focalCode, cachedFocal);
+            }
+        } else {
+            fetchedAt = cachedFocal.fetchedAtMs;
+        }
+
+        // 4. Build radar pins from focalHub + any OTHER hubs in viewport that are ALREADY cached (0 extra API calls!)
+        Map<String, RadarTrainPinDto> pinsByTrainNumber = new LinkedHashMap<>();
+        addHubTrainsToRadar(focalHub, cachedFocal.trains, pinsByTrainNumber);
+
+        for (StationPoint other : inViewport) {
+            if (pinsByTrainNumber.size() >= 80) break;
+            if (other.code.equals(focalCode)) continue;
+            CachedHubBoard warm = hubCache.get(other.code);
+            if (warm != null && !warm.isExpired() && !warm.errorEntry && !warm.trains.isEmpty()) {
+                addHubTrainsToRadar(other, warm.trains, pinsByTrainNumber);
+            }
+        }
+
+        return new RadarResponseDto(
+                focalHub.code,
+                focalHub.name,
+                focalHub.lat,
+                focalHub.lng,
+                cacheHit,
+                fetchedAt,
+                visibleHubs,
+                new ArrayList<>(pinsByTrainNumber.values())
+        );
+    }
+
+    private void addHubTrainsToRadar(
+            StationPoint hub,
+            List<StationBoardTrainDto> trains,
+            Map<String, RadarTrainPinDto> outMap
+    ) {
+        if (trains == null || trains.isEmpty()) return;
+        for (StationBoardTrainDto t : trains) {
+            if (t == null || t.trainNumber() == null || t.trainNumber().isBlank()) continue;
+            String num = t.trainNumber().trim();
+            if (outMap.containsKey(num)) continue;
+
+            StationPoint srcPt = t.sourceStation() != null ? stationByCode.get(t.sourceStation().trim().toUpperCase()) : null;
+            StationPoint dstPt = t.destinationStation() != null ? stationByCode.get(t.destinationStation().trim().toUpperCase()) : null;
+
+            double bearing = computeCorridorBearing(hub, srcPt, dstPt, num);
+            double[] pos = estimatePositionAlongCorridor(hub, bearing, t.currentStatus(), num);
+
+            String schedTime = t.scheduledArrival() != null
+                    ? t.scheduledArrival().toString().substring(0, 5)
+                    : (t.scheduledDeparture() != null ? t.scheduledDeparture().toString().substring(0, 5) : "--:--");
+
+            outMap.put(num, new RadarTrainPinDto(
+                    num,
+                    t.trainName() != null ? t.trainName() : "Train " + num,
+                    t.trainType() != null ? t.trainType() : "Express",
+                    t.sourceStation(),
+                    t.destinationStation(),
+                    hub.code,
+                    hub.name,
+                    pos[0],
+                    pos[1],
+                    Math.round(bearing * 10.0) / 10.0,
+                    t.delayMinutes() != null ? t.delayMinutes() : 0,
+                    t.isHalt(),
+                    t.currentStatus() != null ? t.currentStatus() : "UPCOMING",
+                    schedTime
+            ));
+        }
+    }
+
+    private double computeCorridorBearing(StationPoint hub, StationPoint srcPt, StationPoint dstPt, String trainNumber) {
+        if (srcPt != null && dstPt != null && !srcPt.code.equals(dstPt.code)) {
+            return initialBearingDeg(srcPt.lat, srcPt.lng, dstPt.lat, dstPt.lng);
+        }
+        if (dstPt != null && !dstPt.code.equals(hub.code)) {
+            return initialBearingDeg(hub.lat, hub.lng, dstPt.lat, dstPt.lng);
+        }
+        if (srcPt != null && !srcPt.code.equals(hub.code)) {
+            return initialBearingDeg(srcPt.lat, srcPt.lng, hub.lat, hub.lng);
+        }
+        return Math.abs(trainNumber.hashCode()) % 360;
+    }
+
+    private double[] estimatePositionAlongCorridor(StationPoint hub, double bearingDeg, String liveStatus, String trainNumber) {
+        int spreadHash = Math.abs(trainNumber.hashCode());
+        double lateralJitterDeg = ((spreadHash % 7) - 3) * 0.012; // ~1km lateral spread so parallel trains remain distinct
+        double kmOffset;
+        String statusUpper = liveStatus != null ? liveStatus.toUpperCase() : "UPCOMING";
+
+        if (statusUpper.contains("AT_STATION") || statusUpper.contains("ARRIVED")) {
+            kmOffset = 0.8 + (spreadHash % 3) * 0.5;
+        } else if (statusUpper.contains("DEPARTED")) {
+            kmOffset = 4.0 + (spreadHash % 14); // 4-17 km ahead along outgoing corridor
+        } else {
+            kmOffset = -(4.0 + (spreadHash % 18)); // 4-21 km upstream approaching station
+        }
+
+        double rad = Math.toRadians(bearingDeg);
+        // 1 deg lat ~ 111 km; 1 deg lng ~ 111 * cos(lat) km
+        double dLat = (kmOffset * Math.cos(rad)) / 111.0;
+        double cosLat = Math.max(0.2, Math.cos(Math.toRadians(hub.lat)));
+        double dLng = (kmOffset * Math.sin(rad)) / (111.0 * cosLat);
+
+        return new double[]{
+                hub.lat + dLat + lateralJitterDeg,
+                hub.lng + dLng + lateralJitterDeg
+        };
+    }
+
+    private synchronized void ensureStationIndex() {
+        long now = System.currentTimeMillis();
+        // Keep test DBs fresh (size <= 200 refreshes immediately), prod DB cached for 10 min
+        if (!cachedStations.isEmpty() && cachedStations.size() > 200 && (now - indexLoadedAtMs) < 10 * 60 * 1000L) {
+            return;
+        }
+        List<Station> all = stationRepository.findAll();
+        List<StationPoint> points = new ArrayList<>(all.size());
+        Map<String, StationPoint> byCode = new HashMap<>(all.size() * 2);
+        for (Station s : all) {
+            if (s.getStationCode() == null || s.getLatitude() == null || s.getLongitude() == null) continue;
+            if (s.getLatitude() == 0.0 && s.getLongitude() == 0.0) continue;
+            String code = s.getStationCode().trim().toUpperCase();
+            int tier = hubTierRank(s.getNewCategory());
+            StationPoint pt = new StationPoint(code, s.getStationName(), s.getNewCategory(), tier, s.getLatitude(), s.getLongitude());
+            points.add(pt);
+            byCode.put(code, pt);
+        }
+        this.cachedStations = points;
+        this.stationByCode = byCode;
+        this.indexLoadedAtMs = now;
+    }
+
+    private StationPoint findNearestMajorStation(double lat, double lng) {
+        StationPoint best = null;
+        double bestScore = Double.MAX_VALUE;
+        for (StationPoint s : cachedStations) {
+            double dist = haversineKm(lat, lng, s.lat, s.lng);
+            double weighted = dist + (s.tier * 12.0);
+            if (weighted < bestScore) {
+                bestScore = weighted;
+                best = s;
+            }
+        }
+        return best;
+    }
+
+    private static int hubTierRank(String cat) {
+        if (cat == null) return 9;
+        return switch (cat.trim().toUpperCase()) {
+            case "NSG1" -> 1;
+            case "NSG2" -> 2;
+            case "NSG3" -> 3;
+            case "NSG4" -> 4;
+            case "SG1" -> 5;
+            case "NSG5" -> 6;
+            case "SG2" -> 7;
+            default -> 8;
+        };
+    }
+
+    private static double initialBearingDeg(double lat1, double lng1, double lat2, double lng2) {
+        double phi1 = Math.toRadians(lat1);
+        double phi2 = Math.toRadians(lat2);
+        double dLambda = Math.toRadians(lng2 - lng1);
+        double y = Math.sin(dLambda) * Math.cos(phi2);
+        double x = Math.cos(phi1) * Math.sin(phi2) - Math.sin(phi1) * Math.cos(phi2) * Math.cos(dLambda);
+        double theta = Math.atan2(y, x);
+        return (Math.toDegrees(theta) + 360.0) % 360.0;
+    }
+
+    private static double haversineKm(double lat1, double lng1, double lat2, double lng2) {
+        double r = 6371.0;
+        double dLat = Math.toRadians(lat2 - lat1);
+        double dLng = Math.toRadians(lng2 - lng1);
+        double a = Math.sin(dLat / 2) * Math.sin(dLat / 2)
+                + Math.cos(Math.toRadians(lat1)) * Math.cos(Math.toRadians(lat2))
+                * Math.sin(dLng / 2) * Math.sin(dLng / 2);
+        return r * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+    }
+}

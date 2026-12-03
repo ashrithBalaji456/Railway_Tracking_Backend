@@ -439,6 +439,8 @@ cp .env.example .env     # then edit values
 | **Auth** | `POST` | `/api/v1/auth/login` | ❌ | User login returning JWT Bearer token |
 | **Auth** | `GET` | `/api/v1/auth/me` | ✅ | Current authenticated user profile |
 | **Trains** | `GET` | `/api/v1/trains` | ❌ | Search trains by name or number |
+| **Trains** | `GET` | `/api/v1/trains/catalog` | ❌ | Retrieve compact synchronized train catalog string |
+| **Trains** | `GET` | `/api/v1/trains/sync-status` | ❌ | Check 24-hour compressed train catalog sync status |
 | **Trains** | `GET` | `/api/v1/trains/{trainNumber}` | ❌ | Full train schedule & metadata |
 | **Trains** | `GET` | `/api/v1/trains/{trainNumber}/live` | ❌ | Real-time GPS location, run status & delay |
 | **Trains** | `GET` | `/api/v1/trains/{trainNumber}/route` | ❌ | Station-by-station route schedule |
@@ -446,6 +448,7 @@ cp .env.example .env     # then edit values
 | **Trains** | `GET` | `/api/v1/trains/{trainNumber}/fare` | ❌ | Class fare breakdown (1A, 2A, 3A, SL, etc.) |
 | **Trains** | `GET` | `/api/v1/trains/between` | ❌ | Direct and alternative trains between station pair |
 | **Stations** | `GET` | `/api/v1/stations` | ❌ | Station search & autocomplete |
+| **Stations** | `GET` | `/api/v1/stations/radar` | ❌ | Quota-safe regional Live Radar focal hub & directional train pins |
 | **Stations** | `GET` | `/api/v1/stations/{code}` | ❌ | Station metadata, platform & junction details |
 | **Stations** | `GET` | `/api/v1/stations/{code}/trains` | ❌ | Station departure board trains |
 | **Stations** | `GET` | `/api/v1/stations/{code}/live` | ❌ | Real-time station live board (2-8 hours ahead) |

@@ -121,6 +121,9 @@ This document is engineered for software engineers, systems architects, students
 19. [📊 IRCTC Chart Preparation Alert & Notification Engine](#19-irctc-chart-preparation-alert--notification-engine)
 20. [🚨 Route Disruption & Safety Advisory Email Engine](#20-route-disruption--safety-advisory-email-engine)
 21. [📘 Master Step-by-Step Notification & Email Services Guide](#21-master-step-by-step-notification--email-services-guide)
+22. [🏙️ Multi-Station Corridor Clusters & Dynamic Nearby Discovery Engine](#22-multi-station-corridor-clusters--dynamic-nearby-discovery-engine)
+23. [🔄 Scheduled 24-Hour Compressed Train Catalog Sync & Live Registry Fallback](#23-scheduled-24-hour-compressed-train-catalog-sync--live-registry-fallback)
+24. [📡 Quota-Safe Regional Live Radar Engine (`RadarService` & `/api/v1/stations/radar`)](#24-quota-safe-regional-live-radar-engine-radarservice--apiv1stationsradar)
 
 ## 1. High-Level Architecture & Request Flow
 
@@ -3413,4 +3416,46 @@ Set<String> allowedCategories = Set.of("NSG1", "NSG2", "NSG3", "NSG4");
 3. **Frontend Presentation:**
    * Exact matches are displayed without extra badges.
    * Trains terminating or departing from sibling cluster stations display the distinct purple **`Nearby`** badge with the exact station code and name.
+
+---
+
+## 23. Scheduled 24-Hour Compressed Train Catalog Sync & Live Registry Fallback
+
+To ensure newly launched Indian Railways services (such as `0xxxx` special trains) are discovered automatically while updating stale names or endpoints without manual database re-seeding, the backend runs a lightweight daily catalog synchronizer.
+
+### 23.1. Architecture & External Feed (`RailRadarClient` / `RailwayDataProvider`)
+- **Provider Contract:** `RailwayDataProvider.getCompressedTrains()` implemented by `RailRadarDataProvider` and `RailRadarClient.getCompressedTrains()`.
+- **Upstream Endpoint:** Calls RailRadar `GET /v1/lookup/trains/compressed` (1 API call per 24 hours).
+- **24-Hour Scheduler:** `TrainCatalogSyncService.scheduledCatalogSync()` is annotated with:
+  - `@Scheduled(initialDelayString = "${app.railradar.catalog-sync.initial-delay-ms:45000}", fixedRateString = "${app.railradar.catalog-sync.interval-ms:86400000}")`
+  - Guarded by `app.railradar.catalog-sync.enabled` (`true` in production, configurable in tests).
+  - Performs batched inserts/updates (`BATCH_SIZE = 500`) using `TransactionTemplate`, classifies train types via `TrainCategoryHelper`, and evicts `CacheConfig` train lookup caches when updates occur.
+
+### 23.2. Live Search Fallback & Persistence (`TrainServiceImpl` & `TrainController`)
+- `GET /api/v1/trains/catalog` — Returns the compact catalog payload cached under `@Cacheable` (`trains:catalog`) so the Frontend can hydrate its in-memory autocomplete dictionary on boot without extra upstream calls.
+- `GET /api/v1/trains/sync-status` — Exposes the last sync summary (`added`, `updated`, `feedTotal`, `syncedAt`, `status`).
+- When a user searches or requests a train not yet present locally, `TrainServiceImpl` queries `railwayDataProvider` live, infers category metadata via `TrainCategoryHelper`, and persists the discovered `Train` record to PostgreSQL so subsequent lookups resolve locally.
+- Verified by `TrainCatalogSyncAndSearchTest`.
+
+---
+
+## 24. Quota-Safe Regional Live Radar Engine (`RadarService` & `/api/v1/stations/radar`)
+
+### 24.1. Endpoint & DTO Contracts
+- **Endpoint:** `GET /api/v1/stations/radar?minLat=...&maxLat=...&minLng=...&maxLng=...&hub=...` on [StationController.java](src/main/java/com/example/railtracker/controller/StationController.java) (permitted publicly via `SecurityConfig.java` alongside `/api/v1/stations/**`).
+- **Response DTO:** `RadarResponseDto(hubCode, hubName, hubLat, hubLng, cacheHit, fetchedAtEpochMs, visibleHubs, trains)` with nested records `RadarHubDto` and `RadarTrainPinDto`.
+
+### 24.2. Strict Single-Call Quota Protection (`RadarService.java`)
+Because RailRadar's public API has no pan-India bounding-box live stream, `RadarService` is architected to never trigger burst calls while users pan and zoom:
+1. **Zero-Cost Local Viewport Discovery:** Indexes stations (`stationCode`, `stationName`, `newCategory`, `latitude`, `longitude`) from `StationRepository.findAll()` in memory.
+2. **Single Focal Hub Selection:** Sorts viewport stations by category rank (`hubTierRank`: `NSG1` = 1 through `NSG5`/`SG2`) and Haversine distance to viewport center, falling back to the nearest major station if the viewport contains none. Supports overriding with `preferredHub` (`?hub=CODE`).
+3. **5-Minute Per-Hub Cache & 60s Error Cooldown:**
+   - `HUB_CACHE_TTL_MS = 5 * 60 * 1000L` (5 minutes)
+   - `ERROR_COOLDOWN_MS = 60 * 1000L` (60 seconds backoff on upstream errors)
+   - Executes **at most 1 call** to `stationService.getStationLiveBoard(focalCode, 2, "ALL")` only when `focalCode` is uncached or expired, while zero-cost merging pins from any *already-cached* hubs inside the current viewport (capped at 80 pins).
+4. **Local Vector & Corridor Offset Computation:**
+   - `computeCorridorBearing(...)` derives directional heading degrees (`0–360°`) from source/destination/hub coordinates.
+   - `estimatePositionAlongCorridor(...)` positions trains upstream (`UPCOMING`), near-platform (`AT_STATION` / `ARRIVED`), or downstream (`DEPARTED`) using `StationBoardTrainDto.currentStatus()` with subtle deterministic lateral spread so parallel trains remain clickable.
+- Verified by `RadarServiceQuotaTest` (`times(1)` invocation enforcement across viewport pans).
+
 
