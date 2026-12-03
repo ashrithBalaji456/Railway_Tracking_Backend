@@ -4,6 +4,7 @@ import com.example.railtracker.client.RailwayDataProvider;
 import com.example.railtracker.client.RailRadarClient;
 import com.example.railtracker.client.RailRadarClient.*;
 import com.example.railtracker.dto.*;
+import com.example.railtracker.util.TrainCategoryHelper;
 import org.springframework.stereotype.Service;
 import com.example.railtracker.exception.ResourceNotFoundException;
 import java.time.LocalDateTime;
@@ -103,6 +104,37 @@ public class RailRadarDataProvider implements RailwayDataProvider {
                     .collect(Collectors.toList());
         } catch (Exception e) {
             logger.warn("Failed to search trains externally for query: {}. Returning empty list fallback.", query, e);
+            return List.of();
+        }
+    }
+
+    @Override
+    public List<TrainDto> getCompressedTrainsLookup() {
+        try {
+            return client.getCompressedTrainsLookup().stream()
+                    .filter(t -> t.trainNumber() != null && !t.trainNumber().isBlank())
+                    .map(t -> {
+                        String num = t.trainNumber().trim();
+                        String name = (t.trainName() != null && !t.trainName().isBlank()) ? t.trainName().trim() : "Train " + num;
+                        String type = TrainCategoryHelper.inferTrainType(num, name);
+                        String category = TrainCategoryHelper.determineCategory(num, name, type);
+                        return new TrainDto(
+                                num,
+                                name,
+                                type,
+                                category,
+                                t.sourceStation(),
+                                t.destinationStation(),
+                                null,
+                                null,
+                                "Daily",
+                                true,
+                                null
+                        );
+                    })
+                    .collect(Collectors.toList());
+        } catch (Exception e) {
+            logger.warn("Failed to fetch compressed trains lookup from RailRadar: {}", e.getMessage());
             return List.of();
         }
     }

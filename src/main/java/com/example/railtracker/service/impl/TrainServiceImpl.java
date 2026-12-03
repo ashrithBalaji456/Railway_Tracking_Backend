@@ -10,8 +10,12 @@ import com.example.railtracker.repository.StationRepository;
 import com.example.railtracker.repository.TrainRepository;
 import com.example.railtracker.repository.TrainStationRepository;
 import com.example.railtracker.service.TrainService;
+import com.example.railtracker.util.TrainCategoryHelper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.cache.Cache;
+import org.springframework.cache.CacheManager;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.cache.annotation.Cacheable;
@@ -27,53 +31,77 @@ public class TrainServiceImpl implements TrainService {
     private final StationRepository stationRepository;
     private final TrainStationRepository trainStationRepository;
     private final RailwayDataProvider railwayDataProvider;
+    private final CacheManager cacheManager;
 
     public TrainServiceImpl(
             TrainRepository trainRepository,
             StationRepository stationRepository,
             TrainStationRepository trainStationRepository,
             RailwayDataProvider railwayDataProvider) {
+        this(trainRepository, stationRepository, trainStationRepository, railwayDataProvider, null);
+    }
+
+    @Autowired
+    public TrainServiceImpl(
+            TrainRepository trainRepository,
+            StationRepository stationRepository,
+            TrainStationRepository trainStationRepository,
+            RailwayDataProvider railwayDataProvider,
+            @Autowired(required = false) CacheManager cacheManager) {
         this.trainRepository = trainRepository;
         this.stationRepository = stationRepository;
         this.trainStationRepository = trainStationRepository;
         this.railwayDataProvider = railwayDataProvider;
+        this.cacheManager = cacheManager;
     }
 
     @Override
-    @Transactional(readOnly = true)
-    @Cacheable(value = "trains:search", key = "#query")
+    @Transactional
+    @Cacheable(
+            value = "trains:search",
+            key = "#query != null ? #query.trim().toLowerCase() : ''",
+            unless = "#result == null || #result.isEmpty()"
+    )
     public List<TrainDto> searchTrains(String query) {
         if (query == null || query.isBlank()) {
             return List.of();
         }
 
         String cleanQuery = query.trim();
-        logger.debug("Searching trains locally with query: {}", cleanQuery);
+        logger.debug("Searching trains with query: {}", cleanQuery);
 
         boolean isNumeric = cleanQuery.matches("\\d+");
 
         if (isNumeric) {
-            // Train Number search:
-            // When query is a 5-digit number, cross-check with live RailRadar provider first to heal stale/incorrect DB info
-            if (cleanQuery.matches("\\d{5}")) {
-                try {
-                    TrainDto liveTrain = railwayDataProvider.getTrainDetails(cleanQuery);
-                    if (liveTrain != null && liveTrain.trainNumber() != null && !liveTrain.trainNumber().isBlank()) {
-                        saveTrainIfMissing(liveTrain);
-                        Train updated = trainRepository.findByTrainNumber(cleanQuery).orElse(null);
-                        if (updated != null) {
-                            return List.of(mapToDto(updated));
+            // Exact 5-digit lookup: check local DB first (kept fresh by 24h compressed catalog sync)
+            if (cleanQuery.length() >= 5) {
+                Optional<Train> exactOpt = trainRepository.findByTrainNumber(cleanQuery);
+                if (exactOpt.isPresent()) {
+                    return List.of(mapToDto(exactOpt.get()));
+                }
+
+                // Brand-new special train not yet in DB: query RailRadar live, persist, and return immediately
+                if (cleanQuery.length() == 5) {
+                    try {
+                        logger.info("Train {} not found locally during search. Fetching live from RailRadar...", cleanQuery);
+                        TrainDto extTrain = railwayDataProvider.getTrainDetails(cleanQuery);
+                        if (extTrain != null && extTrain.trainNumber() != null && !extTrain.trainNumber().isBlank()) {
+                            saveTrainIfMissing(extTrain);
+                            return List.of(
+                                    trainRepository.findByTrainNumber(cleanQuery)
+                                            .map(this::mapToDto)
+                                            .orElseGet(() -> enrichDtoStations(extTrain))
+                            );
                         }
+                    } catch (Exception e) {
+                        logger.debug("External lookup for train {} returned no result: {}", cleanQuery, e.getMessage());
                     }
-                } catch (Exception e) {
-                    logger.debug("Live RailRadar cross-check for train {} during search skipped: {}", cleanQuery, e.getMessage());
                 }
             }
 
-            // Suggest 5 trains matching format/prefix (e.g. 12, 20, 22, 01, 14...)
+            // Prefix matches in local DB (for 1-4 digit partial typing)
             List<Train> prefixMatches = trainRepository.findByTrainNumberStartingWith(cleanQuery);
             if (!prefixMatches.isEmpty()) {
-                // If user entered a full 5-digit number, return exact match
                 Train exactMatch = prefixMatches.stream()
                         .filter(t -> t.getTrainNumber().equals(cleanQuery))
                         .findFirst()
@@ -82,8 +110,6 @@ public class TrainServiceImpl implements TrainService {
                 if (exactMatch != null && cleanQuery.length() >= 5) {
                     return List.of(mapToDto(exactMatch));
                 }
-
-                // If 5 or fewer matches exist, return all
                 if (prefixMatches.size() <= 5) {
                     return prefixMatches.stream().map(this::mapToDto).collect(Collectors.toList());
                 }
@@ -92,8 +118,6 @@ public class TrainServiceImpl implements TrainService {
                 if (exactMatch != null) {
                     selected.add(exactMatch);
                 }
-
-                // Evenly distribute 5 train numbers across the entire format series
                 double step = (double) prefixMatches.size() / 5.0;
                 for (int i = 0; i < 5 && selected.size() < 5; i++) {
                     int idx = (int) (i * step);
@@ -102,164 +126,101 @@ public class TrainServiceImpl implements TrainService {
                         selected.add(candidate);
                     }
                 }
-
-                // Fill up to 5 if needed
                 for (Train t : prefixMatches) {
                     if (selected.size() >= 5) break;
                     if (!selected.contains(t)) {
                         selected.add(t);
                     }
                 }
-
                 return selected.stream().map(this::mapToDto).collect(Collectors.toList());
             }
 
-            // Fallback: match train numbers containing the digits locally
             List<Train> containsMatches = trainRepository.searchTrains(cleanQuery);
             if (!containsMatches.isEmpty()) {
                 return containsMatches.stream().limit(5).map(this::mapToDto).collect(Collectors.toList());
             }
 
-            // If a specific 5-digit train number was entered and not found locally, query external provider and auto-seed
-            if (cleanQuery.length() == 5) {
-                try {
-                    logger.info("Train {} not found locally during search. Fetching from external provider...", cleanQuery);
-                    TrainDto extTrain = railwayDataProvider.getTrainDetails(cleanQuery);
-                    if (extTrain != null && extTrain.trainNumber() != null) {
-                        saveTrainIfMissing(extTrain);
-                        return List.of(extTrain);
-                    }
-                } catch (Exception e) {
-                    logger.debug("External lookup for train {} returned no result: {}", cleanQuery, e.getMessage());
-                }
-            }
-
-            // If no real trains match the typed number, provide format-matching 5-digit train suggestions
-            if (cleanQuery.length() <= 5) {
-                return generateFormatMatchingTrainSuggestions(cleanQuery);
-            }
-
-            return List.of();
-        } else {
-            // Train Name search: suggest by train name (prefix matches prioritized, then contains)
-            List<Train> nameMatches = trainRepository.searchByTrainName(
-                    cleanQuery,
-                    org.springframework.data.domain.PageRequest.of(0, 15)
-            );
-            if (!nameMatches.isEmpty()) {
-                return nameMatches.stream().map(this::mapToDto).collect(Collectors.toList());
-            }
-
-            // Fallback search across local trains
-            List<Train> localTrains = trainRepository.searchTrains(cleanQuery);
-            if (!localTrains.isEmpty()) {
-                return localTrains.stream().limit(10).map(this::mapToDto).collect(Collectors.toList());
-            }
-
-            // If not found locally by name, query external provider and auto-seed returned trains
+            // Fallback to external lookup for partial numbers instead of synthesizing fake trains
             try {
-                logger.info("Train name '{}' not found locally. Searching external provider...", cleanQuery);
                 List<TrainDto> extMatches = railwayDataProvider.searchTrains(cleanQuery);
                 if (extMatches != null && !extMatches.isEmpty()) {
                     for (TrainDto t : extMatches) {
                         saveTrainIfMissing(t);
                     }
-                    return extMatches.stream().limit(5).collect(Collectors.toList());
+                    return extMatches.stream().limit(5).map(this::enrichDtoStations).collect(Collectors.toList());
                 }
             } catch (Exception e) {
-                logger.debug("External train search for '{}' failed: {}", cleanQuery, e.getMessage());
+                logger.debug("External numeric search for '{}' failed: {}", cleanQuery, e.getMessage());
             }
 
             return List.of();
+        } else {
+            // Train Name search: prioritize local DB, supplement from RailRadar if fewer than 5 matches
+            Map<String, TrainDto> merged = new LinkedHashMap<>();
+
+            List<Train> nameMatches = trainRepository.searchByTrainName(
+                    cleanQuery,
+                    org.springframework.data.domain.PageRequest.of(0, 15)
+            );
+            for (Train t : nameMatches) {
+                merged.putIfAbsent(t.getTrainNumber(), mapToDto(t));
+            }
+
+            if (merged.size() < 5) {
+                List<Train> localTrains = trainRepository.searchTrains(cleanQuery);
+                for (Train t : localTrains) {
+                    if (merged.size() >= 15) break;
+                    merged.putIfAbsent(t.getTrainNumber(), mapToDto(t));
+                }
+            }
+
+            if (merged.size() < 5) {
+                try {
+                    logger.info("Supplementing train name search '{}' from external provider...", cleanQuery);
+                    List<TrainDto> extMatches = railwayDataProvider.searchTrains(cleanQuery);
+                    if (extMatches != null) {
+                        for (TrainDto ext : extMatches) {
+                            if (ext == null || ext.trainNumber() == null || ext.trainNumber().isBlank()) continue;
+                            saveTrainIfMissing(ext);
+                            merged.putIfAbsent(ext.trainNumber().trim(), enrichDtoStations(ext));
+                            if (merged.size() >= 15) break;
+                        }
+                    }
+                } catch (Exception e) {
+                    logger.debug("External train search for '{}' failed: {}", cleanQuery, e.getMessage());
+                }
+            }
+
+            return new ArrayList<>(merged.values());
         }
     }
 
-    private static final String[][] ROUTE_HUBS = {
-            {"NDLS", "BZA", "New Delhi", "Vijayawada", "1400", "1260"},
-            {"HYB", "MS", "Hyderabad Deccan", "Chennai Egmore", "660", "720"},
-            {"CSMT", "HWH", "Mumbai CSMT", "Howrah", "1960", "1800"},
-            {"SC", "NDLS", "Secunderabad", "New Delhi", "1670", "1440"},
-            {"BZA", "MAS", "Vijayawada", "Chennai Central", "430", "420"},
-            {"PUNE", "CSMT", "Pune Junction", "Mumbai CSMT", "190", "195"},
-            {"SBC", "MAS", "KSR Bengaluru", "Chennai Central", "360", "360"}
-    };
+    private TrainDto enrichDtoStations(TrainDto dto) {
+        return new TrainDto(
+                dto.trainNumber(),
+                dto.trainName(),
+                dto.trainType(),
+                dto.category(),
+                resolveStationName(dto.sourceStation()),
+                resolveStationName(dto.destinationStation()),
+                dto.distance(),
+                dto.duration(),
+                dto.runningDays(),
+                dto.active(),
+                dto.coachPosition()
+        );
+    }
 
-    private List<TrainDto> generateFormatMatchingTrainSuggestions(String prefix) {
-        if (prefix == null || prefix.isBlank() || prefix.length() > 5) {
-            return List.of();
-        }
-
-        List<String> candidateNumbers = new ArrayList<>();
-        int len = prefix.length();
-
-        if (len == 5) {
-            candidateNumbers.add(prefix);
-        } else {
-            int needed = 5 - len;
-            int[] baseOffsets = switch (needed) {
-                case 1 -> new int[]{1, 3, 5, 7, 9};
-                case 2 -> new int[]{10, 25, 50, 75, 90};
-                case 3 -> new int[]{101, 245, 510, 760, 920};
-                case 4 -> new int[]{1001, 2450, 5100, 7600, 9200};
-                default -> new int[]{1};
-            };
-
-            for (int offset : baseOffsets) {
-                String formatted = String.format("%s%0" + needed + "d", prefix, offset);
-                if (formatted.length() == 5 && !candidateNumbers.contains(formatted)) {
-                    candidateNumbers.add(formatted);
-                }
+    private void evictCatalogCache() {
+        if (cacheManager == null) return;
+        try {
+            Cache catalog = cacheManager.getCache("trains:catalog");
+            if (catalog != null) {
+                catalog.clear();
             }
+        } catch (RuntimeException e) {
+            logger.warn("Skipped evicting trains:catalog cache (cache unavailable): {}", e.getMessage());
         }
-
-        List<TrainDto> generatedDtos = new ArrayList<>();
-        char firstChar = prefix.charAt(0);
-        String trainType = switch (firstChar) {
-            case '0' -> "Special Express";
-            case '1', '2' -> "Superfast Express";
-            case '3' -> "Suburban Express";
-            case '4' -> "Suburban EMU";
-            case '5' -> "Passenger";
-            case '6' -> "MEMU Express";
-            case '7' -> "DEMU Express";
-            case '8' -> "Suvidha Special";
-            case '9' -> "Special Superfast";
-            default -> "Express";
-        };
-
-        for (String num : candidateNumbers) {
-            var existing = trainRepository.findByTrainNumber(num);
-            if (existing.isPresent()) {
-                generatedDtos.add(mapToDto(existing.get()));
-            } else {
-                int hubIdx = Math.abs(num.hashCode()) % ROUTE_HUBS.length;
-                String[] hub = ROUTE_HUBS[hubIdx];
-                String name = num + " " + trainType;
-                String cat = determineCategory(name, trainType);
-                Train t = new Train(
-                        num,
-                        name,
-                        trainType,
-                        cat,
-                        hub[0],
-                        hub[1],
-                        Integer.parseInt(hub[4]),
-                        Integer.parseInt(hub[5]),
-                        "Daily",
-                        "ENG,SLR,GS,S1,S2,S3,B1,B2,A1,GS,SLR"
-                );
-                try {
-                    Train saved = trainRepository.save(t);
-                    generatedDtos.add(mapToDto(saved));
-                    logger.info("Generated and auto-seeded format-matching 5-digit train {} ({})", num, name);
-                } catch (Exception e) {
-                    logger.warn("Could not save synthetic train {}: {}", num, e.getMessage());
-                    generatedDtos.add(mapToDto(t));
-                }
-            }
-        }
-
-        return generatedDtos;
     }
 
     private void saveTrainIfMissing(TrainDto externalTrain) {
@@ -283,6 +244,7 @@ public class TrainServiceImpl implements TrainService {
                         externalTrain.coachPosition()
                 );
                 trainRepository.save(train);
+                evictCatalogCache();
                 logger.info("Saved train {} ({}) locally with coachPosition", externalTrain.trainNumber(), name);
             } else {
                 Train train = existingOpt.get();
@@ -336,6 +298,7 @@ public class TrainServiceImpl implements TrainService {
                 }
                 if (changed) {
                     trainRepository.save(train);
+                    evictCatalogCache();
                 }
             }
         } catch (Exception e) {
@@ -412,6 +375,7 @@ public class TrainServiceImpl implements TrainService {
                 }
                 if (changed) {
                     trainRepository.save(train);
+                    evictCatalogCache();
                 }
             }
         } catch (Exception e) {
@@ -445,19 +409,7 @@ public class TrainServiceImpl implements TrainService {
     }
 
     private String determineCategory(String trainName, String trainType) {
-        String text = ((trainName != null ? trainName : "") + " " + (trainType != null ? trainType : "")).toUpperCase();
-        if (text.contains("VANDE BHARAT")) return "VANDE_BHARAT";
-        if (text.contains("RAJDHANI")) return "RAJDHANI";
-        if (text.contains("SHATABDI")) return "SHATABDI";
-        if (text.contains("DURONTO")) return "DURONTO";
-        if (text.contains("GARIB RATH")) return "GARIB_RATH";
-        if (text.contains("HUMSAFAR")) return "HUMSAFAR";
-        if (text.contains("TEJAS")) return "TEJAS";
-        if (text.contains("SUPERFAST") || text.contains("SF")) return "SUPERFAST";
-        if (text.contains("PASSENGER")) return "PASSENGER";
-        if (text.contains("MEMU") || text.contains("DEMU") || text.contains("EMU")) return "SUBURBAN";
-        if (text.contains("MAIL")) return "MAIL";
-        return "EXPRESS";
+        return TrainCategoryHelper.determineCategory(null, trainName, trainType);
     }
 
     @Override

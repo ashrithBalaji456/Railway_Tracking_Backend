@@ -59,8 +59,10 @@ public class CacheConfig implements CachingConfigurer {
         // Station timetable cache (30 minutes TTL)
         cacheConfigurations.put("station:trains", defaultCacheConfig.entryTtl(Duration.ofMinutes(30)));
         
-        // Static caches - long TTL (12 hours)
+        // Static & directory caches - long TTL
         cacheConfigurations.put("train:details", defaultCacheConfig.entryTtl(Duration.ofHours(12)));
+        cacheConfigurations.put("trains:search", defaultCacheConfig.entryTtl(Duration.ofMinutes(30)));
+        cacheConfigurations.put("trains:catalog", defaultCacheConfig.entryTtl(Duration.ofHours(6)));
         cacheConfigurations.put("station:lookup", defaultCacheConfig.entryTtl(Duration.ofHours(12)));
         
         // Route cache - medium TTL (1 hour)

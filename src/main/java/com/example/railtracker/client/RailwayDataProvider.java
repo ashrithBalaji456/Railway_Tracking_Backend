@@ -7,6 +7,10 @@ public interface RailwayDataProvider {
     List<StationDto> searchStations(String query);
 
     List<TrainDto> searchTrains(String query);
+
+    default List<TrainDto> getCompressedTrainsLookup() {
+        return List.of();
+    }
     
     TrainDto getTrainDetails(String trainNumber);
     

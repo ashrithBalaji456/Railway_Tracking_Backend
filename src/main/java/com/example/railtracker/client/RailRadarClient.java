@@ -180,6 +180,62 @@ public class RailRadarClient {
         return mapTrainLookup(responseNode, query);
     }
 
+    /**
+     * Fetches the full active Indian Railways catalog via GET /v1/lookup/trains/compressed.
+     * Payload is a newline-delimited pipe string: NUMBER|Name|Source|Dest
+     */
+    public List<RailRadarCompressedTrain> getCompressedTrainsLookup() {
+        JsonNode responseNode = executeGet("/lookup/trains/compressed");
+        JsonNode dataNode = dataNode(responseNode);
+        if (dataNode == null || dataNode.isNull()) {
+            return List.of();
+        }
+        if (dataNode.isTextual()) {
+            return parseCompressedTrainsText(dataNode.asText());
+        }
+        if (dataNode.isObject() && dataNode.has("trains") && dataNode.get("trains").isTextual()) {
+            return parseCompressedTrainsText(dataNode.get("trains").asText());
+        }
+        if (dataNode.isArray()) {
+            List<RailRadarCompressedTrain> items = new ArrayList<>();
+            for (JsonNode n : dataNode) {
+                if (n.isTextual()) {
+                    items.addAll(parseCompressedTrainsText(n.asText()));
+                } else {
+                    String num = text(n, "trainNumber", "number");
+                    String name = text(n, "trainName", "name");
+                    String src = stationCode(n.get("source"), text(n, "sourceStation", "source"));
+                    String dst = stationCode(n.get("destination"), text(n, "destinationStation", "destination"));
+                    if (num != null && !num.isBlank()) {
+                        items.add(new RailRadarCompressedTrain(num.trim(), name != null ? name.trim() : "", src != null ? src.trim() : "", dst != null ? dst.trim() : ""));
+                    }
+                }
+            }
+            return items;
+        }
+        return List.of();
+    }
+
+    public List<RailRadarCompressedTrain> parseCompressedTrainsText(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return List.of();
+        }
+        List<RailRadarCompressedTrain> list = new ArrayList<>();
+        String[] lines = raw.split("\\r?\\n");
+        for (String line : lines) {
+            if (line == null || line.isBlank()) continue;
+            String[] parts = line.split("\\|", 4);
+            if (parts.length < 2) continue;
+            String num = parts[0].trim();
+            if (num.isEmpty() || "NUMBER".equalsIgnoreCase(num)) continue;
+            String name = parts[1].trim();
+            String src = parts.length > 2 ? parts[2].trim().toUpperCase() : "";
+            String dst = parts.length > 3 ? parts[3].trim().toUpperCase() : "";
+            list.add(new RailRadarCompressedTrain(num, name, src, dst));
+        }
+        return list;
+    }
+
     private List<RailRadarTrain> mapTrainLookup(JsonNode responseNode, String query) {
         JsonNode dataNode = dataNode(responseNode);
         if (dataNode == null || dataNode.isNull()) return List.of();
@@ -1728,6 +1784,13 @@ public class RailRadarClient {
             @JsonAlias({"is_halt"}) Boolean isHalt,
             @JsonAlias({"current_status"}) String currentStatus,
             @JsonAlias({"arrival_day", "day_offset", "dayOffset", "day"}) Integer arrivalDay
+    ) {}
+
+    public record RailRadarCompressedTrain(
+            String trainNumber,
+            String trainName,
+            String sourceStation,
+            String destinationStation
     ) {}
 
     public record RailRadarTrainBetweenStations(

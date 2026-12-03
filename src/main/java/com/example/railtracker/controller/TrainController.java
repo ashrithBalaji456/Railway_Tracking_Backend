@@ -1,6 +1,7 @@
 package com.example.railtracker.controller;
 
 import com.example.railtracker.dto.*;
+import com.example.railtracker.service.TrainCatalogSyncService;
 import com.example.railtracker.service.TrainService;
 import com.example.railtracker.config.DataInitializer;
 import com.example.railtracker.repository.StationRepository;
@@ -19,6 +20,7 @@ public class TrainController {
     private final StationRepository stationRepository;
     private final DataInitializer dataInitializer;
     private final com.example.railtracker.service.BrevoEmailService brevoEmailService;
+    private final TrainCatalogSyncService trainCatalogSyncService;
 
     @org.springframework.beans.factory.annotation.Autowired
     public TrainController(
@@ -26,12 +28,14 @@ public class TrainController {
             TrainRepository trainRepository,
             StationRepository stationRepository,
             @org.springframework.beans.factory.annotation.Autowired(required = false) DataInitializer dataInitializer,
-            com.example.railtracker.service.BrevoEmailService brevoEmailService) {
+            com.example.railtracker.service.BrevoEmailService brevoEmailService,
+            @org.springframework.beans.factory.annotation.Autowired(required = false) TrainCatalogSyncService trainCatalogSyncService) {
         this.trainService = trainService;
         this.trainRepository = trainRepository;
         this.stationRepository = stationRepository;
         this.dataInitializer = dataInitializer;
         this.brevoEmailService = brevoEmailService;
+        this.trainCatalogSyncService = trainCatalogSyncService;
     }
 
     @GetMapping("/count")
@@ -71,6 +75,20 @@ public class TrainController {
     public ResponseEntity<ApiResponse<List<TrainDto>>> searchTrains(@RequestParam("query") String query) {
         List<TrainDto> trains = trainService.searchTrains(query);
         return ResponseEntity.ok(ApiResponse.success("Trains retrieved successfully", trains));
+    }
+
+    @GetMapping("/catalog")
+    public ResponseEntity<ApiResponse<String>> getCompactCatalog() {
+        String catalog = trainCatalogSyncService != null ? trainCatalogSyncService.getCompactCatalog() : "";
+        return ResponseEntity.ok(ApiResponse.success("Compact train catalog retrieved successfully", catalog));
+    }
+
+    @GetMapping("/sync-status")
+    public ResponseEntity<ApiResponse<Map<String, Object>>> getSyncStatus() {
+        Map<String, Object> status = trainCatalogSyncService != null
+                ? trainCatalogSyncService.getSyncStatus()
+                : Map.of("status", "UNAVAILABLE");
+        return ResponseEntity.ok(ApiResponse.success("Train catalog sync status retrieved successfully", status));
     }
 
     @GetMapping("/between")
