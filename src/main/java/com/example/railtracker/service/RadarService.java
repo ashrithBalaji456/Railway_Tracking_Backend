@@ -203,19 +203,21 @@ public class RadarService {
 
     private double[] estimatePositionAlongCorridor(StationPoint hub, double bearingDeg, String liveStatus, String trainNumber) {
         int spreadHash = Math.abs(trainNumber.hashCode());
-        double lateralJitterDeg = ((spreadHash % 7) - 3) * 0.012; // ~1km lateral spread so parallel trains remain distinct
+        double angularFanDeg = ((spreadHash % 9) - 4) * 3.5; // +/-14 deg subtle corridor lane separation
+        double effectiveBearing = (bearingDeg + angularFanDeg + 360.0) % 360.0;
+        double lateralJitterDeg = (((spreadHash / 7) % 9) - 4) * 0.018; // ~2 km orthogonal spacing
         double kmOffset;
         String statusUpper = liveStatus != null ? liveStatus.toUpperCase() : "UPCOMING";
 
         if (statusUpper.contains("AT_STATION") || statusUpper.contains("ARRIVED")) {
-            kmOffset = 0.8 + (spreadHash % 3) * 0.5;
+            kmOffset = 2.0 + (spreadHash % 5) * 1.4; // 2-7.6 km around platform ring
         } else if (statusUpper.contains("DEPARTED")) {
-            kmOffset = 4.0 + (spreadHash % 14); // 4-17 km ahead along outgoing corridor
+            kmOffset = 10.0 + (spreadHash % 38); // 10-47 km ahead along outgoing corridor
         } else {
-            kmOffset = -(4.0 + (spreadHash % 18)); // 4-21 km upstream approaching station
+            kmOffset = -(10.0 + (spreadHash % 45)); // 10-54 km upstream along incoming corridor
         }
 
-        double rad = Math.toRadians(bearingDeg);
+        double rad = Math.toRadians(effectiveBearing);
         // 1 deg lat ~ 111 km; 1 deg lng ~ 111 * cos(lat) km
         double dLat = (kmOffset * Math.cos(rad)) / 111.0;
         double cosLat = Math.max(0.2, Math.cos(Math.toRadians(hub.lat)));
