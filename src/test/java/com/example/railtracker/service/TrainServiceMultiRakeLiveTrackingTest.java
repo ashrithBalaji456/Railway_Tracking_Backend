@@ -1,6 +1,7 @@
 package com.example.railtracker.service;
 
 import com.example.railtracker.client.RailwayDataProvider;
+import com.example.railtracker.dto.TrainExceptionDTO;
 import com.example.railtracker.dto.TrainLiveStatusDto;
 import com.example.railtracker.dto.TrainLiveStatusDto.StationStatusDto;
 import com.example.railtracker.exception.ResourceNotFoundException;
@@ -163,6 +164,58 @@ class TrainServiceMultiRakeLiveTrackingTest {
         assertNotNull(result);
         assertEquals("12760", result.trainNumber());
         verify(railwayDataProvider, times(1)).getTrainLiveStatus("12760");
+    }
+
+    @Test
+    void testLiveStatus_MergesRescheduledDisruptionNotice() {
+        TrainDisruptionService disruptionService = mock(TrainDisruptionService.class);
+        TrainServiceImpl serviceWithDisruptions = new TrainServiceImpl(
+                trainRepository,
+                stationRepository,
+                trainStationRepository,
+                railwayDataProvider,
+                null,
+                disruptionService
+        );
+
+        String trainNumber = "12511";
+        String journeyDate = "2026-12-04";
+
+        TrainLiveStatusDto rawLive = new TrainLiveStatusDto(
+                trainNumber, "Rapti Sagar SF Express", "RUNNING",
+                "GKP", "Gorakhpur Jn", "ON", "Unnao Jn",
+                64, 26.5, 80.5, 58.4, 0.0, 0.09,
+                "departed at Block Hut A (NER)", LocalDateTime.now(), List.of(),
+                false, false, false, null, List.of(),
+                "2026-12-04"
+        );
+
+        TrainExceptionDTO rescheduledEx = new TrainExceptionDTO(
+                "12511",
+                "Thiruvananthapuram North Rapti Sagar SF Express",
+                "Superfast Express",
+                "2026-12-04",
+                "GKP", "Gorakhpur Jn",
+                "TVCN", "Thiruvananthapuram North",
+                "RESCHEDULED",
+                "RESCHEDULED",
+                "Train is Rescheduled, Now it will start from Train Source: GORAKHPUR JN(GKP) at 07:03 04-Dec (00:30 hrs. late) (Tentative)",
+                List.of(),
+                "2026-12-04T05:00:00Z",
+                "Sun,Thu,Fri",
+                3242,
+                3427
+        );
+
+        when(railwayDataProvider.getTrainLiveStatus(trainNumber, journeyDate)).thenReturn(rawLive);
+        when(disruptionService.getExceptions("ALL")).thenReturn(List.of(rescheduledEx));
+
+        TrainLiveStatusDto enriched = serviceWithDisruptions.getTrainLiveStatus(trainNumber, journeyDate);
+
+        assertTrue(Boolean.TRUE.equals(enriched.isRescheduled()));
+        assertFalse(Boolean.TRUE.equals(enriched.isCancelled()));
+        assertTrue(enriched.disruptionMessage().contains("Rescheduled"));
+        assertTrue(enriched.disruptionMessage().contains("00:30 hrs. late"));
     }
 }
 

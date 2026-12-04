@@ -9,6 +9,7 @@ import com.example.railtracker.exception.ResourceNotFoundException;
 import com.example.railtracker.repository.StationRepository;
 import com.example.railtracker.repository.TrainRepository;
 import com.example.railtracker.repository.TrainStationRepository;
+import com.example.railtracker.service.TrainDisruptionService;
 import com.example.railtracker.service.TrainService;
 import com.example.railtracker.util.TrainCategoryHelper;
 import jakarta.persistence.EntityManager;
@@ -19,6 +20,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.cache.Cache;
 import org.springframework.cache.CacheManager;
+import org.springframework.context.annotation.Lazy;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.cache.annotation.Cacheable;
@@ -36,6 +38,10 @@ public class TrainServiceImpl implements TrainService {
     private final RailwayDataProvider railwayDataProvider;
     private final CacheManager cacheManager;
 
+    @Autowired(required = false)
+    @Lazy
+    private TrainDisruptionService trainDisruptionService;
+
     @PersistenceContext
     private EntityManager entityManager;
 
@@ -45,6 +51,17 @@ public class TrainServiceImpl implements TrainService {
             TrainStationRepository trainStationRepository,
             RailwayDataProvider railwayDataProvider) {
         this(trainRepository, stationRepository, trainStationRepository, railwayDataProvider, null);
+    }
+
+    public TrainServiceImpl(
+            TrainRepository trainRepository,
+            StationRepository stationRepository,
+            TrainStationRepository trainStationRepository,
+            RailwayDataProvider railwayDataProvider,
+            CacheManager cacheManager,
+            TrainDisruptionService trainDisruptionService) {
+        this(trainRepository, stationRepository, trainStationRepository, railwayDataProvider, cacheManager);
+        this.trainDisruptionService = trainDisruptionService;
     }
 
     @Autowired
@@ -768,6 +785,7 @@ public class TrainServiceImpl implements TrainService {
                         + " (provider returned active rake for " + status.startDate() + ")");
             }
         }
+        status = enrichLiveStatusWithDisruptions(status, trainNumber, journeyDate.trim());
         saveTrainIfMissingFromLive(status);
         return status;
     }
@@ -777,8 +795,101 @@ public class TrainServiceImpl implements TrainService {
     public TrainLiveStatusDto getTrainLiveStatus(String trainNumber) {
         logger.debug("Retrieving live status for train: {}", trainNumber);
         TrainLiveStatusDto status = railwayDataProvider.getTrainLiveStatus(trainNumber);
+        status = enrichLiveStatusWithDisruptions(status, trainNumber, null);
         saveTrainIfMissingFromLive(status);
         return status;
+    }
+
+    TrainLiveStatusDto enrichLiveStatusWithDisruptions(
+            TrainLiveStatusDto status,
+            String trainNumber,
+            String requestedJourneyDate) {
+        if (status == null || trainDisruptionService == null || trainNumber == null || trainNumber.isBlank()) {
+            return status;
+        }
+        try {
+            List<TrainExceptionDTO> allExceptions = trainDisruptionService.getExceptions("ALL");
+            if (allExceptions == null || allExceptions.isEmpty()) {
+                return status;
+            }
+            String normTargetNum = trainNumber.trim();
+            String refDate = (requestedJourneyDate != null && !requestedJourneyDate.isBlank())
+                    ? requestedJourneyDate
+                    : status.startDate();
+            String targetDateDigits = (refDate != null && !refDate.isBlank())
+                    ? refDate.replaceAll("[^0-9]", "")
+                    : "";
+
+            TrainExceptionDTO matched = null;
+            for (TrainExceptionDTO ex : allExceptions) {
+                if (ex == null || ex.trainNumber() == null || !ex.trainNumber().trim().equalsIgnoreCase(normTargetNum)) {
+                    continue;
+                }
+                String exDateDigits = ex.startDate() != null ? ex.startDate().replaceAll("[^0-9]", "") : "";
+                if (!targetDateDigits.isEmpty() && !exDateDigits.isEmpty() && !targetDateDigits.equals(exDateDigits)) {
+                    continue;
+                }
+                matched = ex;
+                break;
+            }
+
+            if (matched == null) {
+                return status;
+            }
+
+            String typeRaw = (matched.primaryType() != null ? matched.primaryType()
+                    : (matched.status() != null ? matched.status() : "")).toUpperCase();
+            String msgRaw = matched.message() != null ? matched.message() : "";
+            String msgUpper = msgRaw.toUpperCase();
+
+            boolean exPartial = typeRaw.contains("PARTIAL") || msgUpper.contains("PARTIAL");
+            boolean exCancelled = !exPartial && (typeRaw.contains("CANCEL") || msgUpper.contains("CANCEL"));
+            boolean exDiverted = typeRaw.contains("DIVERT") || msgUpper.contains("DIVERT");
+            boolean exRescheduled = typeRaw.contains("RESCHED") || msgUpper.contains("RESCHED");
+
+            boolean mergedCancelled = Boolean.TRUE.equals(status.isCancelled()) || exCancelled;
+            boolean mergedDiverted = Boolean.TRUE.equals(status.isDiverted()) || exDiverted;
+            boolean mergedRescheduled = Boolean.TRUE.equals(status.isRescheduled()) || exRescheduled;
+
+            String mergedMessage = (status.disruptionMessage() != null && !status.disruptionMessage().isBlank())
+                    ? status.disruptionMessage()
+                    : (!msgRaw.isBlank() ? msgRaw : status.disruptionMessage());
+
+            if (mergedCancelled == Boolean.TRUE.equals(status.isCancelled())
+                    && mergedDiverted == Boolean.TRUE.equals(status.isDiverted())
+                    && mergedRescheduled == Boolean.TRUE.equals(status.isRescheduled())
+                    && Objects.equals(mergedMessage, status.disruptionMessage())) {
+                return status;
+            }
+
+            return new TrainLiveStatusDto(
+                    status.trainNumber(),
+                    status.trainName(),
+                    status.runStatus(),
+                    status.currentStationCode(),
+                    status.currentStationName(),
+                    status.nextStationCode(),
+                    status.nextStationName(),
+                    status.delayMinutes(),
+                    status.latitude(),
+                    status.longitude(),
+                    status.speed(),
+                    status.bearing(),
+                    status.routeProgress(),
+                    status.lastLocationInfo(),
+                    status.lastUpdatedAt(),
+                    status.stations(),
+                    mergedCancelled,
+                    mergedDiverted,
+                    mergedRescheduled,
+                    mergedMessage,
+                    status.skippedStations(),
+                    status.startDate()
+            );
+        } catch (Exception e) {
+            logger.debug("Disruption cross-check skipped for {}: {}", trainNumber, e.getMessage());
+            return status;
+        }
     }
 
     private boolean hasRealCoordinates(Double latitude, Double longitude) {
