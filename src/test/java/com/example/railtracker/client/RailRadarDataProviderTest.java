@@ -134,6 +134,11 @@ class RailRadarDataProviderTest {
         assertEquals(22, report.avgDepartureDelayMinutes());
         assertEquals(74.0, report.ontimePercentage());
         assertEquals("B", report.punctualityGrade());
+        assertEquals(45, report.maxArrivalDelayMinutes());
+        assertEquals("KOTA", report.maxDelayStationCode());
+        assertNotNull(report.stationDelays());
+        assertEquals(3, report.stationDelays().size());
+        assertEquals("MMCT", report.stationDelays().get(0).stationCode());
     }
 
     @Test

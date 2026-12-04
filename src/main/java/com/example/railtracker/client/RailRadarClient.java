@@ -903,6 +903,11 @@ public class RailRadarClient {
 
         // RailRadar /v1/trains/{number}/delay typically returns station-by-station metrics inside data.route[]
         JsonNode routeNode = firstArrayNode(data, "route", "stations", "stationDelays", "stops");
+        List<TrainDelayReportDTO.StationDelayDTO> stationDelays = new ArrayList<>();
+        Integer maxDelayMinutes = null;
+        String maxDelayStationCode = null;
+        String maxDelayStationName = null;
+
         if (routeNode != null && !routeNode.isEmpty()) {
             double arrSum = 0.0;
             int arrCount = 0;
@@ -911,6 +916,8 @@ public class RailRadarClient {
             double ontimeSum = 0.0;
             int ontimeCount = 0;
             for (JsonNode stop : routeNode) {
+                String stopCode = text(stop, "stationCode", "code", "station_code");
+                String stopName = text(stop, "stationName", "name", "station_name");
                 Integer stopArr = parseNumericInt(stop, "averageArrivalDelay", "avgArrivalDelayMinutes", "avgDelayMinutes", "averageDelay", "arrivalDelayMinutes", "arrivalDelay");
                 if (stopArr != null) {
                     arrSum += stopArr;
@@ -925,6 +932,24 @@ public class RailRadarClient {
                 if (stopOntime != null) {
                     ontimeSum += stopOntime;
                     ontimeCount++;
+                }
+
+                stationDelays.add(new TrainDelayReportDTO.StationDelayDTO(
+                    stopCode,
+                    stopName,
+                    stopArr,
+                    stopDep,
+                    stopOntime != null ? Math.max(0.0, Math.min(100.0, Math.round(stopOntime * 10.0) / 10.0)) : null
+                ));
+
+                Integer peakStopDelay = stopArr != null ? stopArr : stopDep;
+                if (stopArr != null && stopDep != null) {
+                    peakStopDelay = Math.max(stopArr, stopDep);
+                }
+                if (peakStopDelay != null && (maxDelayMinutes == null || peakStopDelay > maxDelayMinutes)) {
+                    maxDelayMinutes = peakStopDelay;
+                    maxDelayStationCode = stopCode;
+                    maxDelayStationName = stopName;
                 }
             }
             if (avgArr == null && arrCount > 0) {
@@ -961,7 +986,11 @@ public class RailRadarClient {
             ontimePct,
             samples,
             grade != null && !grade.isBlank() ? grade : null,
-            remarks
+            remarks,
+            maxDelayMinutes,
+            maxDelayStationCode,
+            maxDelayStationName,
+            stationDelays
         );
     }
 
