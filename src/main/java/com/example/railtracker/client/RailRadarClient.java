@@ -796,8 +796,19 @@ public class RailRadarClient {
             if ((primaryType == null || primaryType.isBlank()) && !details.isEmpty() && details.get(0).type() != null) {
                 primaryType = details.get(0).type();
             }
-            if (primaryType == null || primaryType.isBlank()) {
-                String fullText = ((status != null ? status : "") + " " + (message != null ? message : "")).toUpperCase();
+            StringBuilder combined = new StringBuilder();
+            if (primaryType != null) combined.append(primaryType).append(' ');
+            if (status != null) combined.append(status).append(' ');
+            if (message != null) combined.append(message).append(' ');
+            for (TrainExceptionDTO.ExceptionDetail det : details) {
+                if (det.type() != null) combined.append(det.type()).append(' ');
+                if (det.message() != null) combined.append(det.message()).append(' ');
+            }
+            String fullText = combined.toString().toUpperCase();
+            if (fullText.contains("PARTIAL") || fullText.contains("SHORT TERMINAT") || fullText.contains("SHORT ORIGINAT")
+                    || fullText.contains("SHORT-TERMINAT") || fullText.contains("SHORT-ORIGINAT")) {
+                primaryType = "PARTIALLY_CANCELLED";
+            } else if (primaryType == null || primaryType.isBlank()) {
                 if (fullText.contains("CANCEL")) {
                     primaryType = "CANCELLED";
                 } else if (fullText.contains("DIVERT")) {
@@ -1643,21 +1654,54 @@ public class RailRadarClient {
         String runStatus = text(dataNode, "runStatus", "status");
 
         boolean isLastStop = false;
+        String firstActiveCode = null;
+        String lastActiveCode = null;
+        String lastActiveName = null;
+        String rawLastCode = null;
+        int activeStopCount = 0;
+        JsonNode lastActiveStopNode = null;
         if (route != null && route.isArray() && route.size() > 0) {
             JsonNode lastStop = route.get(route.size() - 1);
             RailRadarStationInfo lastInfo = stationInfo(lastStop);
-            String lastCode = lastInfo != null && lastInfo.code() != null ? lastInfo.code() : text(lastStop, "stationCode", "code");
-            if (currentCode != null && lastCode != null && currentCode.equalsIgnoreCase(lastCode)) {
-                isLastStop = true;
+            rawLastCode = lastInfo != null && lastInfo.code() != null ? lastInfo.code() : text(lastStop, "stationCode", "code");
+            for (JsonNode stop : route) {
+                RailRadarStationInfo sInfo = stationInfo(stop);
+                String sCode = sInfo != null && sInfo.code() != null ? sInfo.code() : text(stop, "stationCode", "code");
+                String sName = sInfo != null && sInfo.name() != null ? sInfo.name() : text(stop, "stationName", "name");
+                String sStatus = text(stop, "status");
+                boolean isSkipped = sCode != null && skippedStations.contains(sCode);
+                boolean isStopCancelled = sStatus != null && (sStatus.toLowerCase().contains("cancel") || sStatus.toLowerCase().contains("skip"));
+                if (!isSkipped && !isStopCancelled && sCode != null && !sCode.isBlank()) {
+                    activeStopCount++;
+                    if (firstActiveCode == null) firstActiveCode = sCode;
+                    lastActiveCode = sCode;
+                    lastActiveName = sName != null ? sName : sCode;
+                    lastActiveStopNode = stop;
+                }
+            }
+            if (currentCode != null && lastActiveCode != null && currentCode.equalsIgnoreCase(lastActiveCode)) {
+                String lastStatus = text(lastActiveStopNode, "status");
+                boolean isDistinctDest = firstActiveCode == null || !lastActiveCode.equalsIgnoreCase(firstActiveCode) || activeStopCount <= 1;
+                boolean hasArrivedAtLast = lastStatus != null && (lastStatus.toLowerCase().contains("arriv")
+                        || lastStatus.toLowerCase().contains("at-station")
+                        || lastStatus.toLowerCase().contains("at_station")
+                        || lastStatus.toLowerCase().contains("depart")
+                        || lastStatus.toLowerCase().contains("reach"));
+                if (isDistinctDest && (rawLastCode != null && lastActiveCode.equalsIgnoreCase(rawLastCode) || hasArrivedAtLast)) {
+                    isLastStop = true;
+                }
             }
         }
+        boolean isShortTerminated = rawLastCode != null && lastActiveCode != null && !rawLastCode.equalsIgnoreCase(lastActiveCode);
 
         boolean reached = isLastStop ||
                           (progress != null && progress >= 0.999) ||
                           (runStatus != null && (runStatus.toLowerCase().contains("reached") || runStatus.toLowerCase().contains("completed")));
         if (reached) {
             nextCode = "-";
-            nextName = "Reached Destination";
+            nextName = isShortTerminated && lastActiveName != null
+                    ? "Reached " + lastActiveName + " (Short-Terminated)"
+                    : "Reached Destination";
             runStatus = "reached";
         } else {
             // Next halt must NEVER be a cancelled or skipped station!
@@ -1693,7 +1737,9 @@ public class RailRadarClient {
         
         String locInfo = locationInfo(currentCode, stationName(currentStop, text(current, "stationName", "name")), text(current, "status"), text(previousHalt, "stationName"), text(nextHalt, "stationName"));
         if (reached) {
-            locInfo = "Reached Destination";
+            locInfo = isShortTerminated && lastActiveName != null
+                    ? "Reached " + lastActiveName + " (" + lastActiveCode + ") [Short-Terminated]"
+                    : "Reached Destination";
         }
 
         Boolean isCancelled = bool(dataNode, "isCancelled", "is_cancelled");

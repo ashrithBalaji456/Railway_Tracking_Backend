@@ -156,4 +156,128 @@ class RailRadarClientLiveStatusMappingTest {
         assertEquals(84.5, parsed.speed());
         assertEquals("SKZR", parsed.currentStationCode());
     }
+
+    @Test
+    void shortOriginatedTrainUsesNewActiveOriginAndZeroSpeedBeforeStart() throws Exception {
+        // 00:49 IST on 2026-12-05; first stop BPQ is cancelled, train starts at SKZR at 04:45 IST
+        RailRadarClient client = clientWithFixedIstClock("2026-12-04T19:19:00Z");
+
+        String json = """
+            {
+              "startDate": "2026-12-05",
+              "data": {
+                "trainNumber": "17035",
+                "trainName": "Balharshah - Kazipet Express",
+                "runStatus": "partially-cancelled",
+                "skippedStations": ["BPQ"],
+                "delayMinutes": 0,
+                "currentLocation": {
+                  "stationCode": "BPQ",
+                  "stationName": "Balharshah",
+                  "status": "cancelled"
+                },
+                "route": [
+                  {
+                    "sequence": 1,
+                    "stationCode": "BPQ",
+                    "stationName": "Balharshah",
+                    "isHalt": true,
+                    "isCancelled": true,
+                    "scheduledDeparture": "03:50",
+                    "status": "cancelled",
+                    "speedToNextStationKmph": 64.7
+                  },
+                  {
+                    "sequence": 2,
+                    "stationCode": "SKZR",
+                    "stationName": "Sirpur Kaghaznagar",
+                    "isHalt": true,
+                    "scheduledDeparture": "04:45",
+                    "expectedDeparture": "04:45",
+                    "status": "at-station",
+                    "speedToNextStationKmph": 80.6
+                  },
+                  {
+                    "sequence": 3,
+                    "stationCode": "KZJ",
+                    "stationName": "Kazipet Jn",
+                    "isHalt": true,
+                    "scheduledArrival": "07:00",
+                    "status": "upcoming"
+                  }
+                ]
+              }
+            }
+            """;
+
+        RailRadarTrainLiveStatus parsed = client.parseLiveStatusForTest("17035", mapper.readTree(json));
+
+        assertNotNull(parsed);
+        assertFalse(Boolean.TRUE.equals(parsed.isCancelled()));
+        assertEquals("not-started", parsed.runStatus());
+        assertEquals(0.0, parsed.speed());
+        assertEquals("SKZR", parsed.currentStationCode());
+        assertEquals("Yet to start from Sirpur Kaghaznagar (SKZR)", parsed.lastLocationInfo());
+    }
+
+    @Test
+    void shortTerminatedTrainMarksReachedAtLastActiveNonCancelledStop() throws Exception {
+        RailRadarClient client = clientWithFixedIstClock("2026-12-04T23:55:00Z");
+
+        String json = """
+            {
+              "startDate": "2026-12-05",
+              "data": {
+                "trainNumber": "17035",
+                "trainName": "Balharshah - Kazipet Express",
+                "runStatus": "partially-cancelled",
+                "skippedStations": ["KZJ"],
+                "delayMinutes": 5,
+                "currentLocation": {
+                  "stationCode": "MCI",
+                  "stationName": "Mancherial",
+                  "status": "arrived",
+                  "speed": 0
+                },
+                "route": [
+                  {
+                    "sequence": 1,
+                    "stationCode": "BPQ",
+                    "stationName": "Balharshah",
+                    "isHalt": true,
+                    "scheduledDeparture": "03:50",
+                    "actualDeparture": "03:50",
+                    "status": "departed"
+                  },
+                  {
+                    "sequence": 2,
+                    "stationCode": "MCI",
+                    "stationName": "Mancherial",
+                    "isHalt": true,
+                    "scheduledArrival": "05:15",
+                    "actualArrival": "05:20",
+                    "status": "arrived"
+                  },
+                  {
+                    "sequence": 3,
+                    "stationCode": "KZJ",
+                    "stationName": "Kazipet Jn",
+                    "isHalt": true,
+                    "isCancelled": true,
+                    "status": "cancelled"
+                  }
+                ]
+              }
+            }
+            """;
+
+        RailRadarTrainLiveStatus parsed = client.parseLiveStatusForTest("17035", mapper.readTree(json));
+
+        assertNotNull(parsed);
+        assertFalse(Boolean.TRUE.equals(parsed.isCancelled()));
+        assertEquals("reached", parsed.runStatus());
+        assertEquals("-", parsed.nextStationCode());
+        assertTrue(parsed.nextStationName().contains("Mancherial"));
+        assertTrue(parsed.lastLocationInfo().contains("Short-Terminated"));
+    }
 }

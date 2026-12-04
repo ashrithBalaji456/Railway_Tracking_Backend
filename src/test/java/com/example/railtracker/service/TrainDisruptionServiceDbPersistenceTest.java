@@ -87,4 +87,40 @@ class TrainDisruptionServiceDbPersistenceTest {
 
         verify(railRadarClient, times(2)).getTrainExceptions(null);
     }
+
+    @Test
+    void testSeparatesPartiallyCancelledFromFullCancelledInFilterAndSummary() {
+        String today = LocalDate.now(ZoneId.of("Asia/Kolkata")).toString();
+
+        TrainExceptionDTO fullCancel = new TrainExceptionDTO(
+                "17001", "Full Cancel Express", "Express", today,
+                "HYB", "Hyderabad", "SC", "Secunderabad",
+                "CANCELLED", "CANCELLED", "Train is Cancelled",
+                List.of(), today + "T05:00:00Z", "Daily", 200, 240
+        );
+        TrainExceptionDTO partialCancel = new TrainExceptionDTO(
+                "17002", "Short Terminated Express", "Express", today,
+                "BZA", "Vijayawada", "KZJ", "Kazipet Jn",
+                "PARTIALLY_CANCELLED", "PARTIALLY_CANCELLED", "Short Terminated at Warangal (WL)",
+                List.of(), today + "T06:00:00Z", "Daily", 300, 320
+        );
+
+        when(railRadarClient.getTrainExceptions(null)).thenReturn(List.of(fullCancel, partialCancel));
+        when(railRadarClient.getTrainExceptionsSummary()).thenReturn(null);
+
+        service.getExceptions("ALL", today, true);
+
+        List<TrainExceptionDTO> partials = service.getExceptions("PARTIALLY_CANCELLED", today, false);
+        assertEquals(1, partials.size());
+        assertEquals("17002", partials.get(0).trainNumber());
+
+        List<TrainExceptionDTO> fulls = service.getExceptions("CANCELLED", today, false);
+        assertEquals(1, fulls.size());
+        assertEquals("17001", fulls.get(0).trainNumber());
+
+        var summary = service.getExceptionsSummary();
+        assertEquals(2, summary.total());
+        assertEquals(1, summary.cancelled());
+        assertEquals(1, summary.partiallyCancelled());
+    }
 }

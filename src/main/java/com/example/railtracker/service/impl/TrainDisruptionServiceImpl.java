@@ -251,12 +251,24 @@ public class TrainDisruptionServiceImpl implements TrainDisruptionService {
             String norm = type.trim().toUpperCase();
             return list.stream()
                     .filter(dto -> {
-                        String t = (dto.primaryType() != null ? dto.primaryType() : dto.status() != null ? dto.status() : "").toUpperCase();
-                        String m = (dto.message() != null ? dto.message() : "").toUpperCase();
-                        if (norm.contains("CANCEL")) return t.contains("CANCEL") || m.contains("CANCEL");
-                        if (norm.contains("DIVERT")) return t.contains("DIVERT") || m.contains("DIVERT");
-                        if (norm.contains("RESCHED")) return t.contains("RESCHED") || m.contains("RESCHED");
-                        return t.contains(norm) || m.contains(norm);
+                        StringBuilder sb = new StringBuilder();
+                        if (dto.primaryType() != null) sb.append(dto.primaryType()).append(' ');
+                        if (dto.status() != null) sb.append(dto.status()).append(' ');
+                        if (dto.message() != null) sb.append(dto.message()).append(' ');
+                        if (dto.exceptions() != null) {
+                            for (TrainExceptionDTO.ExceptionDetail d : dto.exceptions()) {
+                                if (d.type() != null) sb.append(d.type()).append(' ');
+                                if (d.message() != null) sb.append(d.message()).append(' ');
+                            }
+                        }
+                        String full = sb.toString().toUpperCase();
+                        boolean isPartial = full.contains("PARTIAL") || full.contains("SHORT TERMINAT") || full.contains("SHORT ORIGINAT")
+                                || full.contains("SHORT-TERMINAT") || full.contains("SHORT-ORIGINAT");
+                        if (norm.contains("PARTIAL") || norm.contains("SHORT")) return isPartial;
+                        if (norm.contains("CANCEL")) return !isPartial && full.contains("CANCEL");
+                        if (norm.contains("DIVERT")) return full.contains("DIVERT");
+                        if (norm.contains("RESCHED")) return full.contains("RESCHED");
+                        return full.contains(norm);
                     })
                     .collect(java.util.stream.Collectors.toList());
         }
@@ -486,16 +498,25 @@ public class TrainDisruptionServiceImpl implements TrainDisruptionService {
         int partiallyCancelled = 0;
 
         for (TrainExceptionDTO dto : all) {
-            String t = (dto.primaryType() != null ? dto.primaryType() : dto.status() != null ? dto.status() : "").toUpperCase();
-            String m = (dto.message() != null ? dto.message() : "").toUpperCase();
-            if (t.contains("CANCEL") || m.contains("CANCEL")) {
-                cancelled++;
-                if (t.contains("PARTIAL") || m.contains("PARTIAL")) {
-                    partiallyCancelled++;
+            StringBuilder sb = new StringBuilder();
+            if (dto.primaryType() != null) sb.append(dto.primaryType()).append(' ');
+            if (dto.status() != null) sb.append(dto.status()).append(' ');
+            if (dto.message() != null) sb.append(dto.message()).append(' ');
+            if (dto.exceptions() != null) {
+                for (TrainExceptionDTO.ExceptionDetail d : dto.exceptions()) {
+                    if (d.type() != null) sb.append(d.type()).append(' ');
+                    if (d.message() != null) sb.append(d.message()).append(' ');
                 }
-            } else if (t.contains("DIVERT") || m.contains("DIVERT")) {
+            }
+            String full = sb.toString().toUpperCase();
+            if (full.contains("PARTIAL") || full.contains("SHORT TERMINAT") || full.contains("SHORT ORIGINAT")
+                    || full.contains("SHORT-TERMINAT") || full.contains("SHORT-ORIGINAT")) {
+                partiallyCancelled++;
+            } else if (full.contains("CANCEL")) {
+                cancelled++;
+            } else if (full.contains("DIVERT")) {
                 diverted++;
-            } else if (t.contains("RESCHED") || m.contains("RESCHED")) {
+            } else if (full.contains("RESCHED")) {
                 rescheduled++;
             }
         }
