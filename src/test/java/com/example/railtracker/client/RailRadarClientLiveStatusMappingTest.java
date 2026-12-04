@@ -1,0 +1,159 @@
+package com.example.railtracker.client;
+
+import com.example.railtracker.client.RailRadarClient.RailRadarTrainLiveStatus;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.junit.jupiter.api.Test;
+import org.springframework.web.reactive.function.client.WebClient;
+
+import java.time.Clock;
+import java.time.Instant;
+import java.time.ZoneId;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+class RailRadarClientLiveStatusMappingTest {
+
+    private final ObjectMapper mapper = new ObjectMapper();
+
+    private RailRadarClient clientWithFixedIstClock(String isoInstant) {
+        Clock fixed = Clock.fixed(Instant.parse(isoInstant), ZoneId.of("Asia/Kolkata"));
+        return new RailRadarClient(WebClient.builder(), "https://example.invalid/v1", "test-key") {
+            @Override
+            protected Clock clockForIst() {
+                return fixed;
+            }
+        };
+    }
+
+    @Test
+    void preDepartureTrainDoesNotLeakLegSpeedOrShowAtStationHoursEarly() throws Exception {
+        // 00:49 IST on 2026-12-05 (more than 3 hours before 03:50 IST departure from BPQ)
+        RailRadarClient client = clientWithFixedIstClock("2026-12-04T19:19:00Z");
+
+        String json = """
+            {
+              "startDate": "2026-12-05",
+              "data": {
+                "trainNumber": "17035",
+                "trainName": "Balharshah - Kazipet Express",
+                "runStatus": "running",
+                "delayMinutes": 0,
+                "currentLocation": {
+                  "stationCode": "BPQ",
+                  "stationName": "Balharshah",
+                  "status": "at-station"
+                },
+                "nextHalt": {
+                  "stationCode": "MAGH",
+                  "stationName": "Manikgarh"
+                },
+                "route": [
+                  {
+                    "sequence": 1,
+                    "stationCode": "BPQ",
+                    "stationName": "Balharshah",
+                    "isHalt": true,
+                    "scheduledDeparture": "03:50",
+                    "expectedDeparture": "03:50",
+                    "status": "at-station",
+                    "delayMinutes": 0,
+                    "speedToNextStationKmph": 64.7
+                  },
+                  {
+                    "sequence": 2,
+                    "stationCode": "MAGH",
+                    "stationName": "Manikgarh",
+                    "isHalt": true,
+                    "scheduledArrival": "03:59",
+                    "expectedArrival": "04:32",
+                    "status": "upcoming",
+                    "delayMinutes": 33,
+                    "speedToNextStationKmph": 80.3
+                  }
+                ]
+              }
+            }
+            """;
+
+        JsonNode root = mapper.readTree(json);
+        RailRadarTrainLiveStatus parsed = client.parseLiveStatusForTest("17035", root);
+
+        assertNotNull(parsed);
+        assertEquals("not-started", parsed.runStatus());
+        assertEquals(0.0, parsed.speed());
+        assertEquals("BPQ", parsed.currentStationCode());
+        assertEquals("Yet to start from Balharshah (BPQ)", parsed.lastLocationInfo());
+        assertEquals("scheduled", parsed.stations().get(0).status());
+    }
+
+    @Test
+    void runningTrainUsesGenuineLiveSpeedAndPreservesDepartedTelemetry() throws Exception {
+        // 05:10 IST on 2026-12-05 (after 03:50 departure from BPQ)
+        RailRadarClient client = clientWithFixedIstClock("2026-12-04T23:40:00Z");
+
+        String json = """
+            {
+              "startDate": "2026-12-05",
+              "data": {
+                "trainNumber": "17035",
+                "trainName": "Balharshah - Kazipet Express",
+                "runStatus": "running",
+                "delayMinutes": 12,
+                "currentLocation": {
+                  "stationCode": "SKZR",
+                  "stationName": "Sirpur Kaghaznagar",
+                  "status": "departed",
+                  "speed": 84.5
+                },
+                "nextHalt": {
+                  "stationCode": "RECH",
+                  "stationName": "Rechni Road"
+                },
+                "route": [
+                  {
+                    "sequence": 1,
+                    "stationCode": "BPQ",
+                    "stationName": "Balharshah",
+                    "isHalt": true,
+                    "scheduledDeparture": "03:50",
+                    "actualDeparture": "03:52",
+                    "status": "departed",
+                    "speedToNextStationKmph": 64.7
+                  },
+                  {
+                    "sequence": 2,
+                    "stationCode": "SKZR",
+                    "stationName": "Sirpur Kaghaznagar",
+                    "isHalt": true,
+                    "scheduledArrival": "04:45",
+                    "actualArrival": "04:55",
+                    "actualDeparture": "04:57",
+                    "status": "departed",
+                    "delayMinutes": 12,
+                    "speedToNextStationKmph": 80.6
+                  },
+                  {
+                    "sequence": 3,
+                    "stationCode": "RECH",
+                    "stationName": "Rechni Road",
+                    "isHalt": true,
+                    "scheduledArrival": "05:07",
+                    "expectedArrival": "05:19",
+                    "status": "upcoming",
+                    "delayMinutes": 12
+                  }
+                ]
+              }
+            }
+            """;
+
+        JsonNode root = mapper.readTree(json);
+        RailRadarTrainLiveStatus parsed = client.parseLiveStatusForTest("17035", root);
+
+        assertNotNull(parsed);
+        assertEquals("running", parsed.runStatus());
+        assertEquals(84.5, parsed.speed());
+        assertEquals("SKZR", parsed.currentStationCode());
+    }
+}

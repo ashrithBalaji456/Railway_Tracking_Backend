@@ -15,8 +15,10 @@ import org.springframework.stereotype.Component;
 import org.springframework.web.reactive.function.client.ExchangeStrategies;
 import org.springframework.web.reactive.function.client.WebClient;
 import reactor.core.publisher.Mono;
+import java.time.Clock;
 import java.time.LocalDate;
 import java.time.ZoneId;
+import java.time.ZonedDateTime;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
@@ -1724,6 +1726,99 @@ public class RailRadarClient {
             startDate = text(dataNode, "startDate", "start_date", "journeyDate", "journey_date");
         }
 
+        // Extract ONLY genuine live speed fields; NEVER fall back to static timetable speedToNextStationKmph!
+        Double liveSpeed = decimal(current, "speed", "speedKmph", "currentSpeed");
+        if (liveSpeed == null) {
+            liveSpeed = decimal(dataNode, "speed", "speedKmph", "currentSpeed");
+        }
+        if (liveSpeed == null) {
+            liveSpeed = decimal(currentStop, "speed", "speedKmph");
+        }
+
+        boolean yetToStart = false;
+        if (!reached) {
+            boolean explicitNotStarted = runStatus != null && (
+                    runStatus.equalsIgnoreCase("not-started")
+                    || runStatus.equalsIgnoreCase("not_started")
+                    || runStatus.equalsIgnoreCase("yet-to-start")
+                    || runStatus.equalsIgnoreCase("yet_to_start")
+                    || runStatus.equalsIgnoreCase("scheduled"));
+
+            RailRadarLiveStationStatus firstActiveStop = null;
+            boolean anyConfirmedMovement = false;
+            boolean anyDownstreamArrival = false;
+            for (RailRadarLiveStationStatus st : stations) {
+                String sc = st.station() != null ? st.station().code() : null;
+                String stStat = st.status() != null ? st.status().toLowerCase() : "";
+                boolean stSkipped = (sc != null && skippedStations.contains(sc))
+                        || stStat.contains("cancel")
+                        || stStat.contains("skip");
+                if (firstActiveStop == null && !stSkipped) {
+                    firstActiveStop = st;
+                }
+                boolean isOriginStop = firstActiveStop != null && st == firstActiveStop;
+                if (stStat.contains("depart") || stStat.contains("passed")
+                        || (st.actualDeparture() != null && !st.actualDeparture().isBlank())) {
+                    anyConfirmedMovement = true;
+                }
+                if (!isOriginStop && (stStat.contains("arriv") || stStat.contains("at-station") || stStat.contains("at_station")
+                        || (st.actualArrival() != null && !st.actualArrival().isBlank()))) {
+                    anyDownstreamArrival = true;
+                }
+            }
+
+            boolean currentAtOriginOrUnset = true;
+            if (firstActiveStop != null && firstActiveStop.station() != null && firstActiveStop.station().code() != null
+                    && currentCode != null && !currentCode.isBlank()) {
+                currentAtOriginOrUnset = currentCode.equalsIgnoreCase(firstActiveStop.station().code());
+            }
+
+            boolean futureOriginDeparture = isOriginDepartureInFuture(startDate, firstActiveStop, 15);
+            String firstStatusLower = firstActiveStop != null && firstActiveStop.status() != null
+                    ? firstActiveStop.status().toLowerCase()
+                    : "";
+            boolean originIsScheduledOnly = firstActiveStop != null && !anyConfirmedMovement && !anyDownstreamArrival
+                    && (firstStatusLower.isBlank() || firstStatusLower.equals("scheduled") || firstStatusLower.equals("upcoming"));
+
+            if (!anyConfirmedMovement && !anyDownstreamArrival && currentAtOriginOrUnset
+                    && (explicitNotStarted || futureOriginDeparture || (originIsScheduledOnly && (liveSpeed == null || liveSpeed <= 5.0)))) {
+                yetToStart = true;
+                runStatus = "not-started";
+                liveSpeed = 0.0;
+                if (firstActiveStop != null && firstActiveStop.station() != null) {
+                    if (firstActiveStop.station().code() != null) {
+                        currentCode = firstActiveStop.station().code();
+                    }
+                    String oName = firstActiveStop.station().name() != null ? firstActiveStop.station().name() : currentCode;
+                    locInfo = "Yet to start from " + oName
+                            + (currentCode != null && !currentCode.isBlank() ? " (" + currentCode + ")" : "");
+                }
+                // If scheduled departure is > 15 min away, clear premature AT_STATION on origin so UI renders YET TO START
+                if (futureOriginDeparture && firstActiveStop != null && !stations.isEmpty()) {
+                    List<RailRadarLiveStationStatus> normalizedStations = new ArrayList<>(stations.size());
+                    for (RailRadarLiveStationStatus st : stations) {
+                        if (st == firstActiveStop && st.status() != null
+                                && (st.status().equalsIgnoreCase("at-station") || st.status().equalsIgnoreCase("at_station"))) {
+                            normalizedStations.add(new RailRadarLiveStationStatus(
+                                    st.station(), st.sequence(), st.scheduledArrival(), st.scheduledDeparture(),
+                                    null, null, st.delayMinutes(), "scheduled", st.isHalt(), st.platform(),
+                                    st.expectedArrival(), st.expectedDeparture(), true));
+                        } else {
+                            normalizedStations.add(st);
+                        }
+                    }
+                    stations = normalizedStations;
+                }
+            }
+        }
+
+        if (liveSpeed == null) {
+            liveSpeed = 0.0;
+        }
+        if (yetToStart && Boolean.TRUE.equals(isCancelled)) {
+            locInfo = "Service Cancelled";
+        }
+
         return new RailRadarTrainLiveStatus(
                 text(dataNode, "trainNumber", "number") != null ? text(dataNode, "trainNumber", "number") : requestedTrainNumber,
                 text(dataNode, "trainName", "name"),
@@ -1735,7 +1830,7 @@ public class RailRadarClient {
                 integer(dataNode, "delayMinutes"),
                 decimal(currentStop, "lat", "latitude"),
                 decimal(currentStop, "lng", "longitude"),
-                decimal(currentStop, "speedToNextStationKmph", "speed"),
+                liveSpeed,
                 decimal(dataNode, "bearing"),
                 progress,
                 locInfo,
@@ -1748,6 +1843,51 @@ public class RailRadarClient {
                 skippedStations,
                 startDate
         );
+    }
+
+    private boolean isOriginDepartureInFuture(String startDate, RailRadarLiveStationStatus firstStop, int leadMinutesTolerance) {
+        if (startDate == null || startDate.isBlank() || firstStop == null) {
+            return false;
+        }
+        try {
+            String datePart = startDate.trim().length() >= 10 ? startDate.trim().substring(0, 10) : startDate.trim();
+            LocalDate rakeDate = LocalDate.parse(datePart);
+            String depTimeRaw = (firstStop.expectedDeparture() != null && !firstStop.expectedDeparture().isBlank())
+                    ? firstStop.expectedDeparture()
+                    : (firstStop.scheduledDeparture() != null && !firstStop.scheduledDeparture().isBlank()
+                        ? firstStop.scheduledDeparture()
+                        : firstStop.scheduledArrival());
+            if (depTimeRaw == null || depTimeRaw.isBlank()) {
+                return false;
+            }
+            String cleanTime = depTimeRaw.trim();
+            if (cleanTime.contains("T")) {
+                int tIdx = cleanTime.indexOf('T');
+                cleanTime = cleanTime.substring(tIdx + 1);
+            }
+            if (cleanTime.matches("^\\d:\\d{2}.*")) {
+                cleanTime = "0" + cleanTime;
+            }
+            if (cleanTime.length() >= 5) {
+                cleanTime = cleanTime.substring(0, 5);
+            }
+            LocalTime depTime = LocalTime.parse(cleanTime);
+            ZoneId ist = ZoneId.of("Asia/Kolkata");
+            ZonedDateTime depIst = ZonedDateTime.of(rakeDate, depTime, ist);
+            ZonedDateTime nowIst = ZonedDateTime.now(clockForIst());
+            return nowIst.isBefore(depIst.minusMinutes(leadMinutesTolerance));
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    protected Clock clockForIst() {
+        return Clock.system(ZoneId.of("Asia/Kolkata"));
+    }
+
+    RailRadarTrainLiveStatus parseLiveStatusForTest(String requestedTrainNumber, JsonNode rootNode) {
+        JsonNode dataNode = dataNode(rootNode);
+        return mapLiveStatus(requestedTrainNumber, rootNode, dataNode != null ? dataNode : rootNode);
     }
 
     private JsonNode findRouteStop(JsonNode route, String stationCode) {
