@@ -4,36 +4,117 @@ import com.example.railtracker.client.RailRadarClient;
 import com.example.railtracker.dto.TrainExceptionDTO;
 import com.example.railtracker.dto.TrainExceptionSummaryDTO;
 import com.example.railtracker.entity.Train;
+import com.example.railtracker.entity.TrainDisruptionRecord;
+import com.example.railtracker.repository.TrainDisruptionRecordRepository;
 import com.example.railtracker.repository.TrainRepository;
 import com.example.railtracker.service.TrainDisruptionService;
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.cache.annotation.CacheEvict;
 import org.springframework.cache.annotation.Cacheable;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
-import java.util.ArrayList;
-import java.util.List;
-import java.util.Optional;
+
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.ZoneId;
+import java.util.*;
 
 @Service
 public class TrainDisruptionServiceImpl implements TrainDisruptionService {
 
     private static final Logger logger = LoggerFactory.getLogger(TrainDisruptionServiceImpl.class);
+    private static final ZoneId IST_ZONE = ZoneId.of("Asia/Kolkata");
+    private static final long DB_FRESHNESS_HOURS = 6L;
 
     private final RailRadarClient railRadarClient;
     private final TrainRepository trainRepository;
+    private final TrainDisruptionRecordRepository recordRepository;
+    private final ObjectMapper objectMapper;
+
+    @Value("${app.railradar.disruption-sync.enabled:true}")
+    private boolean disruptionSyncEnabled = true;
 
     public TrainDisruptionServiceImpl(RailRadarClient railRadarClient, TrainRepository trainRepository) {
+        this(railRadarClient, trainRepository, null);
+    }
+
+    @Autowired
+    public TrainDisruptionServiceImpl(
+            RailRadarClient railRadarClient,
+            TrainRepository trainRepository,
+            @Autowired(required = false) TrainDisruptionRecordRepository recordRepository) {
         this.railRadarClient = railRadarClient;
         this.trainRepository = trainRepository;
+        this.recordRepository = recordRepository;
+        this.objectMapper = new ObjectMapper();
+    }
+
+    /**
+     * Daily 24h automated disruption snapshot job (persisted by date into PostgreSQL).
+     * Checks Postgres freshness first so restarts do not waste API quota.
+     */
+    @Scheduled(fixedRate = 24 * 60 * 60 * 1000L, initialDelay = 20_000L)
+    public void scheduledDailyDisruptionSync() {
+        if (!disruptionSyncEnabled || recordRepository == null) {
+            return;
+        }
+        String todayIst = LocalDate.now(IST_ZONE).toString();
+        try {
+            if (isDbSnapshotFresh(todayIst)) {
+                logger.debug("Skipping scheduled disruption sync; PostgreSQL already holds a fresh snapshot for {}", todayIst);
+                return;
+            }
+            logger.info("Running scheduled disruption sync into PostgreSQL for {}", todayIst);
+            getExceptions("ALL", todayIst, true);
+        } catch (Exception e) {
+            logger.warn("Scheduled disruption sync skipped due to error: {}", e.getMessage());
+        }
     }
 
     @Override
     @Cacheable(value = "train:exceptions", key = "#type != null && !#type.equalsIgnoreCase('ALL') ? #type : 'ALL'")
     public List<TrainExceptionDTO> getExceptions(String type) {
-        logger.debug("Retrieving train exceptions for type: {}", type);
-        List<TrainExceptionDTO> rawList = railRadarClient.getTrainExceptions(null);
+        return getExceptions(type, null, false);
+    }
+
+    @Override
+    public List<TrainExceptionDTO> getExceptions(String type, String date, boolean forceRefresh) {
+        String todayIst = LocalDate.now(IST_ZONE).toString();
+        String targetDate = normalizeDateOrDefault(date, todayIst);
+        logger.debug("Retrieving train exceptions type={} targetDate={} forceRefresh={}", type, targetDate, forceRefresh);
+
+        // 1. Historical / past date -> read directly from PostgreSQL (0 RailRadar API calls)
+        if (!forceRefresh && !targetDate.equals(todayIst) && recordRepository != null) {
+            List<TrainExceptionDTO> storedPast = loadFromDbByDate(targetDate);
+            return filterByType(storedPast, type);
+        }
+
+        // 2. Today's date -> serve warm PostgreSQL snapshot if fetched recently (<6h) unless forced
+        if (!forceRefresh && recordRepository != null && isDbSnapshotFresh(targetDate)) {
+            List<TrainExceptionDTO> freshDbList = loadFromDbByDate(targetDate);
+            if (!freshDbList.isEmpty()) {
+                return filterByType(freshDbList, type);
+            }
+        }
+
+        // 3. Fetch live exceptions from RailRadar, persist to PostgreSQL by date, fallback cleanly to Postgres on 429/errors
+        List<TrainExceptionDTO> rawList;
+        try {
+            rawList = railRadarClient.getTrainExceptions(null);
+        } catch (Exception upstreamErr) {
+            logger.warn("RailRadar /trains/exceptions failed ({}). Falling back to PostgreSQL archive.", upstreamErr.getMessage());
+            List<TrainExceptionDTO> dbFallback = loadFromDbDateOrLatest(targetDate);
+            return filterByType(dbFallback, type);
+        }
+
         if (rawList == null || rawList.isEmpty()) {
-            return List.of();
+            List<TrainExceptionDTO> dbFallback = loadFromDbByDate(targetDate);
+            return filterByType(dbFallback, type);
         }
 
         java.util.Set<String> trainNumbers = new java.util.HashSet<>();
@@ -157,9 +238,18 @@ public class TrainDisruptionServiceImpl implements TrainDisruptionService {
             }
         }
 
+        persistExceptionsByDate(enrichedList, todayIst);
+
+        return filterByType(enrichedList, type);
+    }
+
+    private List<TrainExceptionDTO> filterByType(List<TrainExceptionDTO> list, String type) {
+        if (list == null || list.isEmpty()) {
+            return List.of();
+        }
         if (type != null && !type.isBlank() && !type.equalsIgnoreCase("ALL")) {
             String norm = type.trim().toUpperCase();
-            return enrichedList.stream()
+            return list.stream()
                     .filter(dto -> {
                         String t = (dto.primaryType() != null ? dto.primaryType() : dto.status() != null ? dto.status() : "").toUpperCase();
                         String m = (dto.message() != null ? dto.message() : "").toUpperCase();
@@ -170,8 +260,209 @@ public class TrainDisruptionServiceImpl implements TrainDisruptionService {
                     })
                     .collect(java.util.stream.Collectors.toList());
         }
+        return list;
+    }
 
-        return enrichedList;
+    @Override
+    public Optional<TrainExceptionDTO> findDisruptionForTrainOnDate(String trainNumber, String date) {
+        if (trainNumber == null || trainNumber.isBlank()) {
+            return Optional.empty();
+        }
+        String normNum = trainNumber.trim();
+        String todayIst = LocalDate.now(IST_ZONE).toString();
+        String targetDate = normalizeDateOrDefault(date, todayIst);
+
+        if (recordRepository != null) {
+            Optional<TrainDisruptionRecord> stored = recordRepository
+                    .findFirstByTrainNumberAndEffectiveDateOrderByFetchedAtDesc(normNum, targetDate);
+            if (stored.isPresent()) {
+                return Optional.of(mapRecordToDto(stored.get()));
+            }
+            // If querying a past date (< today) that is not in Postgres, return empty cleanly (do NOT trigger today's live feed)
+            if (!targetDate.equals(todayIst)) {
+                return Optional.empty();
+            }
+        }
+
+        // For today, if not yet persisted, check today's cached/live exceptions list
+        try {
+            List<TrainExceptionDTO> todayList = getExceptions("ALL", targetDate, false);
+            for (TrainExceptionDTO dto : todayList) {
+                if (dto.trainNumber() != null && dto.trainNumber().trim().equalsIgnoreCase(normNum)) {
+                    String dtoDate = normalizeDateOrDefault(dto.startDate(), todayIst);
+                    if (dtoDate.equals(targetDate)) {
+                        return Optional.of(dto);
+                    }
+                }
+            }
+        } catch (Exception e) {
+            logger.debug("Disruption lookup fallback failed for {} on {}: {}", normNum, targetDate, e.getMessage());
+        }
+        return Optional.empty();
+    }
+
+    @Override
+    public List<String> getAvailableDisruptionDates() {
+        if (recordRepository == null) {
+            return List.of(LocalDate.now(IST_ZONE).toString());
+        }
+        try {
+            List<String> dates = recordRepository.findDistinctEffectiveDatesDesc();
+            if (dates != null && !dates.isEmpty()) {
+                return dates;
+            }
+        } catch (Exception e) {
+            logger.warn("Failed to list archived disruption dates: {}", e.getMessage());
+        }
+        return List.of(LocalDate.now(IST_ZONE).toString());
+    }
+
+    private boolean isDbSnapshotFresh(String effectiveDate) {
+        if (recordRepository == null) return false;
+        try {
+            Optional<LocalDateTime> latest = recordRepository.findLatestFetchedAtByEffectiveDate(effectiveDate);
+            if (latest.isEmpty() || latest.get() == null) return false;
+            LocalDateTime cutoff = LocalDateTime.now(IST_ZONE).minusHours(DB_FRESHNESS_HOURS);
+            return latest.get().isAfter(cutoff);
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private List<TrainExceptionDTO> loadFromDbDateOrLatest(String effectiveDate) {
+        List<TrainExceptionDTO> rows = loadFromDbByDate(effectiveDate);
+        if (!rows.isEmpty() || recordRepository == null) {
+            return rows;
+        }
+        try {
+            Optional<String> latestDate = recordRepository.findLatestEffectiveDate();
+            if (latestDate.isPresent() && !latestDate.get().equals(effectiveDate)) {
+                return loadFromDbByDate(latestDate.get());
+            }
+        } catch (Exception e) {
+            logger.warn("Fallback latest disruption lookup failed: {}", e.getMessage());
+        }
+        return List.of();
+    }
+
+    private List<TrainExceptionDTO> loadFromDbByDate(String effectiveDate) {
+        if (recordRepository == null) return List.of();
+        try {
+            return recordRepository.findByEffectiveDateOrderByPrimaryTypeAscTrainNumberAsc(effectiveDate)
+                    .stream()
+                    .map(this::mapRecordToDto)
+                    .toList();
+        } catch (Exception e) {
+            logger.warn("Failed to read stored disruptions for {}: {}", effectiveDate, e.getMessage());
+            return List.of();
+        }
+    }
+
+    private void persistExceptionsByDate(List<TrainExceptionDTO> items, String defaultDate) {
+        if (recordRepository == null || items == null || items.isEmpty()) return;
+        try {
+            Set<String> dates = new HashSet<>();
+            Map<String, TrainExceptionDTO> dedupedByKey = new LinkedHashMap<>();
+            for (TrainExceptionDTO dto : items) {
+                if (dto == null || dto.trainNumber() == null || dto.trainNumber().isBlank()) continue;
+                String d = normalizeDateOrDefault(dto.startDate(), defaultDate);
+                dates.add(d);
+                dedupedByKey.put(dto.trainNumber().trim() + "::" + d, dto);
+            }
+            if (dates.isEmpty()) return;
+
+            Map<String, TrainDisruptionRecord> existingMap = new HashMap<>();
+            for (TrainDisruptionRecord rec : recordRepository.findByEffectiveDateIn(dates)) {
+                existingMap.put(rec.getTrainNumber() + "::" + rec.getEffectiveDate(), rec);
+            }
+
+            LocalDateTime nowIst = LocalDateTime.now(IST_ZONE);
+            List<TrainDisruptionRecord> toSave = new ArrayList<>(dedupedByKey.size());
+            for (Map.Entry<String, TrainExceptionDTO> entry : dedupedByKey.entrySet()) {
+                TrainExceptionDTO dto = entry.getValue();
+                String normNum = dto.trainNumber().trim();
+                String effDate = normalizeDateOrDefault(dto.startDate(), defaultDate);
+                TrainDisruptionRecord rec = existingMap.getOrDefault(entry.getKey(), new TrainDisruptionRecord());
+                rec.setTrainNumber(normNum);
+                rec.setEffectiveDate(effDate);
+                rec.setTrainName(truncate(dto.trainName(), 220));
+                rec.setTrainType(truncate(dto.trainType(), 80));
+                rec.setSourceStationCode(truncate(dto.sourceStationCode(), 16));
+                rec.setSourceStationName(truncate(dto.sourceStationName(), 160));
+                rec.setDestinationStationCode(truncate(dto.destinationStationCode(), 16));
+                rec.setDestinationStationName(truncate(dto.destinationStationName(), 160));
+                rec.setStatus(truncate(dto.status(), 48));
+                rec.setPrimaryType(truncate(dto.primaryType(), 48));
+                rec.setMessage(dto.message());
+                rec.setLastUpdatedAt(truncate(dto.lastUpdatedAt(), 80));
+                rec.setRunningDays(truncate(dto.runningDays(), 100));
+                rec.setDistance(dto.distance());
+                rec.setDuration(dto.duration());
+                rec.setFetchedAt(nowIst);
+                try {
+                    if (dto.exceptions() != null && !dto.exceptions().isEmpty()) {
+                        rec.setExceptionsJson(objectMapper.writeValueAsString(dto.exceptions()));
+                    } else {
+                        rec.setExceptionsJson(null);
+                    }
+                } catch (Exception ignored) {}
+                toSave.add(rec);
+            }
+            if (!toSave.isEmpty()) {
+                recordRepository.saveAll(toSave);
+                logger.info("Persisted {} disruption records into PostgreSQL across dates {}", toSave.size(), dates);
+            }
+        } catch (Exception e) {
+            logger.warn("Failed to persist disruption records into PostgreSQL: {}", e.getMessage());
+        }
+    }
+
+    private TrainExceptionDTO mapRecordToDto(TrainDisruptionRecord rec) {
+        List<TrainExceptionDTO.ExceptionDetail> details = List.of();
+        if (rec.getExceptionsJson() != null && !rec.getExceptionsJson().isBlank()) {
+            try {
+                details = objectMapper.readValue(rec.getExceptionsJson(), new TypeReference<>() {});
+            } catch (Exception ignored) {}
+        }
+        return new TrainExceptionDTO(
+                rec.getTrainNumber(),
+                rec.getTrainName(),
+                rec.getTrainType(),
+                rec.getEffectiveDate(),
+                rec.getSourceStationCode(),
+                rec.getSourceStationName(),
+                rec.getDestinationStationCode(),
+                rec.getDestinationStationName(),
+                rec.getStatus(),
+                rec.getPrimaryType(),
+                rec.getMessage(),
+                details,
+                rec.getLastUpdatedAt(),
+                rec.getRunningDays(),
+                rec.getDistance(),
+                rec.getDuration()
+        );
+    }
+
+    private String normalizeDateOrDefault(String rawDate, String defaultDate) {
+        if (rawDate == null || rawDate.isBlank()) return defaultDate;
+        String trimmed = rawDate.trim();
+        if (trimmed.length() >= 10 && trimmed.substring(0, 10).matches("\\d{4}-\\d{2}-\\d{2}")) {
+            return trimmed.substring(0, 10);
+        }
+        String digits = trimmed.replaceAll("[^0-9]", "");
+        if (digits.length() == 8) {
+            // Handle yyyyMMdd or ddMMyyyy defensively
+            if (digits.startsWith("20")) {
+                return digits.substring(0, 4) + "-" + digits.substring(4, 6) + "-" + digits.substring(6, 8);
+            }
+        }
+        return defaultDate;
+    }
+
+    private String truncate(String s, int maxLen) {
+        if (s == null) return null;
+        return s.length() <= maxLen ? s : s.substring(0, maxLen);
     }
 
     @Override

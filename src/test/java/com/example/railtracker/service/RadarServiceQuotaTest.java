@@ -87,4 +87,30 @@ class RadarServiceQuotaTest {
 
         verify(stationService, times(1)).getStationLiveBoard("SC", 2, "ALL");
     }
+
+    @Test
+    void testZoomedInSectorPrefersLocalMciStationAndFallsBackToScheduledTrainsOnRateLimit() {
+        Station kzj = new Station(10, "KZJ", "Kazipet Jn", "A", "NSG2", "SC", "SCR", "Warangal", "Warangal", "Telangana", 17.98, 79.51);
+        Station mci = new Station(11, "MCI", "Mancherial", "B", "NSG4", "SC", "SCR", "Mancherial", "Mancherial", "Telangana", 18.879, 79.449);
+        stationRepository.saveAll(List.of(kzj, mci));
+
+        StationBoardTrainDto scheduledTrain = new StationBoardTrainDto(
+                "12721", "Dakshin SF Express", "Superfast", "Daily", "HYB", "NZM",
+                LocalTime.now(java.time.ZoneId.of("Asia/Kolkata")).plusMinutes(20),
+                LocalTime.now(java.time.ZoneId.of("Asia/Kolkata")).plusMinutes(22),
+                null, null, 0, "STOPPING", true, "UPCOMING", 1, 1, "1"
+        );
+
+        when(stationService.getStationLiveBoard("MCI", 2, "ALL"))
+                .thenThrow(new RuntimeException("Live railway data is temporarily rate-limited"));
+        when(stationService.getStationTrains("MCI", "ALL"))
+                .thenReturn(List.of(scheduledTrain));
+
+        // Zoomed-in box centered at Mancherial (18.88, 79.45) where KZJ sits near bottom edge
+        RadarResponseDto res = radarService.getViewportRadar(17.95, 19.35, 78.95, 79.95, null);
+
+        assertEquals("MCI", res.hubCode());
+        assertFalse(res.trains().isEmpty(), "Expected scheduled fallback pins instead of 0 trains plotted");
+        assertEquals("12721", res.trains().get(0).trainNumber());
+    }
 }

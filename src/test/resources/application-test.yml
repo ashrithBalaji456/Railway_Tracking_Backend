@@ -18,3 +18,5 @@ app:
   railradar:
     catalog-sync:
       enabled: false
+    disruption-sync:
+      enabled: false

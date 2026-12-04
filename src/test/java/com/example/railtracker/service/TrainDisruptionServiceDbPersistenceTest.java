@@ -1,0 +1,90 @@
+package com.example.railtracker.service;
+
+import com.example.railtracker.client.RailRadarClient;
+import com.example.railtracker.dto.TrainExceptionDTO;
+import com.example.railtracker.exception.ApiException;
+import com.example.railtracker.repository.TrainDisruptionRecordRepository;
+import com.example.railtracker.repository.TrainRepository;
+import com.example.railtracker.service.impl.TrainDisruptionServiceImpl;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.mock.mockito.MockBean;
+import org.springframework.test.context.ActiveProfiles;
+
+import java.time.LocalDate;
+import java.time.ZoneId;
+import java.util.List;
+import java.util.Optional;
+
+import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.Mockito.*;
+
+@SpringBootTest
+@ActiveProfiles("test")
+class TrainDisruptionServiceDbPersistenceTest {
+
+    @MockBean
+    private RailRadarClient railRadarClient;
+
+    @Autowired
+    private TrainRepository trainRepository;
+
+    @Autowired
+    private TrainDisruptionRecordRepository recordRepository;
+
+    private TrainDisruptionServiceImpl service;
+
+    @BeforeEach
+    void setUp() {
+        recordRepository.deleteAll();
+        service = new TrainDisruptionServiceImpl(railRadarClient, trainRepository, recordRepository);
+    }
+
+    @Test
+    void testPersistsByDateAndServesFromPostgresDuringRateLimitAndPastDateLookup() {
+        String today = LocalDate.now(ZoneId.of("Asia/Kolkata")).toString();
+        String yesterday = LocalDate.now(ZoneId.of("Asia/Kolkata")).minusDays(1).toString();
+
+        TrainExceptionDTO todayEx = new TrainExceptionDTO(
+                "12511", "Rapti Sagar SF Express", "Superfast", today,
+                "GKP", "Gorakhpur Jn", "TVCN", "Thiruvananthapuram North",
+                "RESCHEDULED", "RESCHEDULED", "Rescheduled by 30 mins",
+                List.of(), today + "T05:00:00Z", "Sun,Thu,Fri", 3242, 3427
+        );
+        TrainExceptionDTO pastEx = new TrainExceptionDTO(
+                "12721", "Dakshin SF Express", "Superfast", yesterday,
+                "HYB", "Hyderabad", "NZM", "Nizamuddin",
+                "DIVERTED", "DIVERTED", "Diverted via Kazipet bypass",
+                List.of(), yesterday + "T08:00:00Z", "Daily", 1670, 1800
+        );
+
+        when(railRadarClient.getTrainExceptions(null)).thenReturn(List.of(todayEx, pastEx));
+
+        // 1st force sync populates Postgres partitioned by effectiveDate
+        List<TrainExceptionDTO> first = service.getExceptions("ALL", today, true);
+        assertEquals(2, first.size());
+        verify(railRadarClient, times(1)).getTrainExceptions(null);
+
+        // Simulated RailRadar 429 rate-limit on manual refresh -> must fall back to Postgres without crashing
+        when(railRadarClient.getTrainExceptions(null))
+                .thenThrow(new ApiException("Live railway data is temporarily rate-limited."));
+        List<TrainExceptionDTO> resilientFallback = service.getExceptions("ALL", today, true);
+        assertFalse(resilientFallback.isEmpty());
+        assertEquals("12511", resilientFallback.get(0).trainNumber());
+
+        // Past-date query reads purely from Postgres (0 RailRadar calls)
+        List<TrainExceptionDTO> pastList = service.getExceptions("ALL", yesterday, false);
+        assertEquals(1, pastList.size());
+        assertEquals("12721", pastList.get(0).trainNumber());
+
+        // Train lookup on running past date returns its diverted record
+        Optional<TrainExceptionDTO> lookupPast = service.findDisruptionForTrainOnDate("12721", yesterday);
+        assertTrue(lookupPast.isPresent());
+        assertEquals("DIVERTED", lookupPast.get().primaryType());
+        assertTrue(lookupPast.get().message().contains("Diverted via Kazipet"));
+
+        verify(railRadarClient, times(2)).getTrainExceptions(null);
+    }
+}

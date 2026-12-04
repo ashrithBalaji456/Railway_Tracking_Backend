@@ -10,6 +10,8 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 
+import java.time.LocalTime;
+import java.time.ZoneId;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -79,9 +81,12 @@ public class RadarService {
             }
         }
 
-        inViewport.sort(Comparator
-                .comparingInt((StationPoint s) -> s.tier)
-                .thenComparingDouble(s -> haversineKm(centerLat, centerLng, s.lat, s.lng)));
+        double latSpan = Math.max(0.01, maxLat - minLat);
+        boolean zoomedInSector = latSpan <= 2.5;
+        double tierWeightKm = zoomedInSector ? 2.5 : 12.0;
+
+        inViewport.sort(Comparator.comparingDouble(
+                (StationPoint s) -> haversineKm(centerLat, centerLng, s.lat, s.lng) + (s.tier * tierWeightKm)));
 
         List<RadarHubDto> visibleHubs = inViewport.stream()
                 .limit(MAX_VISIBLE_HUBS)
@@ -94,7 +99,6 @@ public class RadarService {
             focalHub = stationByCode.get(preferredHub.trim().toUpperCase());
         }
         if (focalHub == null && !inViewport.isEmpty()) {
-            // Pick highest-tier hub closest to center (already sorted)
             focalHub = inViewport.get(0);
         }
         if (focalHub == null) {
@@ -103,7 +107,8 @@ public class RadarService {
 
         // 3. Strict 1-API-call quota guard: check cache first, fetch ONLY focalHub if missing/expired
         String focalCode = focalHub.code;
-        CachedHubBoard cachedFocal = hubCache.get(focalCode);
+        CachedHubBoard previousEntry = hubCache.get(focalCode);
+        CachedHubBoard cachedFocal = previousEntry;
         boolean cacheHit = cachedFocal != null && !cachedFocal.isExpired();
         long fetchedAt = System.currentTimeMillis();
 
@@ -112,11 +117,17 @@ public class RadarService {
                 logger.info("[LiveRadar] Fetching single live board for focal hub {} ({})", focalCode, focalHub.name);
                 List<StationBoardTrainDto> liveList = stationService.getStationLiveBoard(focalCode, 2, "ALL");
                 List<StationBoardTrainDto> safeList = liveList != null ? liveList : List.of();
+                if (safeList.isEmpty()) {
+                    safeList = buildScheduledSectorFallback(focalCode);
+                }
                 cachedFocal = new CachedHubBoard(safeList, fetchedAt, false);
                 hubCache.put(focalCode, cachedFocal);
             } catch (Exception e) {
-                logger.warn("[LiveRadar] Upstream live board failed for {}: {}", focalCode, e.getMessage());
-                cachedFocal = new CachedHubBoard(List.of(), fetchedAt, true);
+                logger.warn("[LiveRadar] Upstream live board failed for {}: {}. Falling back to cached/scheduled corridor trains.", focalCode, e.getMessage());
+                List<StationBoardTrainDto> fallbackTrains = (previousEntry != null && !previousEntry.trains.isEmpty())
+                        ? previousEntry.trains
+                        : buildScheduledSectorFallback(focalCode);
+                cachedFocal = new CachedHubBoard(fallbackTrains, fetchedAt, true);
                 hubCache.put(focalCode, cachedFocal);
             }
         } else {
@@ -146,6 +157,50 @@ public class RadarService {
                 visibleHubs,
                 new ArrayList<>(pinsByTrainNumber.values())
         );
+    }
+
+    /**
+     * Quota-free local Postgres fallback when RailRadar /stations/{code}/live is rate-limited (429) or empty.
+     * Selects scheduled trains passing this sector hub within [-90 min .. +180 min] of current IST time.
+     */
+    private List<StationBoardTrainDto> buildScheduledSectorFallback(String stationCode) {
+        try {
+            List<StationBoardTrainDto> scheduled = stationService.getStationTrains(stationCode, "ALL");
+            if (scheduled == null || scheduled.isEmpty()) {
+                return List.of();
+            }
+            LocalTime nowIst = LocalTime.now(ZoneId.of("Asia/Kolkata"));
+            int nowMin = nowIst.getHour() * 60 + nowIst.getMinute();
+
+            List<StationBoardTrainDto> windowMatches = new ArrayList<>();
+            for (StationBoardTrainDto t : scheduled) {
+                if (t == null) continue;
+                LocalTime ref = t.scheduledArrival() != null ? t.scheduledArrival() : t.scheduledDeparture();
+                if (ref == null) continue;
+                int refMin = ref.getHour() * 60 + ref.getMinute();
+                int diff = refMin - nowMin;
+                if (diff < -720) diff += 1440;
+                if (diff > 720) diff -= 1440;
+                if (diff >= -90 && diff <= 180) {
+                    String inferredStatus = diff < -10 ? "DEPARTED" : (Math.abs(diff) <= 10 ? "AT_STATION" : "UPCOMING");
+                    windowMatches.add(new StationBoardTrainDto(
+                            t.trainNumber(), t.trainName(), t.trainType(), t.runningDays(),
+                            t.sourceStation(), t.destinationStation(),
+                            t.scheduledArrival(), t.scheduledDeparture(),
+                            t.actualArrival(), t.actualDeparture(),
+                            t.delayMinutes() != null ? t.delayMinutes() : 0,
+                            t.stopType(), t.isHalt(),
+                            inferredStatus,
+                            t.arrivalDay(), t.departureDay(), t.platform()
+                    ));
+                }
+                if (windowMatches.size() >= 30) break;
+            }
+            return windowMatches;
+        } catch (Exception e) {
+            logger.debug("Scheduled sector fallback failed for {}: {}", stationCode, e.getMessage());
+            return List.of();
+        }
     }
 
     private void addHubTrainsToRadar(

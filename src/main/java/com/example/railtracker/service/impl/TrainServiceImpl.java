@@ -808,29 +808,33 @@ public class TrainServiceImpl implements TrainService {
             return status;
         }
         try {
-            List<TrainExceptionDTO> allExceptions = trainDisruptionService.getExceptions("ALL");
-            if (allExceptions == null || allExceptions.isEmpty()) {
-                return status;
-            }
             String normTargetNum = trainNumber.trim();
             String refDate = (requestedJourneyDate != null && !requestedJourneyDate.isBlank())
                     ? requestedJourneyDate
                     : status.startDate();
-            String targetDateDigits = (refDate != null && !refDate.isBlank())
-                    ? refDate.replaceAll("[^0-9]", "")
-                    : "";
 
-            TrainExceptionDTO matched = null;
-            for (TrainExceptionDTO ex : allExceptions) {
-                if (ex == null || ex.trainNumber() == null || !ex.trainNumber().trim().equalsIgnoreCase(normTargetNum)) {
-                    continue;
+            TrainExceptionDTO matched = trainDisruptionService
+                    .findDisruptionForTrainOnDate(normTargetNum, refDate)
+                    .orElse(null);
+
+            if (matched == null) {
+                List<TrainExceptionDTO> allExceptions = trainDisruptionService.getExceptions("ALL");
+                if (allExceptions != null && !allExceptions.isEmpty()) {
+                    String targetDateDigits = (refDate != null && !refDate.isBlank())
+                            ? refDate.replaceAll("[^0-9]", "")
+                            : "";
+                    for (TrainExceptionDTO ex : allExceptions) {
+                        if (ex == null || ex.trainNumber() == null || !ex.trainNumber().trim().equalsIgnoreCase(normTargetNum)) {
+                            continue;
+                        }
+                        String exDateDigits = ex.startDate() != null ? ex.startDate().replaceAll("[^0-9]", "") : "";
+                        if (!targetDateDigits.isEmpty() && !exDateDigits.isEmpty() && !targetDateDigits.equals(exDateDigits)) {
+                            continue;
+                        }
+                        matched = ex;
+                        break;
+                    }
                 }
-                String exDateDigits = ex.startDate() != null ? ex.startDate().replaceAll("[^0-9]", "") : "";
-                if (!targetDateDigits.isEmpty() && !exDateDigits.isEmpty() && !targetDateDigits.equals(exDateDigits)) {
-                    continue;
-                }
-                matched = ex;
-                break;
             }
 
             if (matched == null) {

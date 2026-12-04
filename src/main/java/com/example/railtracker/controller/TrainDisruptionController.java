@@ -34,9 +34,30 @@ public class TrainDisruptionController {
 
     @GetMapping("/exceptions")
     public ResponseEntity<ApiResponse<List<TrainExceptionDTO>>> getExceptions(
-            @RequestParam(value = "type", required = false) String type) {
-        List<TrainExceptionDTO> exceptions = disruptionService.getExceptions(type);
+            @RequestParam(value = "type", required = false) String type,
+            @RequestParam(value = "date", required = false) String date,
+            @RequestParam(value = "refresh", defaultValue = "false") boolean refresh) {
+        List<TrainExceptionDTO> exceptions = disruptionService.getExceptions(type, date, refresh);
         return ResponseEntity.ok(ApiResponse.success("Train exceptions retrieved successfully", exceptions));
+    }
+
+    @GetMapping("/lookup")
+    public ResponseEntity<ApiResponse<TrainExceptionDTO>> lookupTrainDisruptionOnDate(
+            @RequestParam("trainNumber") String trainNumber,
+            @RequestParam(value = "date", required = false) String date) {
+        TrainExceptionDTO found = disruptionService.findDisruptionForTrainOnDate(trainNumber, date).orElse(null);
+        return ResponseEntity.ok(ApiResponse.success(
+                found != null ? "Historical disruption record found" : "No disruption recorded on selected date",
+                found
+        ));
+    }
+
+    @GetMapping("/dates")
+    public ResponseEntity<ApiResponse<List<String>>> getArchivedDates() {
+        return ResponseEntity.ok(ApiResponse.success(
+                "Archived disruption dates retrieved",
+                disruptionService.getAvailableDisruptionDates()
+        ));
     }
 
     @GetMapping("/summary")
