@@ -125,6 +125,7 @@ This document is engineered for software engineers, systems architects, students
 23. [🔄 Scheduled 24-Hour Compressed Train Catalog Sync & Live Registry Fallback](#23-scheduled-24-hour-compressed-train-catalog-sync--live-registry-fallback)
 24. [📡 Quota-Safe Regional Live Radar Engine (`RadarService` & `/api/v1/stations/radar`)](#24-quota-safe-regional-live-radar-engine-radarservice--apiv1stationsradar)
 25. [🚊 Pan-India Suburban, MEMU/DEMU & Local Train Discovery (`SuburbanTrainService`)](#25-pan-india-suburban-memudemu--local-train-discovery-suburbantrainservice)
+26. [⚡ Quota-Saving Caching Fallback, N+1 Elimination & Partial-Cancellation Disruption Handling](#26-quota-saving-caching-fallback--route-deduplication-cacheconfig-railradardataprovider-trainserviceimpl)
 
 ## 1. High-Level Architecture & Request Flow
 
@@ -3500,6 +3501,10 @@ Because RailRadar's public API has no pan-India bounding-box live stream, `Radar
   - Batched `TrainDisruptionServiceImpl.getExceptions()` lookups and inserts using `trainRepository.findByTrainNumberIn` + `saveAll`.
   - Memoized `haltsByTrain` with `findByTrainNumberWithStationsOrderBySequenceNumberAsc()` inside `JourneyServiceImpl.planJourney()`.
 - Verified by 46 passing tests across `StationServiceLiveBoardReconciliationTest`, `StationServiceRegressionAndQuotaTest`, `StationControllerTest`, `TrainControllerTest`, `QuotaCachingOptimizationTest`, `RailRadarDataProviderTest`, `TrainCatalogSyncAndSearchTest`, and `TrainServiceMultiRakeLiveTrackingTest`.
+
+### 26.4. Short-Originated, Short-Terminated & Partially Cancelled Disruption Mapping (`RailRadarClient`, `TrainDisruptionServiceImpl`)
+- Enhanced `RailRadarClient.java` and `TrainDisruptionServiceImpl.java` to cleanly map and persist short-originated, short-terminated, diverted, and partially cancelled train statuses along with impacted source/destination bounds and PostgreSQL date-indexed persistence.
+- Verified with `RailRadarClientLiveStatusMappingTest` and `TrainDisruptionServiceDbPersistenceTest`.
 
 
 
