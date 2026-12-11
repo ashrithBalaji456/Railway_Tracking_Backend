@@ -787,7 +787,7 @@ public class JourneyServiceImpl implements JourneyService {
 
     private int getCategoryWeight(String category) {
         if (category == null) return 15;
-        return switch (category.toUpperCase()) {
+        return switch (category.trim().toUpperCase().replace("-", "")) {
             case "NSG1" -> 1;
             case "NSG2" -> 2;
             case "NSG3" -> 3;
@@ -836,11 +836,12 @@ public class JourneyServiceImpl implements JourneyService {
         for (Station s : all) {
             if (s.getLatitude() == null || s.getLongitude() == null) continue;
             if (s.getStationCode().equalsIgnoreCase(upper)) continue;
-            if (s.getNewCategory() == null || !allowedCategories.contains(s.getNewCategory().toUpperCase())) continue;
+            String normalizedCat = s.getNewCategory() != null ? s.getNewCategory().trim().toUpperCase().replace("-", "") : "";
+            if (!allowedCategories.contains(normalizedCat)) continue;
             if (Math.abs(s.getLatitude() - lat1) > 0.65 || Math.abs(s.getLongitude() - lon1) > 0.65) continue;
             double dist = haversineKm(lat1, lon1, s.getLatitude(), s.getLongitude());
             if (dist <= radiusKm) {
-                nearby.add(new StationDist(s.getStationCode(), dist, getCategoryWeight(s.getNewCategory())));
+                nearby.add(new StationDist(s.getStationCode(), dist, getCategoryWeight(normalizedCat)));
             }
         }
         nearby.sort(Comparator.comparingInt(StationDist::weight).thenComparingDouble(StationDist::dist));

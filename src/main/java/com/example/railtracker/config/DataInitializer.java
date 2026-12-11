@@ -167,32 +167,58 @@ public class DataInitializer implements CommandLineRunner {
                 logger.info("Successfully seeded {} new Indian Railway stations into database!", totalNew);
             }
 
-            // Backfill coordinates for existing stations that have null latitude
+            // Backfill missing coordinates and sync updated NSG/SG/HG categories for existing stations
             Map<String, double[]> coordsMap = new HashMap<>(KNOWN_COORDINATES);
+            Map<String, String> categoryMap = new HashMap<>();
             for (StationSeedRecord r : records) {
-                if (r.stationCode() != null && r.latitude() != null && r.longitude() != null) {
-                    coordsMap.putIfAbsent(r.stationCode().trim().toUpperCase(), new double[]{r.latitude(), r.longitude()});
+                if (r.stationCode() == null) continue;
+                String codeKey = r.stationCode().trim().toUpperCase();
+                if (r.latitude() != null && r.longitude() != null) {
+                    coordsMap.putIfAbsent(codeKey, new double[]{r.latitude(), r.longitude()});
+                }
+                if (r.newCategory() != null) {
+                    String normalized = r.newCategory().trim().toUpperCase().replace("-", "");
+                    if (normalized.matches("^(NSG|SG|HG)[1-6]$")) {
+                        categoryMap.putIfAbsent(codeKey, normalized);
+                    }
                 }
             }
 
             List<Station> existingStations = stationRepository.findAll();
             List<Station> toUpdate = new ArrayList<>();
             for (Station s : existingStations) {
-                if (s.getLatitude() == null && s.getStationCode() != null) {
-                    double[] c = coordsMap.get(s.getStationCode().trim().toUpperCase());
+                if (s.getStationCode() == null) continue;
+                String codeKey = s.getStationCode().trim().toUpperCase();
+                boolean changed = false;
+
+                if (s.getLatitude() == null) {
+                    double[] c = coordsMap.get(codeKey);
                     if (c != null) {
                         s.setLatitude(c[0]);
                         s.setLongitude(c[1]);
-                        toUpdate.add(s);
+                        changed = true;
                     }
+                }
+
+                String latestCat = categoryMap.get(codeKey);
+                if (latestCat != null) {
+                    String currentCat = s.getNewCategory() != null ? s.getNewCategory().trim().toUpperCase() : "";
+                    if (!latestCat.equals(currentCat)) {
+                        s.setNewCategory(latestCat);
+                        changed = true;
+                    }
+                }
+
+                if (changed) {
+                    toUpdate.add(s);
                 }
             }
             if (!toUpdate.isEmpty()) {
-                logger.info("Backfilling coordinates for {} existing stations in database...", toUpdate.size());
+                logger.info("Syncing coordinates/categories for {} existing stations in database...", toUpdate.size());
                 transactionTemplate.executeWithoutResult(status -> {
                     stationRepository.saveAll(toUpdate);
                 });
-                logger.info("Successfully updated coordinates for {} stations!", toUpdate.size());
+                logger.info("Successfully synced {} stations!", toUpdate.size());
             }
         } catch (Exception e) {
             logger.error("Failed to seed stations from stations_data.json", e);

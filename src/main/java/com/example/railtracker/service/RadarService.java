@@ -323,7 +323,7 @@ public class RadarService {
 
     private static int hubTierRank(String cat) {
         if (cat == null) return 9;
-        return switch (cat.trim().toUpperCase()) {
+        return switch (cat.trim().toUpperCase().replace("-", "")) {
             case "NSG1" -> 1;
             case "NSG2" -> 2;
             case "NSG3" -> 3;
