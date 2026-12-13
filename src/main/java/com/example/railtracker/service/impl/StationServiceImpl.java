@@ -46,23 +46,18 @@ import org.springframework.transaction.annotation.Transactional;
 
 import org.springframework.cache.annotation.Cacheable;
 
+import java.time.LocalDateTime;
 import java.time.LocalTime;
-
+import java.time.OffsetDateTime;
 import java.time.format.DateTimeFormatter;
-
 import java.util.ArrayList;
-
 import java.util.Comparator;
-
 import java.util.List;
-
 import java.util.Map;
-
 import java.util.Set;
-
 import java.util.HashSet;
-
 import java.util.HashMap;
+import java.util.concurrent.ConcurrentHashMap;
 
 import java.util.stream.Collectors;
 
@@ -109,10 +104,317 @@ public class StationServiceImpl implements StationService {
 
 
     @Autowired(required = false)
-
     private org.springframework.cache.CacheManager cacheManager;
 
-    private final java.util.concurrent.ConcurrentHashMap<String, Object> stationTrainsLocks = new java.util.concurrent.ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, Object> stationTrainsLocks = new ConcurrentHashMap<>();
+
+    private static final long DEPARTED_RETENTION_MINUTES = 20L;
+    private static final long STOPPING_DWELL_RETENTION_MINUTES = 120L;
+    private static final long TERMINATING_DWELL_RETENTION_MINUTES = 30L;
+    private static final long PASS_THROUGH_DWELL_RETENTION_MINUTES = 20L;
+    private static final long PASS_THROUGH_FEED_STALE_MINUTES = 15L;
+    private static final long LEDGER_RETENTION_MINUTES = 150L;
+    private static final int MAX_LIVE_PROBES_PER_REFRESH = 4;
+
+    private final ConcurrentHashMap<String, ConcurrentHashMap<String, SnapshotTrainEntry>> stationSnapshotLedger = new ConcurrentHashMap<>();
+
+    private record SnapshotTrainEntry(
+            LiveStationBoardResponse.LiveStationBoardTrain train,
+            ZonedDateTime lastSeenAt
+    ) {}
+
+    private record PendingLiveProbe(
+            StationBoardTrainDto sbt,
+            LocalDate candDate,
+            LocalTime schedTime,
+            ZonedDateTime candPassage,
+            String journeyStartDate,
+            String compKey,
+            String jKey,
+            int priority,
+            long distanceMinutes
+    ) {}
+
+    private record LiveTelemetryState(
+            StationTrainLiveStatus status,
+            Integer delay,
+            String actArr,
+            String actDep,
+            String expArr,
+            String expDep,
+            String platform
+    ) {}
+
+    private boolean hasPassedDownstreamStation(TrainLiveStatusDto live, String targetStationCode) {
+        if (live == null || targetStationCode == null || live.stations() == null || live.stations().isEmpty()) {
+            return false;
+        }
+        int targetIdx = -1;
+        for (int i = 0; i < live.stations().size(); i++) {
+            TrainLiveStatusDto.StationStatusDto st = live.stations().get(i);
+            if (st.stationCode() != null && st.stationCode().equalsIgnoreCase(targetStationCode)) {
+                targetIdx = i;
+                break;
+            }
+        }
+        if (targetIdx < 0 || targetIdx >= live.stations().size() - 1) {
+            return false;
+        }
+        String currCode = live.currentStationCode() != null ? live.currentStationCode().trim() : null;
+        for (int i = targetIdx + 1; i < live.stations().size(); i++) {
+            TrainLiveStatusDto.StationStatusDto down = live.stations().get(i);
+            String dStatus = down.status() != null ? down.status().toLowerCase() : "";
+            if ((down.actualArrival() != null && !down.actualArrival().isBlank())
+                    || (down.actualDeparture() != null && !down.actualDeparture().isBlank())
+                    || dStatus.contains("depart")
+                    || dStatus.contains("at-station")
+                    || dStatus.contains("at_station")
+                    || dStatus.contains("arriv")
+                    || (currCode != null && down.stationCode() != null && currCode.equalsIgnoreCase(down.stationCode()))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private LiveTelemetryState resolveFromLiveDto(
+            TrainLiveStatusDto live,
+            String stationCode,
+            StationPassType passType,
+            StationTrainLiveStatus currentStatus,
+            Integer delay,
+            String actArr,
+            String actDep,
+            String expArr,
+            String expDep,
+            String platform,
+            ZonedDateTime nowIst) {
+        StationTrainLiveStatus status = currentStatus != null ? currentStatus : StationTrainLiveStatus.SCHEDULED;
+        if (live == null) {
+            return new LiveTelemetryState(status, delay, actArr, actDep, expArr, expDep, platform);
+        }
+
+        TrainLiveStatusDto.StationStatusDto matchedStop = null;
+        if (live.stations() != null) {
+            for (TrainLiveStatusDto.StationStatusDto stop : live.stations()) {
+                if (stop.stationCode() != null && stop.stationCode().equalsIgnoreCase(stationCode)) {
+                    matchedStop = stop;
+                    break;
+                }
+            }
+        }
+
+        if (matchedStop != null) {
+            if (matchedStop.actualArrival() != null && !matchedStop.actualArrival().isBlank()) {
+                actArr = matchedStop.actualArrival();
+            }
+            if (matchedStop.actualDeparture() != null && !matchedStop.actualDeparture().isBlank()) {
+                actDep = matchedStop.actualDeparture();
+            }
+            if (matchedStop.expectedArrival() != null && !matchedStop.expectedArrival().isBlank()) {
+                expArr = matchedStop.expectedArrival();
+            }
+            if (matchedStop.expectedDeparture() != null && !matchedStop.expectedDeparture().isBlank()) {
+                expDep = matchedStop.expectedDeparture();
+            }
+            if (matchedStop.delayMinutes() != null) {
+                delay = matchedStop.delayMinutes();
+            } else if (live.delayMinutes() != null) {
+                delay = live.delayMinutes();
+            }
+            if (matchedStop.platform() != null && !matchedStop.platform().isBlank()) {
+                platform = matchedStop.platform();
+            }
+
+            String sStatus = matchedStop.status() != null ? matchedStop.status().toLowerCase() : "";
+            boolean hasActualDep = actDep != null && !actDep.isBlank();
+            boolean hasActualArr = actArr != null && !actArr.isBlank();
+
+            if (sStatus.contains("not-start") || sStatus.contains("not_start")) {
+                status = StationTrainLiveStatus.NOT_STARTED;
+                actDep = null;
+            } else if (sStatus.contains("at-station") || sStatus.contains("at_station")) {
+                status = StationTrainLiveStatus.AT_STATION;
+                actDep = null;
+            } else if (sStatus.contains("depart") || (hasActualDep && !sStatus.contains("arriv") && !sStatus.contains("upcoming"))) {
+                status = StationTrainLiveStatus.DEPARTED;
+            } else if (sStatus.contains("arriv") || (hasActualArr && !hasActualDep)) {
+                status = StationTrainLiveStatus.ARRIVED;
+                actDep = null;
+            } else if (sStatus.contains("upcoming") || sStatus.contains("approach")) {
+                status = StationTrainLiveStatus.UPCOMING;
+                actDep = null;
+            } else if (Boolean.TRUE.equals(live.isCancelled()) || (live.skippedStations() != null && live.skippedStations().contains(stationCode.toUpperCase()))) {
+                status = StationTrainLiveStatus.STATUS_UNAVAILABLE;
+            } else if (live.currentStationCode() != null && !live.currentStationCode().isBlank() && status == StationTrainLiveStatus.SCHEDULED) {
+                status = StationTrainLiveStatus.UPCOMING;
+            }
+        } else {
+            if (live.delayMinutes() != null) {
+                delay = live.delayMinutes();
+            }
+            if (live.currentStationCode() != null && live.currentStationCode().equalsIgnoreCase(stationCode)) {
+                status = (status == StationTrainLiveStatus.ARRIVED) ? StationTrainLiveStatus.ARRIVED : StationTrainLiveStatus.AT_STATION;
+            } else if (live.currentStationCode() != null && !live.currentStationCode().isBlank() && status == StationTrainLiveStatus.SCHEDULED) {
+                status = StationTrainLiveStatus.UPCOMING;
+            }
+        }
+
+        // Downstream Progression Check: if train already reached/passed any downstream stop, clear stuck AT_STATION/ARRIVED/UPCOMING
+        if (hasPassedDownstreamStation(live, stationCode)
+                && status != StationTrainLiveStatus.DEPARTED
+                && status != StationTrainLiveStatus.STATUS_UNAVAILABLE
+                && status != StationTrainLiveStatus.NOT_STARTED) {
+            status = StationTrainLiveStatus.DEPARTED;
+        }
+
+        // Pass-Through Unscheduled Halt Stale-Freeze Guard: auto-clear stale non-stop freeze after 15m without live refresh
+        if (passType == StationPassType.PASS_THROUGH
+                && (status == StationTrainLiveStatus.AT_STATION || status == StationTrainLiveStatus.ARRIVED)
+                && live.lastUpdatedAt() != null) {
+            long feedAgeMins = Duration.between(live.lastUpdatedAt().atZone(IST_ZONE), nowIst).toMinutes();
+            if (feedAgeMins > PASS_THROUGH_FEED_STALE_MINUTES) {
+                status = StationTrainLiveStatus.DEPARTED;
+            }
+        }
+
+        return new LiveTelemetryState(status, delay, actArr, actDep, expArr, expDep, platform);
+    }
+
+    private LiveStationBoardResponse.LiveStationBoardTrain tryBuildScheduledCandidate(
+            StationBoardTrainDto sbt,
+            LocalDate candDate,
+            LocalTime schedTime,
+            String expectedJourneyDate,
+            String stationCode,
+            TrainLiveStatusDto live,
+            ZonedDateTime refStart,
+            ZonedDateTime refEnd,
+            DateTimeFormatter timeFmt) {
+        if (live != null && live.startDate() != null && !live.startDate().isBlank()) {
+            try {
+                String rawStart = live.startDate().trim();
+                if (rawStart.length() >= 10) {
+                    expectedJourneyDate = LocalDate.parse(rawStart.substring(0, 10)).toString();
+                }
+            } catch (Exception e) {
+                logger.debug("Failed to parse live startDate {}: {}", live.startDate(), e.getMessage());
+            }
+        }
+
+        StationPassType passType = Boolean.TRUE.equals(sbt.isHalt()) ? StationPassType.STOPPING : StationPassType.PASS_THROUGH;
+        LiveTelemetryState state = resolveFromLiveDto(
+                live, stationCode, passType, StationTrainLiveStatus.SCHEDULED,
+                null, null, null, null, null, sbt.platform(), refStart
+        );
+
+        StationTrainLiveStatus status = state.status();
+        Integer delay = state.delay();
+        String actArr = state.actArr();
+        String actDep = state.actDep();
+        String platform = state.platform();
+
+        boolean isConfirmedActiveOrRecent = status == StationTrainLiveStatus.ARRIVED
+                || status == StationTrainLiveStatus.AT_STATION
+                || status == StationTrainLiveStatus.DEPARTED;
+
+        ZonedDateTime candPassage = ZonedDateTime.of(candDate, schedTime, IST_ZONE);
+        ZonedDateTime expPassage = (delay != null && delay > 0) ? candPassage.plusMinutes(delay) : candPassage;
+        boolean isScheduledEarlier = candPassage.isBefore(refStart.minusMinutes(2));
+
+        if (!isConfirmedActiveOrRecent) {
+            if (isScheduledEarlier) {
+                if (delay == null || delay <= 0) return null;
+                if (expPassage.isBefore(refStart.minusMinutes(2)) || expPassage.isAfter(refEnd)) return null;
+            } else {
+                if (expPassage.isAfter(refEnd) || expPassage.isBefore(refStart.minusMinutes(2))) return null;
+            }
+        }
+
+        String schArr = sbt.scheduledArrival() != null ? sbt.scheduledArrival().format(timeFmt) : null;
+        String schDep = sbt.scheduledDeparture() != null ? sbt.scheduledDeparture().format(timeFmt) : null;
+        String expArr = state.expArr();
+        if ((expArr == null || expArr.isBlank()) && sbt.scheduledArrival() != null) {
+            ZonedDateTime arrDt = ZonedDateTime.of(candDate, sbt.scheduledArrival(), IST_ZONE);
+            if (delay != null && delay > 0) arrDt = arrDt.plusMinutes(delay);
+            expArr = arrDt.format(DateTimeFormatter.ISO_OFFSET_DATE_TIME);
+        }
+        String expDep = state.expDep();
+        if ((expDep == null || expDep.isBlank()) && sbt.scheduledDeparture() != null) {
+            ZonedDateTime depDt = ZonedDateTime.of(candDate, sbt.scheduledDeparture(), IST_ZONE);
+            if (delay != null && delay > 0) depDt = depDt.plusMinutes(delay);
+            expDep = depDt.format(DateTimeFormatter.ISO_OFFSET_DATE_TIME);
+        }
+
+        if (actArr != null && !actArr.isBlank()) expArr = actArr;
+        if (actDep != null && !actDep.isBlank() && status == StationTrainLiveStatus.DEPARTED) expDep = actDep;
+        if (status != StationTrainLiveStatus.DEPARTED) actDep = null;
+
+        String srcCode = sbt.sourceStation() != null ? sbt.sourceStation() : stationCode;
+        String destCode = sbt.destinationStation() != null ? sbt.destinationStation() : stationCode;
+        return new LiveStationBoardResponse.LiveStationBoardTrain(
+                sbt.trainNumber(), sbt.trainName(), sbt.trainType(),
+                new LiveStationBoardResponse.StationCodeName(srcCode, srcCode),
+                new LiveStationBoardResponse.StationCodeName(destCode, destCode),
+                passType, schArr, schDep, expArr, expDep,
+                delay, platform, status, sbt.runningDays(), actArr, actDep, expectedJourneyDate
+        );
+    }
+
+    private List<LiveStationBoardResponse.LiveStationBoardTrain> collectDisappearedLedgerTrains(
+            String stationCode,
+            Set<String> presentTrainKeys,
+            ZonedDateTime windowStart,
+            ZonedDateTime windowEnd,
+            List<LiveStationBoardResponse.LiveStationBoardTrain> candidateTrains) {
+        List<LiveStationBoardResponse.LiveStationBoardTrain> toReconcile = new ArrayList<>();
+        if (stationCode == null) return toReconcile;
+        ConcurrentHashMap<String, SnapshotTrainEntry> ledger = stationSnapshotLedger.get(stationCode.trim().toUpperCase());
+        if (ledger == null || ledger.isEmpty()) return toReconcile;
+
+        ZonedDateTime cutoff = windowStart.minusMinutes(LEDGER_RETENTION_MINUTES);
+        ledger.entrySet().removeIf(e -> e.getValue() == null || e.getValue().lastSeenAt() == null || e.getValue().lastSeenAt().isBefore(cutoff));
+
+        for (SnapshotTrainEntry entry : ledger.values()) {
+            LiveStationBoardResponse.LiveStationBoardTrain lt = entry.train();
+            if (lt == null || lt.trainNumber() == null) continue;
+            String normNum = lt.trainNumber().trim().toUpperCase();
+            String jDate = lt.journeyDate() != null && !lt.journeyDate().isBlank() ? lt.journeyDate().trim() : windowStart.toLocalDate().toString();
+            String pTime = lt.scheduledArrival() != null && !lt.scheduledArrival().isBlank() ? lt.scheduledArrival().trim() : (lt.scheduledDeparture() != null ? lt.scheduledDeparture().trim() : "");
+            String compKey = normNum + "_" + jDate + "_" + pTime;
+            String jKey = normNum + "_" + jDate;
+            if (presentTrainKeys.contains(compKey) || presentTrainKeys.contains(jKey)) continue;
+
+            if (lt.liveStatus() == StationTrainLiveStatus.DEPARTED && lt.actualDeparture() != null && !lt.actualDeparture().isBlank()) {
+                if (shouldIncludeInLiveBoard(lt, windowStart, windowEnd)) {
+                    candidateTrains.add(lt);
+                    presentTrainKeys.add(compKey);
+                    presentTrainKeys.add(jKey);
+                }
+            } else {
+                toReconcile.add(lt);
+            }
+        }
+        return toReconcile;
+    }
+
+    private void updateStationSnapshotLedger(
+            String stationCode,
+            List<LiveStationBoardResponse.LiveStationBoardTrain> trains,
+            ZonedDateTime nowIst) {
+        if (stationCode == null || trains == null) return;
+        String stationKey = stationCode.trim().toUpperCase();
+        ConcurrentHashMap<String, SnapshotTrainEntry> ledger =
+                stationSnapshotLedger.computeIfAbsent(stationKey, k -> new ConcurrentHashMap<>());
+        ZonedDateTime cutoff = nowIst.minusMinutes(LEDGER_RETENTION_MINUTES);
+        ledger.entrySet().removeIf(e -> e.getValue() == null || e.getValue().lastSeenAt() == null || e.getValue().lastSeenAt().isBefore(cutoff));
+        for (LiveStationBoardResponse.LiveStationBoardTrain t : trains) {
+            if (t == null || t.trainNumber() == null) continue;
+            String jDate = t.journeyDate() != null && !t.journeyDate().isBlank() ? t.journeyDate().trim() : nowIst.toLocalDate().toString();
+            String key = t.trainNumber().trim().toUpperCase() + "_" + jDate;
+            ledger.put(key, new SnapshotTrainEntry(t, nowIst));
+        }
+    }
 
 
 
@@ -120,6 +422,10 @@ public class StationServiceImpl implements StationService {
 
         this.cacheManager = cacheManager;
 
+    }
+
+    public void clearStationSnapshotLedger() {
+        stationSnapshotLedger.clear();
     }
 
 
@@ -599,520 +905,205 @@ public class StationServiceImpl implements StationService {
 
 
         List<LiveStationBoardResponse.LiveStationBoardTrain> candidateTrains = new ArrayList<>();
-
         Set<String> presentTrainKeys = new HashSet<>();
 
-
-
         if (rawResponse != null && rawResponse.trains() != null && !rawResponse.trains().isEmpty()) {
-
             for (LiveStationBoardResponse.LiveStationBoardTrain t : rawResponse.trains()) {
-
                 candidateTrains.add(t);
-
                 if (t.trainNumber() != null) {
-
                     String normNum = t.trainNumber().trim().toUpperCase();
-
                     String jDate = t.journeyDate() != null && !t.journeyDate().isBlank() ? t.journeyDate().trim() : windowStart.toLocalDate().toString();
-
                     String passageTime = t.scheduledArrival() != null && !t.scheduledArrival().isBlank() ? t.scheduledArrival().trim() : (t.scheduledDeparture() != null ? t.scheduledDeparture().trim() : "");
-
                     presentTrainKeys.add(normNum + "_" + jDate + "_" + passageTime);
-
                     presentTrainKeys.add(normNum + "_" + jDate);
-
                 }
-
             }
-
         }
 
+        // Rolling Station Snapshot Ledger: recover trains RailRadar dropped upon arrival/departure
+        int liveLookupsRemaining = MAX_LIVE_PROBES_PER_REFRESH;
+        List<LiveStationBoardResponse.LiveStationBoardTrain> disappearedLedgerTrains =
+                collectDisappearedLedgerTrains(stationCode, presentTrainKeys, windowStart, windowEnd, candidateTrains);
+        for (LiveStationBoardResponse.LiveStationBoardTrain lt : disappearedLedgerTrains) {
+            if (lt.trainNumber() == null) continue;
+            String normNum = lt.trainNumber().trim().toUpperCase();
+            String jDate = lt.journeyDate() != null && !lt.journeyDate().isBlank() ? lt.journeyDate().trim() : windowStart.toLocalDate().toString();
+            String pTime = lt.scheduledArrival() != null && !lt.scheduledArrival().isBlank() ? lt.scheduledArrival().trim() : (lt.scheduledDeparture() != null ? lt.scheduledDeparture().trim() : "");
+            String jKey = normNum + "_" + jDate;
+            String compKey = normNum + "_" + jDate + "_" + pTime;
+            if (presentTrainKeys.contains(jKey) || presentTrainKeys.contains(compKey)) continue;
 
+            TrainLiveStatusDto live = getCachedTrainLiveStatus(normNum, jDate);
+            if (live == null && liveLookupsRemaining > 0 && trainService != null) {
+                boolean wasHolding = lt.liveStatus() == StationTrainLiveStatus.ARRIVED || lt.liveStatus() == StationTrainLiveStatus.AT_STATION;
+                ZonedDateTime estPass = resolvePassageDateTime(lt, windowStart);
+                long minsDiff = Math.abs(Duration.between(estPass, windowStart).toMinutes());
+                if (wasHolding || minsDiff <= 120) {
+                    try {
+                        live = trainService.getTrainLiveStatus(normNum, jDate);
+                        liveLookupsRemaining--;
+                        logger.info("Priority snapshot reconciliation for disappeared train {} at {}", normNum, stationCode);
+                    } catch (Exception ex) {
+                        logger.debug("Priority snapshot probe for {} failed: {}", normNum, ex.getMessage());
+                    }
+                }
+            }
+
+            LiveStationBoardResponse.LiveStationBoardTrain reconciled = lt;
+            if (live != null) {
+                LiveTelemetryState state = resolveFromLiveDto(
+                        live, stationCode, lt.passType(), lt.liveStatus(),
+                        lt.delayMinutes(), lt.actualArrival(), lt.actualDeparture(),
+                        lt.expectedArrival(), lt.expectedDeparture(), lt.platform(), windowStart
+                );
+                reconciled = new LiveStationBoardResponse.LiveStationBoardTrain(
+                        lt.trainNumber(), lt.trainName(), lt.trainType(),
+                        lt.source(), lt.destination(), lt.passType(),
+                        lt.scheduledArrival(), lt.scheduledDeparture(),
+                        state.expArr(), state.expDep(), state.delay(), state.platform(),
+                        state.status(), lt.runningDays(), state.actArr(), state.actDep(), jDate
+                );
+            }
+            boolean isConfirmedActiveOrDeparted = reconciled.liveStatus() == StationTrainLiveStatus.ARRIVED
+                    || reconciled.liveStatus() == StationTrainLiveStatus.AT_STATION
+                    || reconciled.liveStatus() == StationTrainLiveStatus.DEPARTED;
+            if ((live != null || isConfirmedActiveOrDeparted) && shouldIncludeInLiveBoard(reconciled, windowStart, windowEnd)) {
+                candidateTrains.add(reconciled);
+                presentTrainKeys.add(compKey);
+                presentTrainKeys.add(jKey);
+            }
+        }
 
         List<StationBoardTrainDto> scheduledTrains = null;
-
         try {
-
             scheduledTrains = getStationTrains(stationCode, "ALL", false);
-
         } catch (Exception e) {
-
             logger.debug("Scheduled timetable lookup for station {} failed: {}", stationCode, e.getMessage());
-
         }
-
-
 
         Map<String, Integer> arrivalDayMap = new HashMap<>();
-
         Map<String, Integer> departureDayMap = new HashMap<>();
-
         if (scheduledTrains != null) {
-
             for (StationBoardTrainDto sbt : scheduledTrains) {
-
                 if (sbt.trainNumber() != null) {
-
                     String tn = sbt.trainNumber().trim().toUpperCase();
-
-                    if (sbt.arrivalDay() != null) {
-
-                        arrivalDayMap.put(tn, sbt.arrivalDay());
-
-                    }
-
-                    if (sbt.departureDay() != null) {
-
-                        departureDayMap.put(tn, sbt.departureDay());
-
-                    }
-
+                    if (sbt.arrivalDay() != null) arrivalDayMap.put(tn, sbt.arrivalDay());
+                    if (sbt.departureDay() != null) departureDayMap.put(tn, sbt.departureDay());
                 }
-
             }
-
         }
 
-
-
-        // Merge valid scheduled timetable trains into candidateTrains
-
+        // Merge valid scheduled timetable trains (Pass 1: zero-API cache up to 36h lookback; Pass 2: priority probes)
         if (scheduledTrains != null && !scheduledTrains.isEmpty()) {
-
             final ZonedDateTime refStart = windowStart;
-
             final ZonedDateTime refEnd = windowEnd;
-
             LocalDate baseDate = refStart.toLocalDate();
-
-
-
-            int liveLookupsRemaining = 3;
+            List<PendingLiveProbe> pendingProbes = new ArrayList<>();
 
             for (StationBoardTrainDto sbt : scheduledTrains) {
-
                 if (sbt == null || sbt.trainNumber() == null) continue;
 
-
-
-                // Independent passage time and day offset resolution:
-
-                // Arrival uses arrivalDay (fallback to departureDay)
-
-                // Departure uses departureDay (fallback to arrivalDay)
-
-                // Non-stopping passage uses station passage day
-
                 LocalTime schedTime = null;
-
                 Integer passageDay = null;
-
-
-
                 if (sbt.scheduledArrival() != null) {
-
                     schedTime = sbt.scheduledArrival();
-
                     passageDay = sbt.arrivalDay() != null && sbt.arrivalDay() > 0 ? sbt.arrivalDay() : sbt.departureDay();
-
                 } else if (sbt.scheduledDeparture() != null) {
-
                     schedTime = sbt.scheduledDeparture();
-
                     passageDay = sbt.departureDay() != null && sbt.departureDay() > 0 ? sbt.departureDay() : sbt.arrivalDay();
-
                 }
-
                 if (schedTime == null) continue;
 
-
-
                 LocalDate[] candDates = new LocalDate[] {
-
+                    baseDate.minusDays(2),
                     baseDate.minusDays(1),
-
                     baseDate,
-
                     baseDate.plusDays(1)
-
                 };
 
-
-
                 for (LocalDate candDate : candDates) {
-
                     ZonedDateTime candPassage = ZonedDateTime.of(candDate, schedTime, IST_ZONE);
-
-
-
-                    // Scheduled after refEnd (+ 15m early arrival buffer) cannot enter the window
-
-                    if (candPassage.isAfter(refEnd.plusMinutes(15))) {
-
-                        continue;
-
-                    }
-
-                    // Scheduled more than 18 hours before refStart is beyond reasonable delay lookback
-
-                    if (candPassage.isBefore(refStart.minusHours(18))) {
-
-                        continue;
-
-                    }
-
-
-
-                    // Multi-day journey offset resolved independently
+                    if (candPassage.isAfter(refEnd.plusMinutes(15))) continue;
+                    // Support up to 36h lookback from cache (e.g., 23-hour delayed trains)
+                    if (candPassage.isBefore(refStart.minusHours(36))) continue;
 
                     int dayOffset = (passageDay != null && passageDay > 1) ? passageDay - 1 : 0;
-
                     LocalDate journeyStartDate = candDate.minusDays(dayOffset);
-
-
-
-                    // CRITICAL OPERATING DAY VALIDATION:
-
-                    // Operating days correspond to journey-start date
-
-                    if (!isOperatingOnDate(sbt.runningDays(), journeyStartDate)) {
-
-                        continue; // Excluded by operating day validation
-
-                    }
-
-
+                    if (!isOperatingOnDate(sbt.runningDays(), journeyStartDate)) continue;
 
                     String normNum = sbt.trainNumber().trim().toUpperCase();
-
                     String expectedJourneyDate = journeyStartDate.toString();
-
                     String passageTimeStr = schedTime.format(timeFmt);
-
                     String compKey = normNum + "_" + expectedJourneyDate + "_" + passageTimeStr;
-
                     String jKey = normNum + "_" + expectedJourneyDate;
+                    if (presentTrainKeys.contains(compKey) || presentTrainKeys.contains(jKey)) continue;
 
-
-
-                    if (presentTrainKeys.contains(compKey) || presentTrainKeys.contains(jKey)) {
-
-                        continue; // Deduplicate live/scheduled duplicates
-
-                    }
-
-
-
-                    // Fast cache-only check for live delay without external API calls
-
-                    // Fast cache check (with multi-day station stop matching)
                     TrainLiveStatusDto cachedLive = getCachedTrainLiveStatus(normNum, expectedJourneyDate, stationCode, candDate, schedTime);
-
                     boolean isPastCandidate = candPassage.isBefore(refStart.minusMinutes(2));
-                    if (cachedLive == null && isPastCandidate && liveLookupsRemaining > 0 && trainService != null) {
-                        long hoursInPast = Duration.between(candPassage, refStart).toHours();
-                        if (hoursInPast <= 12) {
-                            try {
-                                cachedLive = trainService.getTrainLiveStatus(normNum, expectedJourneyDate);
-                                liveLookupsRemaining--;
-                                logger.info("Live candidate discovery for past train {} ({}) at {}: lookup succeeded",
-                                        normNum, sbt.trainName(), stationCode);
-                            } catch (Exception ex) {
-                                logger.debug("Live candidate discovery lookup for train {} failed: {}", normNum, ex.getMessage());
-                            }
+
+                    if (cachedLive == null && isPastCandidate) {
+                        long minsInPast = Duration.between(candPassage, refStart).toMinutes();
+                        if (minsInPast >= 0 && minsInPast <= 12L * 60L) {
+                            pendingProbes.add(new PendingLiveProbe(
+                                    sbt, candDate, schedTime, candPassage,
+                                    expectedJourneyDate, compKey, jKey, 2, minsInPast
+                            ));
                         }
+                        continue;
                     }
 
-                    if (cachedLive != null && cachedLive.startDate() != null && !cachedLive.startDate().isBlank()) {
-                        try {
-                            String rawStart = cachedLive.startDate().trim();
-                            if (rawStart.length() >= 10) {
-                                LocalDate actualJourneyStart = LocalDate.parse(rawStart.substring(0, 10));
-                                journeyStartDate = actualJourneyStart;
-                                expectedJourneyDate = actualJourneyStart.toString();
-                                compKey = normNum + "_" + expectedJourneyDate + "_" + passageTimeStr;
-                                jKey = normNum + "_" + expectedJourneyDate;
-                            }
-                        } catch (Exception e) {
-                            logger.debug("Failed to parse live startDate {}: {}", cachedLive.startDate(), e.getMessage());
+                    LiveStationBoardResponse.LiveStationBoardTrain candTrain = tryBuildScheduledCandidate(
+                            sbt, candDate, schedTime, expectedJourneyDate, stationCode,
+                            cachedLive, refStart, refEnd, timeFmt
+                    );
+                    if (candTrain != null) {
+                        String effectiveJDate = candTrain.journeyDate() != null ? candTrain.journeyDate() : expectedJourneyDate;
+                        String finalJKey = normNum + "_" + effectiveJDate;
+                        String finalCompKey = finalJKey + "_" + passageTimeStr;
+                        if (!presentTrainKeys.contains(finalCompKey) && !presentTrainKeys.contains(finalJKey)) {
+                            candidateTrains.add(candTrain);
+                            presentTrainKeys.add(finalCompKey);
+                            presentTrainKeys.add(finalJKey);
                         }
                     }
-
-                    Integer delay = null;
-
-                    String actArr = null;
-
-                    String actDep = null;
-
-                    String platform = sbt.platform();
-
-                    StationTrainLiveStatus status = StationTrainLiveStatus.SCHEDULED;
-
-
-
-                    if (cachedLive != null) {
-
-                        TrainLiveStatusDto.StationStatusDto matchedStop = null;
-
-                        if (cachedLive.stations() != null) {
-
-                            for (TrainLiveStatusDto.StationStatusDto stop : cachedLive.stations()) {
-
-                                if (stop.stationCode() != null && stop.stationCode().equalsIgnoreCase(stationCode)) {
-
-                                    matchedStop = stop;
-
-                                    break;
-
-                                }
-
-                            }
-
-                        }
-
-                        if (matchedStop != null) {
-
-                            actArr = matchedStop.actualArrival();
-
-                            actDep = matchedStop.actualDeparture();
-
-                            if (matchedStop.delayMinutes() != null) {
-
-                                delay = matchedStop.delayMinutes();
-
-                            } else if (cachedLive.delayMinutes() != null) {
-
-                                delay = cachedLive.delayMinutes();
-
-                            }
-
-                            if (matchedStop.platform() != null && !matchedStop.platform().isBlank()) {
-
-                                platform = matchedStop.platform();
-
-                            }
-
-                            String sStatus = matchedStop.status() != null ? matchedStop.status().toLowerCase() : "";
-
-                            boolean hasActualDep = actDep != null && !actDep.isBlank();
-
-                            boolean hasActualArr = actArr != null && !actArr.isBlank();
-
-                            if (sStatus.contains("not-start") || sStatus.contains("not_start")) {
-
-                                status = StationTrainLiveStatus.NOT_STARTED;
-
-                            } else if (sStatus.contains("at-station") || sStatus.contains("at_station")) {
-
-                                status = StationTrainLiveStatus.AT_STATION;
-
-                            } else if (sStatus.contains("depart") || (hasActualDep && !sStatus.contains("arriv") && !sStatus.contains("upcoming"))) {
-
-                                status = StationTrainLiveStatus.DEPARTED;
-
-                            } else if (sStatus.contains("arriv") || (hasActualArr && !hasActualDep)) {
-
-                                status = StationTrainLiveStatus.ARRIVED;
-
-                            } else if (sStatus.contains("upcoming") || sStatus.contains("approach")) {
-
-                                status = StationTrainLiveStatus.UPCOMING;
-
-                            } else if (Boolean.TRUE.equals(cachedLive.isCancelled()) || (cachedLive.skippedStations() != null && cachedLive.skippedStations().contains(stationCode.toUpperCase()))) {
-
-                                status = StationTrainLiveStatus.STATUS_UNAVAILABLE;
-
-                            } else if (cachedLive.currentStationCode() != null && !cachedLive.currentStationCode().isBlank()) {
-
-                                status = StationTrainLiveStatus.UPCOMING;
-
-                            }
-
-                        }
-
-                    }
-
-
-
-                    // Dynamic Expected Passage Window Filtering:
-
-                    ZonedDateTime expPassage = (delay != null && delay > 0) ? candPassage.plusMinutes(delay) : candPassage;
-
-                    boolean isScheduledEarlier = candPassage.isBefore(refStart.minusMinutes(2));
-
-
-
-                    if (isScheduledEarlier) {
-
-                        // Train scheduled earlier than window:
-
-                        // MUST have verified live delay > 0 that brings expected passage into [refStart - 2m, refEnd]
-
-                        if (delay == null || delay <= 0) {
-
-                            continue; // Untracked past train -> exclude
-
-                        }
-
-                        if (expPassage.isBefore(refStart.minusMinutes(2)) || expPassage.isAfter(refEnd)) {
-
-                            continue; // Delayed passage still outside window -> exclude
-
-                        }
-
-                    } else {
-
-                        // Train scheduled inside [refStart - 2m, refEnd]:
-
-                        // If live delay pushes expected passage beyond refEnd -> exclude!
-
-                        if (expPassage.isAfter(refEnd)) {
-
-                            continue; // Delayed OUT of window -> exclude
-
-                        }
-
-                        if (expPassage.isBefore(refStart.minusMinutes(2))) {
-
-                            continue;
-
-                        }
-
-                    }
-
-
-
-                    LocalDate stationDate = candDate;
-
-                    ZonedDateTime passageZoned = candPassage;
-
-
-
-                    presentTrainKeys.add(compKey);
-
-                    presentTrainKeys.add(jKey);
-
-
-
-                    String trainNumber = sbt.trainNumber();
-
-                    String trainName = sbt.trainName();
-
-                    String trainType = sbt.trainType();
-
-                    String srcCode = sbt.sourceStation() != null ? sbt.sourceStation() : stationCode;
-
-                    String destCode = sbt.destinationStation() != null ? sbt.destinationStation() : stationCode;
-
-                    StationPassType passType = Boolean.TRUE.equals(sbt.isHalt()) ? StationPassType.STOPPING : StationPassType.PASS_THROUGH;
-
-
-
-                    String schArr = sbt.scheduledArrival() != null ? sbt.scheduledArrival().format(timeFmt) : null;
-
-                    String schDep = sbt.scheduledDeparture() != null ? sbt.scheduledDeparture().format(timeFmt) : null;
-
-
-
-                    String expArr = null;
-
-                    if (sbt.scheduledArrival() != null) {
-
-                        ZonedDateTime arrDt = ZonedDateTime.of(stationDate, sbt.scheduledArrival(), IST_ZONE);
-
-                        if (delay != null && delay > 0) {
-
-                            arrDt = arrDt.plusMinutes(delay);
-
-                        }
-
-                        expArr = arrDt.format(DateTimeFormatter.ISO_OFFSET_DATE_TIME);
-
-                    }
-
-
-
-                    String expDep = null;
-
-                    if (sbt.scheduledDeparture() != null) {
-
-                        ZonedDateTime depDt = ZonedDateTime.of(stationDate, sbt.scheduledDeparture(), IST_ZONE);
-
-                        if (delay != null && delay > 0) {
-
-                            depDt = depDt.plusMinutes(delay);
-
-                        }
-
-                        expDep = depDt.format(DateTimeFormatter.ISO_OFFSET_DATE_TIME);
-
-                    }
-
-
-
-                    if (actArr != null && !actArr.isBlank()) {
-
-                        expArr = actArr;
-
-                    }
-
-                    if (actDep != null && !actDep.isBlank() && status == StationTrainLiveStatus.DEPARTED) {
-
-                        expDep = actDep;
-
-                    }
-
-                    if (status != StationTrainLiveStatus.DEPARTED) {
-
-                        actDep = null;
-
-                    }
-
-
-
-                    candidateTrains.add(new LiveStationBoardResponse.LiveStationBoardTrain(
-
-                            trainNumber,
-
-                            trainName,
-
-                            trainType,
-
-                            new LiveStationBoardResponse.StationCodeName(srcCode, srcCode),
-
-                            new LiveStationBoardResponse.StationCodeName(destCode, destCode),
-
-                            passType,
-
-                            schArr,
-
-                            schDep,
-
-                            expArr,
-
-                            expDep,
-
-                            delay, // Preserve null for scheduled-only trains without confirmed live delay
-
-                            platform,
-
-                            status,
-
-                            sbt.runningDays(),
-
-                            actArr,
-
-                            actDep,
-
-                            expectedJourneyDate
-
-                    ));
-
                 }
-
             }
 
+            // Pass 2: Execute prioritized live probes closest to current time (prevents morning-train starvation)
+            if (liveLookupsRemaining > 0 && trainService != null && !pendingProbes.isEmpty()) {
+                pendingProbes.sort(Comparator.comparingLong(PendingLiveProbe::distanceMinutes));
+                for (PendingLiveProbe probe : pendingProbes) {
+                    if (liveLookupsRemaining <= 0) break;
+                    if (presentTrainKeys.contains(probe.compKey()) || presentTrainKeys.contains(probe.jKey())) continue;
+
+                    String normNum = probe.sbt().trainNumber().trim().toUpperCase();
+                    TrainLiveStatusDto probedLive = null;
+                    try {
+                        probedLive = trainService.getTrainLiveStatus(normNum, probe.journeyStartDate());
+                        liveLookupsRemaining--;
+                        logger.info("Priority past-candidate lookup for train {} ({}) at {}: succeeded",
+                                normNum, probe.sbt().trainName(), stationCode);
+                    } catch (Exception ex) {
+                        logger.debug("Priority past-candidate lookup for train {} failed: {}", normNum, ex.getMessage());
+                    }
+
+                    LiveStationBoardResponse.LiveStationBoardTrain candTrain = tryBuildScheduledCandidate(
+                            probe.sbt(), probe.candDate(), probe.schedTime(), probe.journeyStartDate(),
+                            stationCode, probedLive, refStart, refEnd, timeFmt
+                    );
+                    if (candTrain != null) {
+                        String effectiveJDate = candTrain.journeyDate() != null ? candTrain.journeyDate() : probe.journeyStartDate();
+                        String passageTimeStr = probe.schedTime().format(timeFmt);
+                        String finalJKey = normNum + "_" + effectiveJDate;
+                        String finalCompKey = finalJKey + "_" + passageTimeStr;
+                        if (!presentTrainKeys.contains(finalCompKey) && !presentTrainKeys.contains(finalJKey)) {
+                            candidateTrains.add(candTrain);
+                            presentTrainKeys.add(finalCompKey);
+                            presentTrainKeys.add(finalJKey);
+                        }
+                    }
+                }
+            }
         }
 
 
@@ -1241,162 +1232,42 @@ public class StationServiceImpl implements StationService {
 
 
 
-                    // Precedence 1: Confirmed departure telemetry -> DEPARTED
-
-                    if (actDep != null && !actDep.isBlank()) {
-
-                        resolvedStatus = StationTrainLiveStatus.DEPARTED;
-
-                    } 
-
-                    // Precedence 2: Confirmed arrival telemetry without confirmed departure -> ARRIVED / AT_STATION
-
-                    else if (actArr != null && !actArr.isBlank()) {
-
-                        resolvedStatus = (resolvedStatus == StationTrainLiveStatus.ARRIVED)
-
-                                ? StationTrainLiveStatus.ARRIVED
-
-                                : StationTrainLiveStatus.AT_STATION;
-
-                        actDep = null;
-
-                    } 
-
-                    // Precedence 3: Reliable station-specific live telemetry supporting arrival -> AT_STATION / ARRIVED
-
-                    else if (resolvedStatus == StationTrainLiveStatus.AT_STATION || resolvedStatus == StationTrainLiveStatus.ARRIVED) {
-
-                        actDep = null;
-
-                    } 
-
-                    // Precedence 4 & 5: When status is UPCOMING or SCHEDULED
-
-                    else if (resolvedStatus == StationTrainLiveStatus.UPCOMING || resolvedStatus == StationTrainLiveStatus.SCHEDULED) {
-
-                        actDep = null;
-
-                        // Fast, zero-API cache-only check for live train tracking telemetry
-
+                    // Reconcile against zero-API train:live cache across AT_STATION/ARRIVED/UPCOMING/SCHEDULED
+                    // to pick up live arrival, departure, downstream station progression, or stale pass-through halts.
+                    if (resolvedStatus == StationTrainLiveStatus.AT_STATION
+                            || resolvedStatus == StationTrainLiveStatus.ARRIVED
+                            || resolvedStatus == StationTrainLiveStatus.UPCOMING
+                            || resolvedStatus == StationTrainLiveStatus.SCHEDULED) {
                         TrainLiveStatusDto cachedLive = getCachedTrainLiveStatus(t.trainNumber(), effectiveJourneyDate);
+                        LiveTelemetryState liveState = resolveFromLiveDto(
+                                cachedLive, stationCode, resolvedPassType, resolvedStatus,
+                                delay, actArr, actDep, expArr, expDep, platform, finalWindowStart
+                        );
+                        resolvedStatus = liveState.status();
+                        delay = liveState.delay();
+                        actArr = liveState.actArr();
+                        actDep = liveState.actDep();
+                        expArr = liveState.expArr();
+                        expDep = liveState.expDep();
+                        platform = liveState.platform();
+                    }
 
-                        if (cachedLive != null) {
-
-                            boolean atStationTelemetry = false;
-
-                            TrainLiveStatusDto.StationStatusDto matchedStop = null;
-
-                            if (cachedLive.stations() != null) {
-
-                                for (TrainLiveStatusDto.StationStatusDto stop : cachedLive.stations()) {
-
-                                    if (stop.stationCode() != null && stop.stationCode().equalsIgnoreCase(stationCode)) {
-
-                                        matchedStop = stop;
-
-                                        break;
-
-                                    }
-
-                                }
-
-                            }
-
-                            if (matchedStop != null) {
-
-                                String sStatus = matchedStop.status() != null ? matchedStop.status().toLowerCase() : "";
-
-                                boolean isAtStationStop = sStatus.contains("at-station") || sStatus.contains("at_station") || sStatus.contains("arriv");
-
-
-
-                                if (isAtStationStop) {
-
-                                    actDep = null;
-
-                                    atStationTelemetry = true;
-
-                                    if (matchedStop.actualArrival() != null && !matchedStop.actualArrival().isBlank()) {
-
-                                        actArr = matchedStop.actualArrival();
-
-                                    }
-
-                                } else if ((matchedStop.actualDeparture() != null && !matchedStop.actualDeparture().isBlank()) || sStatus.contains("depart")) {
-
-                                    actDep = matchedStop.actualDeparture();
-
-                                    resolvedStatus = StationTrainLiveStatus.DEPARTED;
-
-                                } else if (matchedStop.actualArrival() != null && !matchedStop.actualArrival().isBlank()) {
-
-                                    actArr = matchedStop.actualArrival();
-
-                                    atStationTelemetry = true;
-
-                                }
-
-                                if (matchedStop.delayMinutes() != null) {
-
-                                    delay = matchedStop.delayMinutes();
-
-                                } else if (cachedLive.delayMinutes() != null) {
-
-                                    delay = cachedLive.delayMinutes();
-
-                                }
-
-                                if (matchedStop.expectedArrival() != null && !matchedStop.expectedArrival().isBlank()) {
-
-                                    expArr = matchedStop.expectedArrival();
-
-                                }
-
-                                if (matchedStop.expectedDeparture() != null && !matchedStop.expectedDeparture().isBlank()) {
-
-                                    expDep = matchedStop.expectedDeparture();
-
-                                }
-
-                                if (matchedStop.platform() != null && !matchedStop.platform().isBlank()) {
-
-                                    platform = matchedStop.platform();
-
-                                }
-
-                            } else {
-
-                                if (cachedLive.currentStationCode() != null && cachedLive.currentStationCode().equalsIgnoreCase(stationCode)) {
-
-                                    atStationTelemetry = true;
-
-                                }
-
-                                if (cachedLive.delayMinutes() != null) {
-
-                                    delay = cachedLive.delayMinutes();
-
-                                }
-
-                            }
-
-                            if (atStationTelemetry && resolvedStatus != StationTrainLiveStatus.DEPARTED) {
-
-                                resolvedStatus = (resolvedStatus == StationTrainLiveStatus.ARRIVED)
-
-                                        ? StationTrainLiveStatus.ARRIVED
-
-                                        : StationTrainLiveStatus.AT_STATION;
-
-                            }
-
-                        }
-
-                    } else if (resolvedStatus == StationTrainLiveStatus.NOT_STARTED) {
-
+                    // Precedence 1: Confirmed departure telemetry -> DEPARTED
+                    if (actDep != null && !actDep.isBlank()) {
+                        resolvedStatus = StationTrainLiveStatus.DEPARTED;
+                    } else if (resolvedStatus == StationTrainLiveStatus.DEPARTED) {
+                        // Passed downstream or cleared without departure timestamp
+                    } else if (actArr != null && !actArr.isBlank()) {
+                        resolvedStatus = (resolvedStatus == StationTrainLiveStatus.ARRIVED)
+                                ? StationTrainLiveStatus.ARRIVED
+                                : StationTrainLiveStatus.AT_STATION;
                         actDep = null;
-
+                    } else if (resolvedStatus == StationTrainLiveStatus.AT_STATION || resolvedStatus == StationTrainLiveStatus.ARRIVED) {
+                        actDep = null;
+                    } else if (resolvedStatus == StationTrainLiveStatus.NOT_STARTED) {
+                        actDep = null;
+                    } else {
+                        actDep = null;
                     }
 
 
@@ -1526,6 +1397,7 @@ public class StationServiceImpl implements StationService {
         
 
         LiveStationBoardResponse result = new LiveStationBoardResponse(resolvedStation, windowInfo, enrichedTrains);
+        updateStationSnapshotLedger(stationCode, enrichedTrains, finalWindowStart);
 
         if (cacheManager != null && result != null) {
 
@@ -1904,115 +1776,70 @@ public class StationServiceImpl implements StationService {
 
 
     public boolean shouldIncludeInLiveBoard(LiveStationBoardResponse.LiveStationBoardTrain t, ZonedDateTime nowIst, ZonedDateTime windowEnd) {
-
         if (t == null) return false;
-
         StationTrainLiveStatus status = t.liveStatus() != null ? t.liveStatus() : StationTrainLiveStatus.SCHEDULED;
 
-
-
         switch (status) {
-
             case DEPARTED: {
-
                 String actDep = t.actualDeparture();
-
                 if (actDep == null || actDep.isBlank()) {
-
                     return false;
-
                 }
-
                 ZonedDateTime actualDepTime = parsePassageDateTime(actDep, nowIst);
-
                 long elapsedMinutes = Duration.between(actualDepTime, nowIst).toMinutes();
-
-                // Retain only if actual departure from this station occurred within the last 7 minutes
-
-                // (with -2 minutes tolerance for clock skew)
-
-                return elapsedMinutes >= -2 && elapsedMinutes <= 7;
-
+                // Retain recently departed trains for 20 minutes (with -2m clock-skew buffer)
+                return elapsedMinutes >= -2 && elapsedMinutes <= DEPARTED_RETENTION_MINUTES;
             }
-
-
 
             case ARRIVED:
-
             case AT_STATION: {
-
-                // Train is currently halted at station and has not departed
-
                 if (t.actualDeparture() != null && !t.actualDeparture().isBlank()) {
-
                     ZonedDateTime actualDepTime = parsePassageDateTime(t.actualDeparture(), nowIst);
-
                     long elapsedMinutes = Duration.between(actualDepTime, nowIst).toMinutes();
-
-                    return elapsedMinutes >= -2 && elapsedMinutes <= 7;
-
+                    return elapsedMinutes >= -2 && elapsedMinutes <= DEPARTED_RETENTION_MINUTES;
                 }
-
-                // Check departure time if train continues beyond this station
 
                 ZonedDateTime depTime = resolveDepartureDateTime(t, nowIst);
-
-                if (depTime != null) {
-
-                    return !depTime.isBefore(nowIst.minusMinutes(30)) && !depTime.isAfter(windowEnd);
-
-                }
-
-                // For terminating trains without departure: check arrival was within recent 30 mins
-
                 ZonedDateTime arrTime = resolveArrivalDateTime(t, nowIst);
 
-                if (arrTime != null) {
-
-                    long elapsed = Duration.between(arrTime, nowIst).toMinutes();
-
-                    return elapsed >= -5 && elapsed <= 30;
-
+                // Non-stopping train halted unusually (crossing/signal): bounded to 20m to avoid stale ghosts
+                if (t.passType() == StationPassType.PASS_THROUGH) {
+                    ZonedDateTime refPass = arrTime != null ? arrTime : (depTime != null ? depTime : resolvePassageDateTime(t, nowIst));
+                    long elapsed = Duration.between(refPass, nowIst).toMinutes();
+                    return elapsed >= -5 && elapsed <= PASS_THROUGH_DWELL_RETENTION_MINUTES;
                 }
 
+                // Continuing stopping train holding on platform: retain up to 2 hours while not departed
+                boolean hasScheduledDeparture = t.scheduledDeparture() != null && !t.scheduledDeparture().isBlank();
+                if (hasScheduledDeparture || depTime != null) {
+                    ZonedDateTime dwellRef = depTime != null ? depTime : arrTime;
+                    if (dwellRef == null) return false;
+                    boolean withinArrSanity = arrTime == null || Duration.between(arrTime, nowIst).toMinutes() <= 180;
+                    return !dwellRef.isBefore(nowIst.minusMinutes(STOPPING_DWELL_RETENTION_MINUTES)) && withinArrSanity;
+                }
+
+                // Terminating trains without departure: retain for 30 mins
+                if (arrTime != null) {
+                    long elapsed = Duration.between(arrTime, nowIst).toMinutes();
+                    return elapsed >= -5 && elapsed <= TERMINATING_DWELL_RETENTION_MINUTES;
+                }
                 return false;
-
             }
-
-
 
             case UPCOMING: {
-
                 ZonedDateTime passageTime = resolvePassageDateTime(t, nowIst);
-
-                // 5-minute pre-arrival tolerance buffer for approaching trains
-
                 return !passageTime.isBefore(nowIst.minusMinutes(5)) && !passageTime.isAfter(windowEnd);
-
             }
-
-
 
             case SCHEDULED:
-
             case NOT_STARTED:
-
             case STATUS_UNAVAILABLE:
-
             case UNKNOWN:
-
             default: {
-
                 ZonedDateTime passageTime = resolvePassageDateTime(t, nowIst);
-
-                // Future scheduled train or untracked train: must fall in [now - 2m, windowEnd]
-
                 return !passageTime.isBefore(nowIst.minusMinutes(2)) && !passageTime.isAfter(windowEnd);
-
             }
-
         }
-
     }
 
 
@@ -2152,79 +1979,42 @@ public class StationServiceImpl implements StationService {
 
 
     private String formatDelayedIso(LocalTime sch, int delayMinutes, ZonedDateTime refStart) {
-
         if (sch == null) return null;
-
         LocalDate baseDate = refStart.toLocalDate();
-
         LocalDate bestDate = baseDate;
-
         long minDiff = Long.MAX_VALUE;
-
-        for (int d = -1; d <= 1; d++) {
-
+        for (int d = -2; d <= 1; d++) {
             LocalDate cand = baseDate.plusDays(d);
-
             ZonedDateTime dt = ZonedDateTime.of(cand, sch, IST_ZONE).plusMinutes(delayMinutes);
-
             long diff = Math.abs(Duration.between(refStart, dt).toMinutes());
-
             if (diff < minDiff) {
-
                 minDiff = diff;
-
                 bestDate = cand;
-
             }
-
         }
-
         ZonedDateTime bestDt = ZonedDateTime.of(bestDate, sch, IST_ZONE).plusMinutes(delayMinutes);
-
         return bestDt.format(DateTimeFormatter.ISO_OFFSET_DATE_TIME);
-
     }
-
-
 
     private int getMinutesFromZoned(LocalTime arr, LocalTime dep, ZonedDateTime refStart) {
-
         LocalTime t = arr != null ? arr : dep;
-
         if (t == null) return 1440;
-
         int diff = (int) Duration.between(refStart.toLocalTime(), t).toMinutes();
-
         return diff < 0 ? diff + 1440 : diff;
-
     }
 
-
-
     private int getLiveStatusPriority(com.example.railtracker.dto.StationTrainLiveStatus status) {
-
         if (status == null) return 6;
-
         switch (status) {
-
             case ARRIVED:
-
             case AT_STATION: return 1;
-
-            case UPCOMING: return 2;
-
+            case DEPARTED: return 2;
+            case UPCOMING: return 3;
             case SCHEDULED:
-
-            case NOT_STARTED: return 3;
-
-            case DEPARTED: return 4;
-
+            case NOT_STARTED: return 4;
             case STATUS_UNAVAILABLE: return 5;
-
             default: return 6;
-
         }
-
     }
 
     

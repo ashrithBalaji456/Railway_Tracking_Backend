@@ -3,12 +3,15 @@ package com.example.railtracker.controller;
 import com.example.railtracker.client.RailwayDataProvider;
 import com.example.railtracker.dto.*;
 import com.example.railtracker.repository.StationRepository;
+import com.example.railtracker.service.impl.StationServiceImpl;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.mock.mockito.MockBean;
+import org.springframework.cache.Cache;
+import org.springframework.cache.CacheManager;
 import org.springframework.http.MediaType;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.web.servlet.MockMvc;
@@ -31,12 +34,25 @@ class LiveStationBoardControllerTest {
     @Autowired
     private StationRepository stationRepository;
 
+    @Autowired
+    private StationServiceImpl stationService;
+
+    @Autowired(required = false)
+    private CacheManager cacheManager;
+
     @MockBean
     private RailwayDataProvider railwayDataProvider;
 
     @BeforeEach
     void setUp() {
         stationRepository.deleteAll();
+        stationService.clearStationSnapshotLedger();
+        if (cacheManager != null) {
+            Cache liveCache = cacheManager.getCache("live-station");
+            if (liveCache != null) {
+                liveCache.clear();
+            }
+        }
     }
 
     @Test
@@ -212,7 +228,7 @@ class LiveStationBoardControllerTest {
     }
 
     @Test
-    void testTrainDepartedWithin7MinutesKept() throws Exception {
+    void testTrainDepartedWithin20MinutesKept() throws Exception {
         StationDto mockStation = new StationDto("MCI", "Manchiryal", "Mancherial", "Telangana", 18.879, 79.449, true);
         when(railwayDataProvider.searchStations("MCI")).thenReturn(Arrays.asList(mockStation));
 
@@ -220,7 +236,7 @@ class LiveStationBoardControllerTest {
         LiveStationBoardResponse.WindowInfo windowInfo = new LiveStationBoardResponse.WindowInfo("01:30", "05:30", 4);
 
         java.time.ZonedDateTime nowIst = java.time.ZonedDateTime.now(java.time.ZoneId.of("Asia/Kolkata"));
-        String actDepIso = nowIst.minusMinutes(5).format(java.time.format.DateTimeFormatter.ISO_OFFSET_DATE_TIME);
+        String actDepIso = nowIst.minusMinutes(18).format(java.time.format.DateTimeFormatter.ISO_OFFSET_DATE_TIME);
 
         LiveStationBoardResponse.LiveStationBoardTrain train = new LiveStationBoardResponse.LiveStationBoardTrain(
                 "20482", "Humsafar Express", "Humsafar Express",
@@ -246,7 +262,7 @@ class LiveStationBoardControllerTest {
     }
 
     @Test
-    void testTrainDeparted8MinutesAgoFilteredOut() throws Exception {
+    void testTrainDeparted25MinutesAgoFilteredOut() throws Exception {
         StationDto mockStation = new StationDto("MCI", "Manchiryal", "Mancherial", "Telangana", 18.879, 79.449, true);
         when(railwayDataProvider.searchStations("MCI")).thenReturn(Arrays.asList(mockStation));
 
@@ -254,7 +270,7 @@ class LiveStationBoardControllerTest {
         LiveStationBoardResponse.WindowInfo windowInfo = new LiveStationBoardResponse.WindowInfo("01:30", "05:30", 4);
 
         java.time.ZonedDateTime nowIst = java.time.ZonedDateTime.now(java.time.ZoneId.of("Asia/Kolkata"));
-        String actDepIso = nowIst.minusMinutes(8).format(java.time.format.DateTimeFormatter.ISO_OFFSET_DATE_TIME);
+        String actDepIso = nowIst.minusMinutes(25).format(java.time.format.DateTimeFormatter.ISO_OFFSET_DATE_TIME);
 
         LiveStationBoardResponse.LiveStationBoardTrain train = new LiveStationBoardResponse.LiveStationBoardTrain(
                 "20482", "Humsafar Express", "Humsafar Express",

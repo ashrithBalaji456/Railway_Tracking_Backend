@@ -221,37 +221,45 @@ class StationServiceLiveBoardReconciliationTest {
         }
 
         @Test
-        void testRecentlyDepartedTrain_RetainedWithin7Minutes_AndDroppedAfter() {
+        void testRecentlyDepartedTrain_RetainedWithin20Minutes_AndDroppedAfter() {
                 ZonedDateTime nowIst = ZonedDateTime.now(ZoneId.of("Asia/Kolkata"));
 
-                // Train departed 4 minutes ago (within 7m grace period)
-                String recentDep = nowIst.minusMinutes(4).format(DateTimeFormatter.ofPattern("HH:mm"));
+                // Train departed 15 minutes ago (within 20m grace period)
+                String recentDep = nowIst.minusMinutes(15).format(DateTimeFormatter.ofPattern("HH:mm"));
                 LiveStationBoardTrain trainRecent = createTestTrain("17034", "13:30", "13:45", "13:38", recentDep,
                                 StationTrainLiveStatus.DEPARTED, "13:38", recentDep);
                 assertTrue(stationServiceImpl.shouldIncludeInLiveBoard(trainRecent, nowIst, nowIst.plusHours(4)),
-                                "Recently departed train (4m ago) must be retained on the board");
+                                "Recently departed train (15m ago) must be retained on the board within 20m window");
 
-                // Train departed 9 minutes ago (exceeded 7m grace period)
-                String oldDep = nowIst.minusMinutes(9).format(DateTimeFormatter.ofPattern("HH:mm"));
+                // Train departed 25 minutes ago (exceeded 20m grace period)
+                String oldDep = nowIst.minusMinutes(25).format(DateTimeFormatter.ofPattern("HH:mm"));
                 LiveStationBoardTrain trainOld = createTestTrain("17034", "13:30", "13:45", "13:38", oldDep,
                                 StationTrainLiveStatus.DEPARTED, "13:38", oldDep);
                 assertFalse(stationServiceImpl.shouldIncludeInLiveBoard(trainOld, nowIst, nowIst.plusHours(4)),
-                                "Departed train older than 7 minutes must be dropped from the board");
+                                "Departed train older than 20 minutes must be dropped from the board");
         }
 
         @Test
-        void testStaleDwell_DroppedAfter30Minutes() {
+        void testContinuingPlatformDwell_RetainedUpTo2Hours_AndDroppedAfter() {
                 ZonedDateTime nowIst = ZonedDateTime.now(ZoneId.of("Asia/Kolkata"));
 
-                // Train expected departure was 35 minutes ago with no departure logged (stale
-                // dwell)
-                String staleArr = nowIst.minusMinutes(50).format(DateTimeFormatter.ofPattern("HH:mm"));
-                String staleDep = nowIst.minusMinutes(35).format(DateTimeFormatter.ofPattern("HH:mm"));
-                LiveStationBoardTrain staleTrain = createTestTrain("17034", "13:00", "13:15", staleArr, staleDep,
+                // Continuing stopping train holding for 35m past expected departure (within 2h limit)
+                String arr35 = nowIst.minusMinutes(50).format(DateTimeFormatter.ISO_OFFSET_DATE_TIME);
+                String dep35 = nowIst.minusMinutes(35).format(DateTimeFormatter.ISO_OFFSET_DATE_TIME);
+                LiveStationBoardTrain holdingTrain = createTestTrain("17034", "13:00", "13:15", arr35, dep35,
+                                StationTrainLiveStatus.AT_STATION, arr35, null);
+
+                assertTrue(stationServiceImpl.shouldIncludeInLiveBoard(holdingTrain, nowIst, nowIst.plusHours(4)),
+                                "Continuing train arrived and holding at platform without departure must stay visible up to 2 hours");
+
+                // Stale dwell beyond 2 hours (125m past expected departure)
+                String staleArr = nowIst.minusMinutes(140).format(DateTimeFormatter.ISO_OFFSET_DATE_TIME);
+                String staleDep = nowIst.minusMinutes(125).format(DateTimeFormatter.ISO_OFFSET_DATE_TIME);
+                LiveStationBoardTrain staleTrain = createTestTrain("17034", "11:00", "11:15", staleArr, staleDep,
                                 StationTrainLiveStatus.AT_STATION, staleArr, null);
 
                 assertFalse(stationServiceImpl.shouldIncludeInLiveBoard(staleTrain, nowIst, nowIst.plusHours(4)),
-                                "Train dwelling older than 30 minutes past departure without updates must be dropped by stale-dwell guard");
+                                "Train dwelling older than 2 hours past expected departure without departure must be dropped");
         }
 
         @Test
@@ -331,8 +339,9 @@ class StationServiceLiveBoardReconciliationTest {
         @DisplayName("Multi-day train with timetable default arrivalDay=1 delayed 7+ hours into current window must be discovered and included")
         void testMultiDayTrainDelayedIntoWindow_DiscoveredAndIncluded() {
                 ZonedDateTime nowIst = ZonedDateTime.now(ZoneId.of("Asia/Kolkata"));
-                LocalDate yesterday = nowIst.toLocalDate().minusDays(1);
-                LocalTime schTime = LocalTime.of(18, 28);
+                ZonedDateTime scheduledYesterday = nowIst.minusHours(7);
+                LocalDate yesterday = scheduledYesterday.toLocalDate();
+                LocalTime schTime = scheduledYesterday.toLocalTime();
 
                 StationBoardTrainDto keralaExpress = new StationBoardTrainDto(
                                 "12626", "Kerala Express", "SUPERFAST", "DAILY", "NDLS", "TVC",
@@ -344,10 +353,10 @@ class StationServiceLiveBoardReconciliationTest {
                                 .thenReturn(List.of(keralaExpress));
 
                 LocalDate originStartDate = yesterday.minusDays(1);
-                // Calculate delay so that (yesterday 18:28 + delay) falls inside [nowIst, nowIst + 4 hours]
+                // Calculate delay so that (scheduledYesterday + delay) falls inside [nowIst, nowIst + 4 hours]
                 ZonedDateTime targetExpected = nowIst.plusHours(1);
-                long delayMinutes = Duration.between(ZonedDateTime.of(yesterday, schTime, ZoneId.of("Asia/Kolkata")), targetExpected).toMinutes();
-                String scheduledArrIso = ZonedDateTime.of(yesterday, schTime, ZoneId.of("Asia/Kolkata")).format(DateTimeFormatter.ISO_OFFSET_DATE_TIME);
+                long delayMinutes = Duration.between(scheduledYesterday, targetExpected).toMinutes();
+                String scheduledArrIso = scheduledYesterday.format(DateTimeFormatter.ISO_OFFSET_DATE_TIME);
 
                 StationStatusDto stop = new StationStatusDto(
                                 "WL", "Warangal", 206, scheduledArrIso, scheduledArrIso, null, null, (int) delayMinutes, "UPCOMING",
@@ -375,5 +384,163 @@ class StationServiceLiveBoardReconciliationTest {
                 assertEquals(Integer.valueOf((int) delayMinutes), train.delayMinutes());
                 assertEquals("1", train.platform());
                 assertEquals(originStartDate.toString(), train.journeyDate().substring(0, 10));
+        }
+
+        @Test
+        @DisplayName("23-hour delayed train from yesterday recovered via 36h cache lookback")
+        void test23HourDelayedTrain_RecoveredFrom36HourCacheLookback() {
+                ZonedDateTime nowIst = ZonedDateTime.now(ZoneId.of("Asia/Kolkata"));
+                ZonedDateTime scheduledYesterday = nowIst.minusHours(23);
+                LocalTime schTime = scheduledYesterday.toLocalTime();
+                String runDayYesterday = scheduledYesterday.getDayOfWeek().name().substring(0, 3);
+                int delayMinutes = 23 * 60 + 30; // Arrives 30 mins from now
+
+                StationBoardTrainDto delayedTrain = new StationBoardTrainDto(
+                                "12724", "Telangana Express", "SUPERFAST", runDayYesterday, "NDLS", "HYB",
+                                schTime, schTime.plusMinutes(5), null, null, null,
+                                "STOPPING", true, "SCHEDULED", 1, 1, "1");
+
+                when(railwayDataProvider.getLiveStationBoardDetails(eq("MCI"), anyInt())).thenReturn(null);
+                when(railwayDataProvider.getStationBoard(eq("MCI"), anyBoolean())).thenReturn(List.of(delayedTrain));
+
+                String schArrIso = scheduledYesterday.format(DateTimeFormatter.ISO_OFFSET_DATE_TIME);
+                StationStatusDto stop = new StationStatusDto(
+                                "MCI", "Mancherial", 10, schArrIso, schArrIso, null, null, delayMinutes, "UPCOMING",
+                                true, "1", null, null, false);
+                LocalDate journeyStart = scheduledYesterday.toLocalDate();
+                TrainLiveStatusDto liveStatus = new TrainLiveStatusDto(
+                                "12724", "Telangana Express", "RUNNING",
+                                "BPQ", "Balharshah", "MCI", "Mancherial",
+                                delayMinutes, 19.35, 79.48, 80.0, 200.0, 40.0,
+                                "Running 23h 30m late", LocalDateTime.now(), List.of(stop),
+                                false, false, false, null, List.of(), journeyStart.toString());
+
+                when(trainLiveCache.get(eq("12724_" + journeyStart))).thenReturn(() -> liveStatus);
+
+                LiveStationBoardResponse result = stationServiceImpl.getLiveStationBoardDetails("MCI", 4, true);
+
+                assertNotNull(result);
+                assertEquals(1, result.trains().size(), "23-hour delayed train must be recovered via 36h lookback");
+                assertEquals("12724", result.trains().get(0).trainNumber());
+                assertEquals(delayMinutes, result.trains().get(0).delayMinutes());
+                assertEquals(StationTrainLiveStatus.UPCOMING, result.trains().get(0).liveStatus());
+        }
+
+        @Test
+        @DisplayName("Snapshot ledger reconciles train RailRadar dropped after departure and retains it for 20m")
+        void testSnapshotLedger_RecoversDisappearedTrainUponDeparture() {
+                ZonedDateTime nowIst = ZonedDateTime.now(ZoneId.of("Asia/Kolkata"));
+                String jDate = nowIst.toLocalDate().toString();
+                String expArrIso = nowIst.plusMinutes(5).format(DateTimeFormatter.ISO_OFFSET_DATE_TIME);
+
+                LiveStationBoardTrain initialTrain = new LiveStationBoardTrain(
+                                "17034", "Singareni MEMU Express", "MEMU",
+                                new StationCodeName("SRUR", "Sirpur Town"),
+                                new StationCodeName("BDCR", "Bhadrachalam Road"),
+                                StationPassType.STOPPING,
+                                "13:39", "13:40", expArrIso, expArrIso,
+                                20, "2", StationTrainLiveStatus.UPCOMING,
+                                "DAILY", null, null, jDate);
+
+                StationInfo stInfo = new StationInfo("MCI", "MANCHIRYAL", "Mancherial", 18.86, 79.46);
+                WindowInfo winInfo = new WindowInfo("13:30", "17:30", 4);
+
+                // First refresh: RailRadar shows 17034 as UPCOMING
+                when(railwayDataProvider.getLiveStationBoardDetails("MCI", 4))
+                                .thenReturn(new LiveStationBoardResponse(stInfo, winInfo, List.of(initialTrain)))
+                                .thenReturn(new LiveStationBoardResponse(stInfo, winInfo, List.of()));
+                when(railwayDataProvider.getStationBoard(eq("MCI"), anyBoolean())).thenReturn(List.of());
+
+                LiveStationBoardResponse first = stationServiceImpl.getLiveStationBoardDetails("MCI", 4, true);
+                assertEquals(1, first.trains().size());
+
+                // Second refresh: RailRadar drops 17034 after it departed 8 minutes ago
+                String actArrIso = nowIst.minusMinutes(10).format(DateTimeFormatter.ISO_OFFSET_DATE_TIME);
+                String actDepIso = nowIst.minusMinutes(8).format(DateTimeFormatter.ISO_OFFSET_DATE_TIME);
+                StationStatusDto depStop = new StationStatusDto(
+                                "MCI", "Mancherial", 5, "13:39", "13:40", actArrIso, actDepIso, 20, "departed",
+                                true, "2", null, null, false);
+                TrainLiveStatusDto departedLive = new TrainLiveStatusDto(
+                                "17034", "Singareni MEMU Express", "RUNNING",
+                                "RDM", "Ramagundam", "RDM", "Ramagundam",
+                                20, 18.76, 79.43, 60.0, 80.0, 15.0,
+                                "Departed MCI", LocalDateTime.now(), List.of(depStop),
+                                false, false, false, null, List.of(), jDate);
+                when(trainService.getTrainLiveStatus("17034", jDate)).thenReturn(departedLive);
+
+                LiveStationBoardResponse second = stationServiceImpl.getLiveStationBoardDetails("MCI", 4, true);
+                assertEquals(1, second.trains().size(), "Dropped train reconciled via snapshot ledger must stay visible as DEPARTED within 20m");
+                assertEquals("17034", second.trains().get(0).trainNumber());
+                assertEquals(StationTrainLiveStatus.DEPARTED, second.trains().get(0).liveStatus());
+        }
+
+        @Test
+        @DisplayName("Downstream station arrival clears stuck AT_STATION ghost train to DEPARTED")
+        void testDownstreamProgression_ClearsStuckAtStationToDeparted() {
+                ZonedDateTime nowIst = ZonedDateTime.now(ZoneId.of("Asia/Kolkata"));
+                String jDate = nowIst.toLocalDate().toString();
+                String actArrMci = nowIst.minusMinutes(12).format(DateTimeFormatter.ISO_OFFSET_DATE_TIME);
+                String expDepMci = nowIst.plusMinutes(5).format(DateTimeFormatter.ISO_OFFSET_DATE_TIME);
+
+                LiveStationBoardTrain stuckTrain = new LiveStationBoardTrain(
+                                "12722", "Dakshin Express", "SUPERFAST",
+                                new StationCodeName("NZM", "Hazrat Nizamuddin"),
+                                new StationCodeName("HYB", "Hyderabad"),
+                                StationPassType.STOPPING,
+                                "14:00", "14:02", actArrMci, expDepMci,
+                                0, "1", StationTrainLiveStatus.AT_STATION, "DAILY", actArrMci, null, jDate);
+
+                StationInfo stInfo = new StationInfo("MCI", "MANCHIRYAL", "Mancherial", 18.86, 79.46);
+                WindowInfo winInfo = new WindowInfo("14:00", "18:00", 4);
+                when(railwayDataProvider.getLiveStationBoardDetails("MCI", 4))
+                                .thenReturn(new LiveStationBoardResponse(stInfo, winInfo, List.of(stuckTrain)));
+                when(railwayDataProvider.getStationBoard(eq("MCI"), anyBoolean())).thenReturn(List.of());
+
+                // Downstream stop BPA already shows actualArrival even though MCI had no actualDeparture
+                String downArr = nowIst.minusMinutes(2).format(DateTimeFormatter.ISO_OFFSET_DATE_TIME);
+                StationStatusDto mciStop = new StationStatusDto(
+                                "MCI", "Mancherial", 10, "14:00", "14:02", actArrMci, null, 0, "at_station",
+                                true, "1", null, null, false);
+                StationStatusDto bpaStop = new StationStatusDto(
+                                "BPA", "Bellampalli", 11, "14:15", "14:16", downArr, null, 0, "arrived",
+                                true, "1", null, null, false);
+                TrainLiveStatusDto downstreamLive = new TrainLiveStatusDto(
+                                "12722", "Dakshin Express", "RUNNING",
+                                "BPA", "Bellampalli", "BPA", "Bellampalli",
+                                0, 19.05, 79.48, 70.0, 120.0, 5.0,
+                                "At BPA", LocalDateTime.now(), List.of(mciStop, bpaStop),
+                                false, false, false, null, List.of(), jDate);
+                when(trainLiveCache.get(startsWith("12722"))).thenReturn(() -> downstreamLive);
+
+                LiveStationBoardResponse result = stationServiceImpl.getLiveStationBoardDetails("MCI", 4, true);
+                assertEquals(0, result.trains().size(), "Ghost AT_STATION train whose downstream station is already reached without dep time must be cleared");
+        }
+
+        @Test
+        @DisplayName("PASS_THROUGH train halted unexpectedly is bounded to 20m and cleared when stale")
+        void testPassThroughUnscheduledHalt_BoundedTo20Min() {
+                ZonedDateTime nowIst = ZonedDateTime.now(ZoneId.of("Asia/Kolkata"));
+                String arr5m = nowIst.minusMinutes(5).format(DateTimeFormatter.ISO_OFFSET_DATE_TIME);
+                String arr25m = nowIst.minusMinutes(25).format(DateTimeFormatter.ISO_OFFSET_DATE_TIME);
+
+                LiveStationBoardTrain freshHalt = new LiveStationBoardTrain(
+                                "12295", "Sanghamitra Express", "SUPERFAST",
+                                new StationCodeName("SMVB", "Bengaluru"),
+                                new StationCodeName("DNR", "Danapur"),
+                                StationPassType.PASS_THROUGH,
+                                "14:00", "14:00", arr5m, arr5m,
+                                5, "1", StationTrainLiveStatus.AT_STATION, "DAILY", arr5m, null, nowIst.toLocalDate().toString());
+                assertTrue(stationServiceImpl.shouldIncludeInLiveBoard(freshHalt, nowIst, nowIst.plusHours(4)),
+                                "Non-stopping train halted within 20m must be visible");
+
+                LiveStationBoardTrain staleHalt = new LiveStationBoardTrain(
+                                "12295", "Sanghamitra Express", "SUPERFAST",
+                                new StationCodeName("SMVB", "Bengaluru"),
+                                new StationCodeName("DNR", "Danapur"),
+                                StationPassType.PASS_THROUGH,
+                                "13:35", "13:35", arr25m, arr25m,
+                                25, "1", StationTrainLiveStatus.AT_STATION, "DAILY", arr25m, null, nowIst.toLocalDate().toString());
+                assertFalse(stationServiceImpl.shouldIncludeInLiveBoard(staleHalt, nowIst, nowIst.plusHours(4)),
+                                "Non-stopping train halted > 20m must be expired so RailRadar freeze ghosts disappear");
         }
 }
