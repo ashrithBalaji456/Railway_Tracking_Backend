@@ -123,4 +123,50 @@ class TrainDisruptionServiceDbPersistenceTest {
         assertEquals(1, summary.cancelled());
         assertEquals(1, summary.partiallyCancelled());
     }
+
+    @Test
+    void testTodayModeReturnsMultiDayActiveBatchWhileExplicitDateFiltersByStartDate() {
+        String today = LocalDate.now(ZoneId.of("Asia/Kolkata")).toString();
+        String yesterday = LocalDate.now(ZoneId.of("Asia/Kolkata")).minusDays(1).toString();
+        String twoDaysAgo = LocalDate.now(ZoneId.of("Asia/Kolkata")).minusDays(2).toString();
+
+        TrainExceptionDTO todayEx = new TrainExceptionDTO(
+                "12724", "Telangana Express", "Superfast", today,
+                "HYB", "Hyderabad", "NDLS", "New Delhi",
+                "CANCELLED", "CANCELLED", "Cancelled",
+                List.of(), today + "T05:00:00Z", "Daily", 1670, 1800
+        );
+        TrainExceptionDTO yesterdayEx = new TrainExceptionDTO(
+                "12626", "Kerala Express", "Superfast", yesterday,
+                "TVCN", "Thiruvananthapuram", "NDLS", "New Delhi",
+                "DIVERTED", "DIVERTED", "Diverted via Nagda",
+                List.of(), today + "T05:00:00Z", "Daily", 3032, 3000
+        );
+        TrainExceptionDTO twoDaysAgoEx = new TrainExceptionDTO(
+                "12511", "Rapti Sagar Express", "Superfast", twoDaysAgo,
+                "GKP", "Gorakhpur", "TVCN", "Thiruvananthapuram",
+                "RESCHEDULED", "RESCHEDULED", "Rescheduled",
+                List.of(), today + "T05:00:00Z", "Daily", 3242, 3427
+        );
+
+        when(railRadarClient.getTrainExceptions(null)).thenReturn(List.of(todayEx, yesterdayEx, twoDaysAgoEx));
+
+        // Initial sync stores all three under their respective startDates with today's fetchedAt
+        service.getExceptions("ALL", today, true);
+
+        // Today (date == null) returns all 3 currently active multi-day trains from Postgres (0 extra API calls)
+        List<TrainExceptionDTO> allActiveToday = service.getExceptions("ALL", null, false);
+        assertEquals(3, allActiveToday.size());
+
+        // Specific date returns only trains whose rake started on that date
+        List<TrainExceptionDTO> startedTodayOnly = service.getExceptions("ALL", today, false);
+        assertEquals(1, startedTodayOnly.size());
+        assertEquals("12724", startedTodayOnly.get(0).trainNumber());
+
+        List<TrainExceptionDTO> startedYesterdayOnly = service.getExceptions("ALL", yesterday, false);
+        assertEquals(1, startedYesterdayOnly.size());
+        assertEquals("12626", startedYesterdayOnly.get(0).trainNumber());
+
+        verify(railRadarClient, times(1)).getTrainExceptions(null);
+    }
 }

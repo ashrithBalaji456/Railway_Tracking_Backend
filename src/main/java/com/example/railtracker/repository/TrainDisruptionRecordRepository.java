@@ -28,6 +28,11 @@ public interface TrainDisruptionRecordRepository extends JpaRepository<TrainDisr
     @Query("SELECT MAX(r.effectiveDate) FROM TrainDisruptionRecord r")
     Optional<String> findLatestEffectiveDate();
 
+    @Query("SELECT MAX(r.fetchedAt) FROM TrainDisruptionRecord r")
+    Optional<LocalDateTime> findLatestFetchedAt();
+
+    List<TrainDisruptionRecord> findByFetchedAtGreaterThanEqualOrderByPrimaryTypeAscTrainNumberAsc(LocalDateTime cutoff);
+
     @Query("SELECT MAX(r.fetchedAt) FROM TrainDisruptionRecord r WHERE r.effectiveDate = :effectiveDate")
     Optional<LocalDateTime> findLatestFetchedAtByEffectiveDate(@Param("effectiveDate") String effectiveDate);
 

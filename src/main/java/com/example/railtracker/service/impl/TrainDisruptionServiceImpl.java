@@ -85,35 +85,45 @@ public class TrainDisruptionServiceImpl implements TrainDisruptionService {
     @Override
     public List<TrainExceptionDTO> getExceptions(String type, String date, boolean forceRefresh) {
         String todayIst = LocalDate.now(IST_ZONE).toString();
+        boolean isActiveTodayMode = (date == null || date.isBlank());
         String targetDate = normalizeDateOrDefault(date, todayIst);
-        logger.debug("Retrieving train exceptions type={} targetDate={} forceRefresh={}", type, targetDate, forceRefresh);
+        logger.debug("Retrieving train exceptions type={} targetDate={} activeToday={} forceRefresh={}", type, targetDate, isActiveTodayMode, forceRefresh);
 
-        // 1. Historical / past date -> read directly from PostgreSQL (0 RailRadar API calls)
-        if (!forceRefresh && !targetDate.equals(todayIst) && recordRepository != null) {
+        // 1. "Today (All Active Now)" (no specific date filter) -> return ALL trains from today's latest sync batch
+        //    including multi-day trains that started yesterday or 2 days ago and are still running/disrupted today.
+        if (!forceRefresh && isActiveTodayMode && recordRepository != null) {
+            List<TrainExceptionDTO> latestBatch = loadFreshLatestSyncBatch();
+            if (!latestBatch.isEmpty()) {
+                return filterByType(latestBatch, type);
+            }
+        }
+
+        // 2. Specific historical / past date -> read directly from PostgreSQL (0 RailRadar API calls)
+        if (!forceRefresh && !isActiveTodayMode && !targetDate.equals(todayIst) && recordRepository != null) {
             List<TrainExceptionDTO> storedPast = loadFromDbByDate(targetDate);
             return filterByType(storedPast, type);
         }
 
-        // 2. Today's date -> serve warm PostgreSQL snapshot if fetched recently (<6h) unless forced
-        if (!forceRefresh && recordRepository != null && isDbSnapshotFresh(targetDate)) {
+        // 3. Explicit today date (e.g. "2026-12-14") -> serve warm PostgreSQL snapshot of trains starting on that date
+        if (!forceRefresh && !isActiveTodayMode && recordRepository != null && isDbSnapshotFresh(targetDate)) {
             List<TrainExceptionDTO> freshDbList = loadFromDbByDate(targetDate);
             if (!freshDbList.isEmpty()) {
                 return filterByType(freshDbList, type);
             }
         }
 
-        // 3. Fetch live exceptions from RailRadar, persist to PostgreSQL by date, fallback cleanly to Postgres on 429/errors
+        // 4. Fetch live exceptions from RailRadar, persist to PostgreSQL by date, fallback cleanly to Postgres on 429/errors
         List<TrainExceptionDTO> rawList;
         try {
             rawList = railRadarClient.getTrainExceptions(null);
         } catch (Exception upstreamErr) {
             logger.warn("RailRadar /trains/exceptions failed ({}). Falling back to PostgreSQL archive.", upstreamErr.getMessage());
-            List<TrainExceptionDTO> dbFallback = loadFromDbDateOrLatest(targetDate);
+            List<TrainExceptionDTO> dbFallback = isActiveTodayMode ? loadLatestSyncBatchOrFallback(targetDate) : loadFromDbDateOrLatest(targetDate);
             return filterByType(dbFallback, type);
         }
 
         if (rawList == null || rawList.isEmpty()) {
-            List<TrainExceptionDTO> dbFallback = loadFromDbByDate(targetDate);
+            List<TrainExceptionDTO> dbFallback = isActiveTodayMode ? loadLatestSyncBatchOrFallback(targetDate) : loadFromDbByDate(targetDate);
             return filterByType(dbFallback, type);
         }
 
@@ -355,6 +365,47 @@ public class TrainDisruptionServiceImpl implements TrainDisruptionService {
             logger.warn("Fallback latest disruption lookup failed: {}", e.getMessage());
         }
         return List.of();
+    }
+
+    private List<TrainExceptionDTO> loadFreshLatestSyncBatch() {
+        if (recordRepository == null) return List.of();
+        try {
+            Optional<LocalDateTime> latestOpt = recordRepository.findLatestFetchedAt();
+            if (latestOpt.isEmpty() || latestOpt.get() == null) return List.of();
+            LocalDateTime latest = latestOpt.get();
+            LocalDateTime freshnessCutoff = LocalDateTime.now(IST_ZONE).minusHours(DB_FRESHNESS_HOURS);
+            if (!latest.isAfter(freshnessCutoff)) {
+                return List.of();
+            }
+            return recordRepository.findByFetchedAtGreaterThanEqualOrderByPrimaryTypeAscTrainNumberAsc(latest.minusMinutes(5))
+                    .stream()
+                    .map(this::mapRecordToDto)
+                    .toList();
+        } catch (Exception e) {
+            logger.warn("Failed to read fresh active disruption batch: {}", e.getMessage());
+            return List.of();
+        }
+    }
+
+    private List<TrainExceptionDTO> loadLatestSyncBatchOrFallback(String targetDate) {
+        if (recordRepository != null) {
+            try {
+                Optional<LocalDateTime> latestOpt = recordRepository.findLatestFetchedAt();
+                if (latestOpt.isPresent() && latestOpt.get() != null) {
+                    List<TrainExceptionDTO> rows = recordRepository
+                            .findByFetchedAtGreaterThanEqualOrderByPrimaryTypeAscTrainNumberAsc(latestOpt.get().minusMinutes(5))
+                            .stream()
+                            .map(this::mapRecordToDto)
+                            .toList();
+                    if (!rows.isEmpty()) {
+                        return rows;
+                    }
+                }
+            } catch (Exception e) {
+                logger.warn("Latest batch fallback failed: {}", e.getMessage());
+            }
+        }
+        return loadFromDbDateOrLatest(targetDate);
     }
 
     private List<TrainExceptionDTO> loadFromDbByDate(String effectiveDate) {
