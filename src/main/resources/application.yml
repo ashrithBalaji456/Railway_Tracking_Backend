@@ -28,6 +28,7 @@ spring:
 
 app:
   frontend-url: ${FRONTEND_URL:http://localhost:5173}
+  public-frontend-url: ${PUBLIC_FRONTEND_URL:https://railway-tracking-frontend.vercel.app}
   jwt:
     secret: ${JWT_SECRET:d2FudC10by10cmFjay10cmFpbnMtc2VjdXJlLWtleS0yNTYtYml0LXZhbHVlLXRvLWJlLXJlcGxhY2VkLWluLXByb2R1Y3Rpb24=} # default base64 secret for local testing
     expiration-ms: 86400000 # 24 hours

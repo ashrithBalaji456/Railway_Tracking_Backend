@@ -45,6 +45,77 @@ public class BrevoEmailService {
     @Value("${app.frontend-url:http://localhost:5173}")
     private String frontendUrl;
 
+    @Value("${app.public-frontend-url:https://railway-tracking-frontend.vercel.app}")
+    private String publicFrontendUrl;
+
+    public String resolvePublicFrontendUrl() {
+        String fallback = (publicFrontendUrl != null && !publicFrontendUrl.isBlank())
+                ? publicFrontendUrl.trim().replaceAll("/+$", "")
+                : "https://railway-tracking-frontend.vercel.app";
+
+        if (frontendUrl != null && !frontendUrl.isBlank()) {
+            String firstNonLocalHttp = null;
+            for (String token : frontendUrl.split(",")) {
+                String candidate = token.trim().replaceAll("/+$", "");
+                if (candidate.isEmpty()) continue;
+                String lower = candidate.toLowerCase();
+                boolean isLocal = lower.contains("localhost") || lower.contains("127.0.0.1") || lower.contains("0.0.0.0");
+                boolean isPlaceholder = lower.contains("railtrack.in") || lower.contains("railtrack.com");
+                if (!isLocal && !isPlaceholder && (lower.startsWith("https://") || lower.startsWith("http://"))) {
+                    if (lower.startsWith("https://")) {
+                        return candidate;
+                    }
+                    if (firstNonLocalHttp == null) {
+                        firstNonLocalHttp = candidate;
+                    }
+                }
+            }
+            if (firstNonLocalHttp != null) {
+                return firstNonLocalHttp;
+            }
+        }
+        return fallback;
+    }
+
+    private static String escapeHtml(String input) {
+        if (input == null) return "";
+        return input.replace("&", "&amp;")
+                .replace("<", "&lt;")
+                .replace(">", "&gt;")
+                .replace("\"", "&quot;")
+                .replace("'", "&#39;");
+    }
+
+    private static String formatTipHtml(String rawTip) {
+        String cleaned = (rawTip == null || rawTip.isBlank())
+                ? "Always verify your platform number and coach position before boarding, and save offline copies of your tickets."
+                : rawTip.trim();
+        String escaped = escapeHtml(cleaned);
+        int emDashIdx = escaped.indexOf(" — ");
+        if (emDashIdx > 0 && emDashIdx < 90) {
+            return "<strong style=\"color: #ffffff;\">" + escaped.substring(0, emDashIdx) + "</strong><br/>"
+                    + escaped.substring(emDashIdx + 3).replace("\n", "<br/>");
+        }
+        int colonIdx = escaped.indexOf(":");
+        if (colonIdx > 0 && colonIdx < 60 && !escaped.substring(0, colonIdx).contains("http")) {
+            return "<strong style=\"color: #ffffff;\">" + escaped.substring(0, colonIdx + 1) + "</strong> "
+                    + escaped.substring(colonIdx + 1).trim().replace("\n", "<br/>");
+        }
+        return escaped.replace("\n", "<br/>");
+    }
+
+    private static String resolveAssetUrl(String baseUrl, String pathOrUrl) {
+        if (pathOrUrl == null || pathOrUrl.isBlank()) return null;
+        String clean = pathOrUrl.trim();
+        if (clean.startsWith("https://") || clean.startsWith("http://")) {
+            return clean;
+        }
+        if (!clean.startsWith("/")) {
+            clean = "/" + clean;
+        }
+        return baseUrl + clean;
+    }
+
     public BrevoEmailService(ObjectMapper objectMapper) {
         this.objectMapper = objectMapper;
         this.httpClient = HttpClient.newBuilder()
@@ -235,8 +306,7 @@ public class BrevoEmailService {
                 trainName != null ? trainName : "Express",
                 delayMinutes);
 
-        String trackUrl = (frontendUrl != null ? frontendUrl.split(",")[0].trim() : "https://railtrack.in")
-                + "/trains/" + trainNumber;
+        String trackUrl = resolvePublicFrontendUrl() + "/trains/" + trainNumber;
 
         String htmlContent = """
             <!DOCTYPE html>
@@ -338,7 +408,7 @@ public class BrevoEmailService {
         String subject = "🚆 Welcome aboard RailTrack, %s! Your live train companion".formatted(
                 username != null ? username : "Passenger");
 
-        String appUrl = (frontendUrl != null ? frontendUrl.split(",")[0].trim() : "http://localhost:5173");
+        String appUrl = resolvePublicFrontendUrl();
 
         String htmlContent = """
             <!DOCTYPE html>
@@ -516,7 +586,7 @@ public class BrevoEmailService {
             }
             details.append("Arrival: ").append(formatTimeTo12Hour(journey.destinationArrivalTime()))
                    .append(" at ").append(journey.destinationStationName()).append(" (").append(journey.destinationStationCode()).append(")\n\n");
-            details.append("Track Train Live: ").append(frontendUrl != null ? frontendUrl.split(",")[0].trim() : "https://railtrack.in")
+            details.append("Track Train Live: ").append(resolvePublicFrontendUrl())
                    .append("/trains/").append(journey.firstTrainNumber());
 
             String location = journey.originStationName() + " (" + journey.originStationCode() + ") to "
@@ -552,8 +622,7 @@ public class BrevoEmailService {
                 journey.firstTrainNumber()
         );
 
-        String trackUrl = (frontendUrl != null ? frontendUrl.split(",")[0].trim() : "https://railtrack.in")
-                + "/trains/" + journey.firstTrainNumber();
+        String trackUrl = resolvePublicFrontendUrl() + "/trains/" + journey.firstTrainNumber();
         String gCalUrl = generateGoogleCalendarUrl(journey, travelDate);
 
         String durationStr = formatDurationHoursMinutes(journey.totalDurationMinutes());
@@ -750,7 +819,8 @@ public class BrevoEmailService {
     }
 
     /**
-     * Sends the weekly curated rail blog digest.
+     * Sends the weekly curated rail blog digest using table-based, 100% inline-styled HTML
+     * so Gmail Mobile/Web, Outlook, and Apple Mail render cover stories, tips, and links reliably.
      */
     public boolean sendWeeklyBlogDigestEmail(
             String toEmail,
@@ -765,110 +835,202 @@ public class BrevoEmailService {
                 spotlight.title()
         );
 
-        String baseUrl = (frontendUrl != null ? frontendUrl.split(",")[0].trim() : "https://railtrack.in");
-        String spotlightUrl = baseUrl + "/blogs/" + spotlight.slug();
+        String baseUrl = resolvePublicFrontendUrl();
+        String spotlightSlug = spotlight.slug() != null ? spotlight.slug().trim() : "";
+        String spotlightUrl = baseUrl + "/blogs/" + spotlightSlug;
+        String blogsIndexUrl = baseUrl + "/blogs";
+        String exploreUrl = baseUrl + "/explore";
+        String stationsUrl = baseUrl + "/stations";
+
+        String spotlightCoverUrl = resolveAssetUrl(baseUrl, spotlight.coverImage());
+        String spotlightCoverHtml = "";
+        if (spotlightCoverUrl != null) {
+            spotlightCoverHtml = "<a href=\"" + escapeHtml(spotlightUrl) + "\" target=\"_blank\" style=\"display:block;text-decoration:none;margin-bottom:14px;\">"
+                    + "<img src=\"" + escapeHtml(spotlightCoverUrl) + "\" alt=\"" + escapeHtml(spotlight.title())
+                    + "\" width=\"520\" style=\"display:block;width:100%;max-width:100%;height:auto;max-height:240px;object-fit:cover;border-radius:8px;border:1px solid #334155;\"/>"
+                    + "</a>";
+        }
+
+        String spotlightTrainHintHtml = "";
+        if (spotlight.relatedTrains() != null && !spotlight.relatedTrains().isEmpty()) {
+            var rt = spotlight.relatedTrains().get(0);
+            if (rt != null && rt.trainName() != null && !rt.trainName().isBlank()) {
+                spotlightTrainHintHtml = "<div style=\"margin:0 0 14px 0;padding:8px 10px;background-color:#172554;border-radius:6px;border:1px solid #1e40af;font-size:12px;color:#93c5fd;line-height:1.4;\">"
+                        + "🚆 <strong style=\"color:#ffffff;\">Featured Rail Link:</strong> "
+                        + escapeHtml(rt.trainNumber()) + " " + escapeHtml(rt.trainName())
+                        + (rt.route() != null && !rt.route().isBlank() ? " &bull; " + escapeHtml(rt.route()) : "")
+                        + "</div>";
+            }
+        }
 
         StringBuilder secondariesHtml = new StringBuilder();
         if (digest.secondaries() != null) {
             for (var article : digest.secondaries()) {
-                String articleUrl = baseUrl + "/blogs/" + article.slug();
-                secondariesHtml.append("""
-                    <div style="background-color: #0f172a; border: 1px solid #334155; border-radius: 8px; padding: 16px; margin-bottom: 12px;">
-                      <div style="display: inline-block; background-color: #4f46e5; color: #ffffff; font-size: 10px; font-weight: 700; padding: 2px 8px; border-radius: 4px; text-transform: uppercase; margin-bottom: 6px;">
-                        %s
-                      </div>
-                      <h4 style="margin: 0 0 6px 0; font-size: 15px; font-weight: 700; color: #f8fafc;">
-                        <a href="%s" style="color: #f8fafc; text-decoration: none;">%s</a>
-                      </h4>
-                      <p style="margin: 0 0 10px 0; font-size: 12px; color: #94a3b8; line-height: 1.5;">
-                        %s
-                      </p>
-                      <div style="font-size: 11px; color: #818cf8; font-weight: 600;">
-                        ⏱️ %d min read &bull; <a href="%s" style="color: #818cf8; text-decoration: underline;">Read story &rarr;</a>
-                      </div>
-                    </div>
-                    """.formatted(
-                        article.category() != null ? article.category() : "Explore",
-                        articleUrl,
-                        article.title(),
-                        article.subtitle() != null ? article.subtitle() : "",
-                        article.readTimeMinutes() != null ? article.readTimeMinutes() : 4,
-                        articleUrl
-                ));
+                String articleSlug = article.slug() != null ? article.slug().trim() : "";
+                String articleUrl = baseUrl + "/blogs/" + articleSlug;
+                String artCoverUrl = resolveAssetUrl(baseUrl, article.coverImage());
+                String catLabel = escapeHtml(article.category() != null ? article.category() : "Explore");
+                String artTitle = escapeHtml(article.title() != null ? article.title() : "Featured Story");
+                String artSub = escapeHtml(article.subtitle() != null ? article.subtitle() : "");
+                int readMins = article.readTimeMinutes() != null ? article.readTimeMinutes() : 5;
+
+                secondariesHtml.append("<table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\" bgcolor=\"#0f172a\" style=\"width:100%;background-color:#0f172a;border:1px solid #334155;border-radius:10px;margin-bottom:14px;\">");
+                if (artCoverUrl != null) {
+                    secondariesHtml.append("<tr><td style=\"padding:14px 14px 0 14px;\">")
+                            .append("<a href=\"").append(escapeHtml(articleUrl)).append("\" target=\"_blank\" style=\"display:block;text-decoration:none;\">")
+                            .append("<img src=\"").append(escapeHtml(artCoverUrl)).append("\" alt=\"").append(artTitle)
+                            .append("\" width=\"520\" style=\"display:block;width:100%;max-width:100%;height:auto;max-height:170px;object-fit:cover;border-radius:8px;border:1px solid #1e293b;\"/>")
+                            .append("</a></td></tr>");
+                }
+                secondariesHtml.append("<tr><td style=\"padding:14px;\">")
+                        .append("<div style=\"margin:0 0 8px 0;\"><span style=\"display:inline-block;background-color:#4f46e5;color:#ffffff;font-size:10px;font-weight:700;padding:3px 9px;border-radius:4px;text-transform:uppercase;letter-spacing:0.5px;\">")
+                        .append(catLabel).append("</span></div>")
+                        .append("<h4 style=\"margin:0 0 6px 0;font-size:16px;font-weight:700;line-height:1.35;color:#f8fafc;\">")
+                        .append("<a href=\"").append(escapeHtml(articleUrl)).append("\" target=\"_blank\" style=\"color:#f8fafc;text-decoration:none;\">").append(artTitle).append("</a>")
+                        .append("</h4>")
+                        .append("<p style=\"margin:0 0 12px 0;font-size:13px;color:#cbd5e1;line-height:1.5;\">").append(artSub).append("</p>")
+                        .append("<table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\"><tr>")
+                        .append("<td style=\"font-size:12px;color:#94a3b8;vertical-align:middle;\">⏱️ ").append(readMins).append(" min read</td>")
+                        .append("<td align=\"right\" style=\"vertical-align:middle;\">")
+                        .append("<a href=\"").append(escapeHtml(articleUrl)).append("\" target=\"_blank\" style=\"display:inline-block;background-color:#312e81;color:#e0e7ff;border:1px solid #4f46e5;font-size:12px;font-weight:700;padding:6px 12px;border-radius:6px;text-decoration:none;\">Read story &rarr;</a>")
+                        .append("</td></tr></table>")
+                        .append("</td></tr></table>");
             }
         }
 
+        String displayName = escapeHtml(username != null && !username.isBlank() ? username : "Passenger");
+        String spotlightCat = escapeHtml(spotlight.category() != null ? spotlight.category() : "Cover Story");
+        String spotlightTitle = escapeHtml(spotlight.title() != null ? spotlight.title() : "Weekly Rail Feature");
+        String spotlightSub = escapeHtml(spotlight.subtitle() != null ? spotlight.subtitle() : "");
+        int spotlightMins = spotlight.readTimeMinutes() != null ? spotlight.readTimeMinutes() : 5;
+        String spotlightAuthor = escapeHtml(spotlight.author() != null ? spotlight.author() : "RailTrack Editorial");
+        String tipHtml = formatTipHtml(digest.travelerTip());
+
         String htmlContent = """
             <!DOCTYPE html>
-            <html>
+            <html lang="en">
             <head>
               <meta charset="utf-8">
-              <style>
-                body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; background-color: #0f172a; color: #f8fafc; margin: 0; padding: 24px; }
-                .container { max-width: 600px; margin: 0 auto; background-color: #1e293b; border-radius: 12px; border: 1px solid #334155; overflow: hidden; }
-                .header { background: linear-gradient(135deg, #1e1b4b 0%%, #312e81 100%%); padding: 28px 24px; text-align: center; border-bottom: 2px solid #4f46e5; }
-                .header-tag { font-size: 11px; font-weight: 800; letter-spacing: 2px; text-transform: uppercase; color: #818cf8; margin-bottom: 4px; }
-                .header h1 { margin: 0; color: #ffffff; font-size: 24px; font-weight: 800; }
-                .content { padding: 30px 24px; }
-                .greeting { font-size: 15px; color: #cbd5e1; margin-bottom: 20px; }
-                .spotlight-card { background-color: #0f172a; border: 1px solid #4338ca; border-radius: 10px; padding: 20px; margin-bottom: 28px; }
-                .category-badge { display: inline-block; background-color: #4338ca; color: #e0e7ff; font-size: 10px; font-weight: 800; padding: 3px 8px; border-radius: 4px; text-transform: uppercase; margin-bottom: 10px; }
-                .spotlight-title { font-size: 20px; font-weight: 800; color: #ffffff; margin: 0 0 8px 0; line-height: 1.3; }
-                .spotlight-sub { font-size: 13px; color: #94a3b8; line-height: 1.6; margin: 0 0 16px 0; }
-                .spotlight-meta { font-size: 12px; color: #64748b; margin-bottom: 16px; }
-                .button { background: linear-gradient(135deg, #4f46e5 0%%, #6366f1 100%%); color: #ffffff !important; padding: 12px 24px; text-decoration: none; border-radius: 6px; font-weight: 700; font-size: 13px; display: inline-block; }
-                .section-header { font-size: 13px; font-weight: 800; text-transform: uppercase; letter-spacing: 1px; color: #94a3b8; margin: 0 0 14px 0; }
-                .tip-box { background-color: #172554; border-left: 4px solid #3b82f6; border-radius: 6px; padding: 14px 18px; margin-top: 24px; font-size: 13px; color: #bfdbfe; line-height: 1.5; }
-                .footer { background-color: #0f172a; padding: 20px 24px; text-align: center; font-size: 12px; color: #64748b; border-top: 1px solid #1e293b; }
-              </style>
+              <meta name="viewport" content="width=device-width, initial-scale=1.0">
+              <meta name="color-scheme" content="dark">
+              <title>RailTrack Weekly Gazette</title>
             </head>
-            <body>
-              <div class="container">
-                <div class="header">
-                  <div class="header-tag">RAILTRACK WEEKLY GAZETTE &bull; ISSUE #%d</div>
-                  <h1>🚆 Stories Along the Tracks</h1>
-                </div>
-                <div class="content">
-                  <div class="greeting">Hello %s, here is your curated selection of rail journeys, scenic routes, and travel stories for the week:</div>
+            <body bgcolor="#0b1120" style="margin:0;padding:0;background-color:#0b1120;color:#f8fafc;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;-webkit-text-size-adjust:100%;">
+              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="#0b1120" style="width:100%;background-color:#0b1120;">
+                <tr>
+                  <td align="center" style="padding:14px 8px;">
+                    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="#1e293b" style="width:100%;max-width:600px;background-color:#1e293b;border:1px solid #334155;border-radius:14px;overflow:hidden;">
+                      <!-- Header -->
+                      <tr>
+                        <td align="center" bgcolor="#1e1b4b" style="background-color:#1e1b4b;padding:26px 20px;border-bottom:2px solid #4f46e5;">
+                          <div style="font-size:11px;font-weight:800;letter-spacing:1.8px;text-transform:uppercase;color:#a5b4fc;margin:0 0 6px 0;">
+                            RAILTRACK WEEKLY GAZETTE &bull; ISSUE #{{EDITION}}
+                          </div>
+                          <h1 style="margin:0;color:#ffffff;font-size:23px;font-weight:800;line-height:1.25;">
+                            🚆 Stories Along the Tracks
+                          </h1>
+                        </td>
+                      </tr>
 
-                  <!-- Cover Story -->
-                  <div class="spotlight-card">
-                    <div class="category-badge">%s</div>
-                    <h2 class="spotlight-title">%s</h2>
-                    <p class="spotlight-sub">%s</p>
-                    <div class="spotlight-meta">⏱️ %d min read &bull; By %s</div>
-                    <a href="%s" class="button">Read Full Story &rarr;</a>
-                  </div>
+                      <!-- Body Content -->
+                      <tr>
+                        <td style="padding:22px 16px;">
+                          <p style="margin:0 0 18px 0;font-size:15px;color:#e2e8f0;line-height:1.55;">
+                            Hello <strong style="color:#ffffff;">{{USERNAME}}</strong>, here is your curated selection of rail journeys, scenic routes, and travel stories for the week:
+                          </p>
 
-                  <!-- More Stories -->
-                  <div class="section-header">More Stories in This Issue</div>
-                  %s
+                          <!-- Cover Story Card -->
+                          <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="#0f172a" style="width:100%;background-color:#0f172a;border:1px solid #4338ca;border-radius:12px;margin-bottom:24px;">
+                            <tr>
+                              <td style="padding:16px;">
+                                {{SPOTLIGHT_COVER}}
+                                <div style="margin:0 0 10px 0;">
+                                  <span style="display:inline-block;background-color:#4338ca;color:#e0e7ff;font-size:10px;font-weight:800;padding:4px 9px;border-radius:4px;text-transform:uppercase;letter-spacing:0.6px;">
+                                    {{SPOTLIGHT_CATEGORY}}
+                                  </span>
+                                </div>
+                                <h2 style="margin:0 0 8px 0;font-size:20px;font-weight:800;line-height:1.3;color:#ffffff;">
+                                  <a href="{{SPOTLIGHT_URL}}" target="_blank" style="color:#ffffff;text-decoration:none;">{{SPOTLIGHT_TITLE}}</a>
+                                </h2>
+                                <p style="margin:0 0 12px 0;font-size:13px;color:#cbd5e1;line-height:1.55;">
+                                  {{SPOTLIGHT_SUBTITLE}}
+                                </p>
+                                {{SPOTLIGHT_TRAIN_HINT}}
+                                <div style="font-size:12px;color:#94a3b8;margin:0 0 16px 0;">
+                                  ⏱️ {{SPOTLIGHT_MINS}} min read &bull; By {{SPOTLIGHT_AUTHOR}}
+                                </div>
+                                <table role="presentation" cellpadding="0" cellspacing="0" border="0">
+                                  <tr>
+                                    <td bgcolor="#4f46e5" style="background-color:#4f46e5;border-radius:8px;">
+                                      <a href="{{SPOTLIGHT_URL}}" target="_blank" style="display:inline-block;padding:12px 22px;font-size:13px;font-weight:700;color:#ffffff;text-decoration:none;">
+                                        Read Full Story &rarr;
+                                      </a>
+                                    </td>
+                                  </tr>
+                                </table>
+                              </td>
+                            </tr>
+                          </table>
 
-                  <!-- Traveler Tip -->
-                  <div class="tip-box">
-                    💡 <strong>Rail Traveler Tip of the Week:</strong><br/>
-                    %s
-                  </div>
-                </div>
-                <div class="footer">
-                  Curated with ❤️ by RailTrack India &bull; Live Train Intelligence<br/>
-                  &copy; 2026 RailTrack India. All rights reserved.
-                </div>
-              </div>
+                          <!-- More Stories Header -->
+                          <div style="font-size:12px;font-weight:800;text-transform:uppercase;letter-spacing:1px;color:#94a3b8;margin:0 0 12px 0;">
+                            MORE STORIES IN THIS ISSUE
+                          </div>
+
+                          {{SECONDARIES_HTML}}
+
+                          <!-- Rail Traveler Tip Box -->
+                          <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="#172554" style="width:100%;background-color:#172554;border-left:4px solid #3b82f6;border-radius:8px;margin-top:10px;">
+                            <tr>
+                              <td style="padding:14px 16px;font-size:13px;color:#dbeafe;line-height:1.55;">
+                                <div style="font-size:13px;font-weight:800;color:#93c5fd;margin:0 0 6px 0;">
+                                  💡 Rail Traveler Tip of the Week
+                                </div>
+                                {{TIP_HTML}}
+                              </td>
+                            </tr>
+                          </table>
+                        </td>
+                      </tr>
+
+                      <!-- Footer -->
+                      <tr>
+                        <td align="center" bgcolor="#0f172a" style="background-color:#0f172a;padding:18px 16px;text-align:center;font-size:12px;color:#94a3b8;border-top:1px solid #334155;">
+                          <div style="margin:0 0 10px 0;">
+                            <a href="{{BLOGS_URL}}" target="_blank" style="color:#818cf8;text-decoration:none;font-weight:700;">All Rail Stories</a>
+                            &nbsp;&bull;&nbsp;
+                            <a href="{{EXPLORE_URL}}" target="_blank" style="color:#818cf8;text-decoration:none;font-weight:700;">Live Train Radar</a>
+                            &nbsp;&bull;&nbsp;
+                            <a href="{{STATIONS_URL}}" target="_blank" style="color:#818cf8;text-decoration:none;font-weight:700;">Station Boards</a>
+                          </div>
+                          <div style="color:#64748b;font-size:11px;">
+                            Curated with ❤️ by RailTrack India &bull; Live Train Intelligence<br/>
+                            &copy; 2026 RailTrack India. All rights reserved.
+                          </div>
+                        </td>
+                      </tr>
+                    </table>
+                  </td>
+                </tr>
+              </table>
             </body>
             </html>
-            """.formatted(
-                digest.editionNumber(),
-                username != null ? username : "Passenger",
-                spotlight.category() != null ? spotlight.category() : "Cover Story",
-                spotlight.title(),
-                spotlight.subtitle() != null ? spotlight.subtitle() : "",
-                spotlight.readTimeMinutes() != null ? spotlight.readTimeMinutes() : 5,
-                spotlight.author() != null ? spotlight.author() : "RailTrack Editorial",
-                spotlightUrl,
-                secondariesHtml.toString(),
-                digest.travelerTip() != null ? digest.travelerTip() : "Keep digital copies of tickets handy on mobile."
-            );
+            """
+            .replace("{{EDITION}}", String.valueOf(digest.editionNumber()))
+            .replace("{{USERNAME}}", displayName)
+            .replace("{{SPOTLIGHT_COVER}}", spotlightCoverHtml)
+            .replace("{{SPOTLIGHT_CATEGORY}}", spotlightCat)
+            .replace("{{SPOTLIGHT_URL}}", escapeHtml(spotlightUrl))
+            .replace("{{SPOTLIGHT_TITLE}}", spotlightTitle)
+            .replace("{{SPOTLIGHT_SUBTITLE}}", spotlightSub)
+            .replace("{{SPOTLIGHT_TRAIN_HINT}}", spotlightTrainHintHtml)
+            .replace("{{SPOTLIGHT_MINS}}", String.valueOf(spotlightMins))
+            .replace("{{SPOTLIGHT_AUTHOR}}", spotlightAuthor)
+            .replace("{{SECONDARIES_HTML}}", secondariesHtml.toString())
+            .replace("{{TIP_HTML}}", tipHtml)
+            .replace("{{BLOGS_URL}}", escapeHtml(blogsIndexUrl))
+            .replace("{{EXPLORE_URL}}", escapeHtml(exploreUrl))
+            .replace("{{STATIONS_URL}}", escapeHtml(stationsUrl));
 
         return sendEmail(toEmail, username, subject, htmlContent);
     }
@@ -889,7 +1051,7 @@ public class BrevoEmailService {
         String trainLabel = (trainName != null && !trainName.isBlank()) ? trainName : "Express";
         String subject = "🚆 Travel Day Reminder: Your train %s (%s) is scheduled for today!".formatted(trainNumber, trainLabel);
 
-        String baseUrl = (frontendUrl != null ? frontendUrl.split(",")[0].trim() : "https://railtrack.in");
+        String baseUrl = resolvePublicFrontendUrl();
         String trackUrl = baseUrl + "/trains/" + trainNumber;
         String stationsUrl = baseUrl + "/stations";
 
@@ -1071,8 +1233,9 @@ public class BrevoEmailService {
             bannerTextColor = "#fca5a5";
         }
 
-        String trackUrl = frontendUrl + "/trains/" + trainNumber;
-        String stationUrl = frontendUrl + "/stations/" + stationCode;
+        String publicBaseUrl = resolvePublicFrontendUrl();
+        String trackUrl = publicBaseUrl + "/trains/" + trainNumber;
+        String stationUrl = publicBaseUrl + "/stations/" + stationCode;
 
         String htmlContent = """
             <!DOCTYPE html>
@@ -1214,7 +1377,7 @@ public class BrevoEmailService {
                 : "Next " + hours + " Hours";
 
         String subject = "📊 Station Live Board: " + stationName + " (" + stationCode + ") - Next " + hours + " Hours";
-        String stationUrl = frontendUrl + "/stations?code=" + stationCode;
+        String stationUrl = resolvePublicFrontendUrl() + "/stations?code=" + stationCode;
 
         StringBuilder tableRows = new StringBuilder();
         var trains = boardData.trains();
@@ -1397,13 +1560,14 @@ public class BrevoEmailService {
                 pnr
         );
 
+        String publicBase = resolvePublicFrontendUrl();
         String trackUrl = "%s/trains/%s".formatted(
-                frontendUrl != null ? frontendUrl.replaceAll("/$", "") : "http://localhost:5173",
+                publicBase,
                 trainNumber
         );
 
         String pnrUrl = "%s/pnr?pnr=%s".formatted(
-                frontendUrl != null ? frontendUrl.replaceAll("/$", "") : "http://localhost:5173",
+                publicBase,
                 pnr
         );
 
@@ -1536,13 +1700,14 @@ public class BrevoEmailService {
                 effectiveType
         );
 
+        String publicBase = resolvePublicFrontendUrl();
         String trackUrl = "%s/trains/%s".formatted(
-                frontendUrl != null ? frontendUrl.replaceAll("/$", "") : "http://localhost:5173",
+                publicBase,
                 trainNumber
         );
 
         String altUrl = "%s/disruptions".formatted(
-                frontendUrl != null ? frontendUrl.replaceAll("/$", "") : "http://localhost:5173"
+                publicBase
         );
 
         String badgeBg = effectiveType.contains("CANCEL") ? "#e11d48" : effectiveType.contains("DIVERT") ? "#d97706" : "#2563eb";
@@ -1680,7 +1845,7 @@ public class BrevoEmailService {
         );
 
         String trackUrl = "%s/trains/%s".formatted(
-                frontendUrl != null ? frontendUrl.replaceAll("/$", "") : "http://localhost:5173",
+                resolvePublicFrontendUrl(),
                 trainNumber
         );
 
@@ -1834,7 +1999,7 @@ public class BrevoEmailService {
 
         String subject = "🌅 WAKE-UP ALARM: Train " + trainNumber + " departing from " + stationLabel + " in ~" + advanceHoursText.trim() + "!";
 
-        String baseUrl = (frontendUrl != null ? frontendUrl.split(",")[0].trim() : "https://railtrack.in");
+        String baseUrl = resolvePublicFrontendUrl();
         String trackUrl = baseUrl + "/trains/" + trainNumber;
         String stationsUrl = baseUrl + "/stations";
 

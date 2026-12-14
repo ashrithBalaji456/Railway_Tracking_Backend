@@ -75,10 +75,14 @@ public class BlogDigestRotatorService {
             }
             LocalDateTime sentA = lastSentMap.get(a.slug());
             LocalDateTime sentB = lastSentMap.get(b.slug());
-            if (sentA == null && sentB == null) return 0;
-            if (sentA == null) return -1;
-            if (sentB == null) return 1;
-            return sentA.compareTo(sentB);
+            if (sentA == null && sentB != null) return -1;
+            if (sentA != null && sentB == null) return 1;
+            if (sentA != null && !sentA.equals(sentB)) {
+                return sentA.compareTo(sentB);
+            }
+            boolean featA = Boolean.TRUE.equals(a.featured());
+            boolean featB = Boolean.TRUE.equals(b.featured());
+            return Boolean.compare(featB, featA);
         });
 
         // Slot 1: Spotlight (The Cover Story)
@@ -134,19 +138,61 @@ public class BlogDigestRotatorService {
     }
 
     private String resolveTravelerTip(BlogArticleDTO spotlight, List<BlogArticleDTO> secondaries) {
+        String spotlightSectionTip = extractSectionTip(spotlight);
+        if (spotlightSectionTip != null) {
+            return spotlightSectionTip;
+        }
+
         try {
             List<BlogTipDTO> tips = blogService.getTipsForArticle(spotlight.slug());
-            if (tips != null && !tips.isEmpty()) {
-                return tips.get(0).tipText();
+            if (tips != null && !tips.isEmpty() && tips.get(0).tipText() != null && !tips.get(0).tipText().isBlank()) {
+                return cleanTipText(tips.get(0).tipText());
             }
         } catch (Exception ignored) {}
 
-        if (spotlight.quickFacts() != null && !spotlight.quickFacts().isEmpty()) {
-            var fact = spotlight.quickFacts().get(0);
-            return fact.label() + ": " + fact.value();
+        if (secondaries != null) {
+            for (BlogArticleDTO sec : secondaries) {
+                String secTip = extractSectionTip(sec);
+                if (secTip != null) {
+                    return secTip;
+                }
+                try {
+                    List<BlogTipDTO> tips = blogService.getTipsForArticle(sec.slug());
+                    if (tips != null && !tips.isEmpty() && tips.get(0).tipText() != null && !tips.get(0).tipText().isBlank()) {
+                        return cleanTipText(tips.get(0).tipText());
+                    }
+                } catch (Exception ignored) {}
+            }
         }
 
-        return "Always keep digital copies of your train tickets and photo ID handy on mobile before boarding!";
+        return "Always verify your platform number and coach position on RailTrack before boarding, and keep offline ticket copies saved in case mobile network drops in tunnels or mountain sections.";
+    }
+
+    private String extractSectionTip(BlogArticleDTO article) {
+        if (article == null || article.sections() == null) return null;
+        for (BlogArticleDTO.ArticleSection section : article.sections()) {
+            if (section != null && "tip".equalsIgnoreCase(section.type()) && section.content() != null && !section.content().isBlank()) {
+                String cleaned = cleanTipText(section.content());
+                if (!cleaned.isBlank()) {
+                    String title = section.title() != null ? cleanTipText(section.title()) : "";
+                    if (!title.isBlank()
+                            && !title.matches("^\\d+\\..*")
+                            && !cleaned.toLowerCase().startsWith(title.toLowerCase())) {
+                        return title + " — " + cleaned;
+                    }
+                    return cleaned;
+                }
+            }
+        }
+        return null;
+    }
+
+    private String cleanTipText(String raw) {
+        if (raw == null) return "";
+        return raw.replace("**", "")
+                .replaceAll("\\s*\\n+\\s*", " ")
+                .replaceAll("\\s{2,}", " ")
+                .trim();
     }
 }
 
