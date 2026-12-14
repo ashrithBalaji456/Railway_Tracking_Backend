@@ -24,6 +24,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import com.example.railtracker.dto.CoachCompositionDto;
 import com.example.railtracker.dto.LiveStationBoardResponse;
 import com.example.railtracker.dto.StationPassType;
 import com.example.railtracker.dto.StationTrainLiveStatus;
@@ -458,6 +459,123 @@ public class RailRadarClient {
             }
         }
         return mapLiveStatus(trainNumber, dataNode, liveStatusNode != null ? liveStatusNode : dataNode);
+    }
+
+    public CoachCompositionDto getTrainCoaches(String trainNumber) {
+        String cleanNum = trainNumber != null ? trainNumber.trim() : "";
+        String path = "/trains/" + encode(cleanNum) + "/coaches";
+        logger.info("RailRadar coach composition request: GET {}", path);
+        JsonNode responseNode = executeGet(path);
+        return mapCoachComposition(cleanNum, null, responseNode);
+    }
+
+    public CoachCompositionDto getTrainCoachesAtStation(String trainNumber, String stationCode) {
+        String cleanNum = trainNumber != null ? trainNumber.trim() : "";
+        String cleanStn = stationCode != null ? stationCode.trim().toUpperCase() : "";
+        String path = "/trains/" + encode(cleanNum) + "/coaches/" + encode(cleanStn);
+        logger.info("RailRadar station coach alignment request: GET {}", path);
+        JsonNode responseNode = executeGet(path);
+        return mapCoachComposition(cleanNum, cleanStn, responseNode);
+    }
+
+    private CoachCompositionDto mapCoachComposition(String fallbackTrainNumber, String fallbackStationCode, JsonNode responseNode) {
+        JsonNode data = dataNode(responseNode);
+        if (data == null || data.isNull()) {
+            return null;
+        }
+        String trainNum = text(data, "trainNumber", "train_number", "number");
+        if (trainNum == null || trainNum.isBlank()) trainNum = fallbackTrainNumber;
+        String trainName = text(data, "trainName", "train_name", "name");
+        String rakeType = text(data, "rakeType", "rake_type");
+        Integer totalCoaches = firstInteger(data, "totalCoaches", "total_coaches");
+        String coachPosition = text(data, "coachPosition", "coach_position", "formation");
+
+        JsonNode stationNode = data.get("station");
+        String stnCode = stationNode != null && stationNode.isObject()
+                ? text(stationNode, "code", "stationCode", "station_code")
+                : text(data, "stationCode", "station_code");
+        if ((stnCode == null || stnCode.isBlank()) && fallbackStationCode != null) {
+            stnCode = fallbackStationCode;
+        }
+        String stnName = stationNode != null && stationNode.isObject()
+                ? text(stationNode, "name", "stationName", "station_name")
+                : text(data, "stationName", "station_name");
+        String platform = stationNode != null && stationNode.isObject()
+                ? text(stationNode, "platform", "platformNumber", "platform_number")
+                : text(data, "platform", "platformNumber", "platform_number");
+        if (platform != null && (platform.equalsIgnoreCase("null") || platform.isBlank())) {
+            platform = null;
+        }
+        Boolean reversal = bool(data, "reversal", "isReversed", "is_reversed");
+
+        Map<String, Integer> summary = new LinkedHashMap<>();
+        JsonNode summaryNode = data.get("summary");
+        if (summaryNode != null && summaryNode.isObject()) {
+            summaryNode.fields().forEachRemaining(entry -> {
+                if (entry.getValue() != null && entry.getValue().isNumber()) {
+                    summary.put(entry.getKey(), entry.getValue().asInt());
+                }
+            });
+        }
+
+        List<CoachCompositionDto.CoachItemDto> coaches = new ArrayList<>();
+        JsonNode arrNode = data.has("rake") && data.get("rake").isArray()
+                ? data.get("rake")
+                : (data.has("coaches") && data.get("coaches").isArray() ? data.get("coaches") : null);
+        if (arrNode != null) {
+            int fallbackPos = 1;
+            for (JsonNode item : arrNode) {
+                Integer pos = firstInteger(item, "position", "seq", "sequence");
+                if (pos == null) pos = fallbackPos;
+                fallbackPos++;
+                String code = text(item, "code", "coachCode", "coach_code", "label");
+                if (code == null || code.isBlank()) continue;
+                String classType = text(item, "classType", "class_type", "class", "coachClass");
+                String className = text(item, "className", "class_name", "description");
+                String category = text(item, "category");
+                String buildType = text(item, "type", "coachType", "coach_type", "buildType");
+                Integer totalBerths = firstInteger(item, "totalBerths", "total_berths", "berths", "seats");
+                Boolean hasSeats = bool(item, "hasSeats", "has_seats");
+                String compat = text(item, "rakeCompatibility", "rake_compatibility", "rakeType", "rake_type");
+                coaches.add(new CoachCompositionDto.CoachItemDto(
+                        pos,
+                        code.trim().toUpperCase(),
+                        classType,
+                        className,
+                        category,
+                        buildType,
+                        totalBerths,
+                        hasSeats,
+                        compat
+                ));
+            }
+        }
+
+        if ((coachPosition == null || coachPosition.isBlank()) && !coaches.isEmpty()) {
+            coachPosition = coaches.stream()
+                    .map(CoachCompositionDto.CoachItemDto::code)
+                    .collect(java.util.stream.Collectors.joining("-"));
+        }
+        if (totalCoaches == null && !coaches.isEmpty()) {
+            totalCoaches = coaches.size();
+        }
+
+        return new CoachCompositionDto(
+                trainNum,
+                trainName,
+                rakeType,
+                false,
+                totalCoaches,
+                coachPosition,
+                summary,
+                coaches,
+                stnCode,
+                stnName,
+                platform,
+                reversal,
+                java.time.Instant.now(),
+                "railradar"
+        );
     }
 
     public List<RailRadarStationBoardTrain> getStationBoard(String stationCode, boolean includeIntermediate) {

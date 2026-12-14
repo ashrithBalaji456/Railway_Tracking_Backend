@@ -48,4 +48,47 @@ public final class TrainCategoryHelper {
         }
         return "Express";
     }
+
+    /**
+     * Resolves a train's confirmed rake type ("LHB", "ICF", "TRAINSET") solely from data
+     * stored in the database (explicit rakeType or saved coachPosition string). Returns null
+     * if unknown so boards never display guessed or "N/A" labels.
+     */
+    public static String resolveSavedRakeType(com.example.railtracker.entity.Train train) {
+        if (train == null) return null;
+        String explicit = normalizeSavedRakeType(train.getRakeType());
+        if (explicit != null) return explicit;
+        return inferRakeTypeFromCoachPosition(train.getCoachPosition());
+    }
+
+    public static String normalizeSavedRakeType(String raw) {
+        if (raw == null || raw.isBlank()) return null;
+        String up = raw.trim().toUpperCase();
+        if (up.contains("LHB")) return "LHB";
+        if (up.contains("ICF")) return "ICF";
+        if (up.contains("TRAINSET") || up.contains("VANDE")) return "TRAINSET";
+        return null;
+    }
+
+    public static String inferRakeTypeFromCoachPosition(String coachPosition) {
+        if (coachPosition == null || coachPosition.isBlank()) return null;
+        String[] tokens = coachPosition.toUpperCase().split("-");
+        boolean hasEogOrLpr = false;
+        boolean has3E = false;
+        boolean hasConventionalSlr = false;
+        for (String tok : tokens) {
+            String t = tok.trim();
+            if (t.isEmpty()) continue;
+            if (t.equals("EOG") || t.equals("LPR") || t.equals("LWLRRM") || t.equals("WLRRM") || t.equals("LSLRD") || t.startsWith("DL")) {
+                hasEogOrLpr = true;
+            } else if (t.matches("M\\d+") || t.equals("3E")) {
+                has3E = true;
+            } else if (t.equals("SLR") || t.equals("SLRD")) {
+                hasConventionalSlr = true;
+            }
+        }
+        if (hasEogOrLpr || has3E) return "LHB";
+        if (hasConventionalSlr) return "ICF";
+        return null;
+    }
 }

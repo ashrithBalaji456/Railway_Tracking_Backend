@@ -14,4 +14,6 @@ public interface TrainService {
     TrainDelayReportDTO getTrainDelayReport(String trainNumber);
     TrainFareDTO getTrainFare(String trainNumber, String source, String destination);
     List<TrainBetweenStationsDto> getTrainsBetween(String from, String to, String date);
+    CoachCompositionDto getTrainCoaches(String trainNumber, boolean forceRefresh);
+    CoachCompositionDto getTrainCoachesAtStation(String trainNumber, String stationCode, boolean forceRefresh);
 }

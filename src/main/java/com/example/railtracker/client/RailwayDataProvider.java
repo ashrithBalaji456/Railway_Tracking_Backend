@@ -47,5 +47,13 @@ public interface RailwayDataProvider {
     JourneyOverlayDTO getJourneyOverlay(Object requestBody);
 
     List<JourneyOptionDto> planMultiStopJourneys(List<String> stations, String date, Integer maxTransfers);
+
+    default CoachCompositionDto getTrainCoaches(String trainNumber) {
+        return null;
+    }
+
+    default CoachCompositionDto getTrainCoachesAtStation(String trainNumber, String stationCode) {
+        return null;
+    }
 }
 

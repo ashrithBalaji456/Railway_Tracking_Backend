@@ -204,6 +204,23 @@ public class TrainController {
         return ResponseEntity.ok(ApiResponse.success("Train fare retrieved successfully", fare));
     }
 
+    @GetMapping("/{trainNumber}/coaches")
+    public ResponseEntity<ApiResponse<CoachCompositionDto>> getTrainCoaches(
+            @PathVariable("trainNumber") String trainNumber,
+            @RequestParam(value = "refresh", defaultValue = "false") boolean refresh) {
+        CoachCompositionDto coaches = trainService.getTrainCoaches(trainNumber, refresh);
+        return ResponseEntity.ok(ApiResponse.success("Train coach composition retrieved successfully", coaches));
+    }
+
+    @GetMapping("/{trainNumber}/coaches/{stationCode}")
+    public ResponseEntity<ApiResponse<CoachCompositionDto>> getTrainCoachesAtStation(
+            @PathVariable("trainNumber") String trainNumber,
+            @PathVariable("stationCode") String stationCode,
+            @RequestParam(value = "refresh", defaultValue = "false") boolean refresh) {
+        CoachCompositionDto coaches = trainService.getTrainCoachesAtStation(trainNumber, stationCode, refresh);
+        return ResponseEntity.ok(ApiResponse.success("Station coach alignment retrieved successfully", coaches));
+    }
+
     @PostMapping("/{trainNumber}/food-guide/email")
     public ResponseEntity<ApiResponse<Boolean>> emailFoodGuide(
             @PathVariable("trainNumber") String trainNumber,

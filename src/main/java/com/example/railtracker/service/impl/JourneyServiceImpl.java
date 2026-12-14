@@ -11,6 +11,7 @@ import com.example.railtracker.repository.TrainRepository;
 import com.example.railtracker.repository.TrainStationRepository;
 import com.example.railtracker.client.RailwayDataProvider;
 import com.example.railtracker.service.JourneyService;
+import com.example.railtracker.util.TrainCategoryHelper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.cache.annotation.Cacheable;
@@ -513,7 +514,57 @@ public class JourneyServiceImpl implements JourneyService {
         });
 
         logger.info("Found {} total journey options (direct + connecting) for '{}' -> '{}'", options.size(), src, dst);
-        return options;
+        return enrichJourneyOptionsWithDbRakeTypes(options);
+    }
+
+    private List<JourneyOptionDto> enrichJourneyOptionsWithDbRakeTypes(List<JourneyOptionDto> options) {
+        if (options == null || options.isEmpty() || trainRepository == null) {
+            return options;
+        }
+        try {
+            Set<String> nums = new HashSet<>();
+            for (JourneyOptionDto opt : options) {
+                if (opt.firstTrainNumber() != null && !opt.firstTrainNumber().isBlank()) {
+                    nums.add(opt.firstTrainNumber().trim());
+                }
+                if (opt.secondTrainNumber() != null && !opt.secondTrainNumber().isBlank()) {
+                    nums.add(opt.secondTrainNumber().trim());
+                }
+            }
+            if (nums.isEmpty()) return options;
+            List<Train> dbTrains = trainRepository.findByTrainNumberIn(nums);
+            if (dbTrains == null || dbTrains.isEmpty()) return options;
+
+            Map<String, String> rakeByNum = new HashMap<>();
+            for (Train t : dbTrains) {
+                String rake = TrainCategoryHelper.resolveSavedRakeType(t);
+                if (rake != null && t.getTrainNumber() != null) {
+                    rakeByNum.put(t.getTrainNumber().trim(), rake);
+                }
+            }
+            if (rakeByNum.isEmpty()) return options;
+
+            return options.stream().map(opt -> {
+                String r1 = opt.firstTrainNumber() != null ? rakeByNum.get(opt.firstTrainNumber().trim()) : null;
+                String r2 = opt.secondTrainNumber() != null ? rakeByNum.get(opt.secondTrainNumber().trim()) : null;
+                if (r1 == null && r2 == null) return opt;
+                return new JourneyOptionDto(
+                        opt.direct(), opt.firstTrainNumber(), opt.firstTrainName(),
+                        opt.originStationCode(), opt.originStationName(), opt.originDepartureTime(),
+                        opt.destinationStationCode(), opt.destinationStationName(), opt.destinationArrivalTime(),
+                        opt.secondTrainNumber(), opt.secondTrainName(),
+                        opt.transferStationCode(), opt.transferStationName(), opt.transferArrivalTime(), opt.transferDepartureTime(),
+                        opt.layoverMinutes(), opt.layoverWarning(), opt.totalDurationMinutes(),
+                        opt.firstTrainRunDays(), opt.secondTrainRunDays(),
+                        opt.firstLegDistanceKm(), opt.secondLegDistanceKm(), opt.totalDistanceKm(),
+                        r1 != null ? r1 : opt.firstTrainRakeType(),
+                        r2 != null ? r2 : opt.secondTrainRakeType()
+                );
+            }).collect(Collectors.toList());
+        } catch (Exception e) {
+            logger.debug("Skipped DB rakeType enrichment for journey options: {}", e.getMessage());
+            return options;
+        }
     }
 
     /**

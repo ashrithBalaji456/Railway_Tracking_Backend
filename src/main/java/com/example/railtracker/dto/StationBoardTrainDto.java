@@ -19,8 +19,32 @@ public record StationBoardTrainDto(
     String currentStatus,
     Integer arrivalDay,
     Integer departureDay,
-    String platform
+    String platform,
+    String rakeType
 ) {
+    public StationBoardTrainDto(
+        String trainNumber,
+        String trainName,
+        String trainType,
+        String runningDays,
+        String sourceStation,
+        String destinationStation,
+        LocalTime scheduledArrival,
+        LocalTime scheduledDeparture,
+        LocalTime actualArrival,
+        LocalTime actualDeparture,
+        Integer delayMinutes,
+        String stopType,
+        Boolean isHalt,
+        String currentStatus,
+        Integer arrivalDay,
+        Integer departureDay,
+        String platform
+    ) {
+        this(trainNumber, trainName, trainType, sourceDays(runningDays), sourceStation, destinationStation,
+             scheduledArrival, scheduledDeparture, actualArrival, actualDeparture, delayMinutes,
+             stopType, isHalt, currentStatus, arrivalDay, departureDay, platform, null);
+    }
     public StationBoardTrainDto(
         String trainNumber,
         String trainName,
@@ -40,7 +64,7 @@ public record StationBoardTrainDto(
     ) {
         this(trainNumber, trainName, trainType, sourceDays(runningDays), sourceStation, destinationStation,
              scheduledArrival, scheduledDeparture, actualArrival, actualDeparture, delayMinutes,
-             stopType, isHalt, currentStatus, arrivalDay, arrivalDay, null);
+             stopType, isHalt, currentStatus, arrivalDay, arrivalDay, null, null);
     }
 
     public StationBoardTrainDto(
@@ -63,7 +87,7 @@ public record StationBoardTrainDto(
     ) {
         this(trainNumber, trainName, trainType, sourceDays(runningDays), sourceStation, destinationStation,
              scheduledArrival, scheduledDeparture, actualArrival, actualDeparture, delayMinutes,
-             stopType, isHalt, currentStatus, arrivalDay, arrivalDay, platform);
+             stopType, isHalt, currentStatus, arrivalDay, arrivalDay, platform, null);
     }
 
     private static String sourceDays(String runningDays) {

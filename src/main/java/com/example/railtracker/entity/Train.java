@@ -1,6 +1,7 @@
 package com.example.railtracker.entity;
 
 import jakarta.persistence.*;
+import java.time.Instant;
 
 @Entity
 @Table(name = "trains", indexes = {
@@ -37,6 +38,14 @@ public class Train {
 
     @Column(length = 500)
     private String coachPosition;
+
+    @Column(length = 30)
+    private String rakeType;
+
+    @Column(columnDefinition = "TEXT")
+    private String coachesJson;
+
+    private Instant coachUpdatedAt;
 
     @Column(nullable = false)
     private Boolean active = true;
@@ -154,5 +163,29 @@ public class Train {
 
     public void setCoachPosition(String coachPosition) {
         this.coachPosition = coachPosition;
+    }
+
+    public String getRakeType() {
+        return rakeType;
+    }
+
+    public void setRakeType(String rakeType) {
+        this.rakeType = rakeType;
+    }
+
+    public String getCoachesJson() {
+        return coachesJson;
+    }
+
+    public void setCoachesJson(String coachesJson) {
+        this.coachesJson = coachesJson;
+    }
+
+    public Instant getCoachUpdatedAt() {
+        return coachUpdatedAt;
+    }
+
+    public void setCoachUpdatedAt(Instant coachUpdatedAt) {
+        this.coachUpdatedAt = coachUpdatedAt;
     }
 }

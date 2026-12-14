@@ -764,4 +764,24 @@ public class RailRadarDataProvider implements RailwayDataProvider {
             return List.of();
         }
     }
+
+    @Override
+    public CoachCompositionDto getTrainCoaches(String trainNumber) {
+        try {
+            return client.getTrainCoaches(trainNumber);
+        } catch (Exception e) {
+            logger.warn("RailRadar getTrainCoaches failed for {}: {}", trainNumber, e.getMessage());
+            return null;
+        }
+    }
+
+    @Override
+    public CoachCompositionDto getTrainCoachesAtStation(String trainNumber, String stationCode) {
+        try {
+            return client.getTrainCoachesAtStation(trainNumber, stationCode);
+        } catch (Exception e) {
+            logger.warn("RailRadar getTrainCoachesAtStation failed for {} at {}: {}", trainNumber, stationCode, e.getMessage());
+            return null;
+        }
+    }
 }

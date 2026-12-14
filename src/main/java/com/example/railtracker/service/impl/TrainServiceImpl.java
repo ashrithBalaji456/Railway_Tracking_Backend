@@ -18,13 +18,20 @@ import jakarta.persistence.Query;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.cache.Cache;
 import org.springframework.cache.CacheManager;
 import org.springframework.context.annotation.Lazy;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.cache.annotation.Cacheable;
+import com.fasterxml.jackson.databind.DeserializationFeature;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
+import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Collectors;
 
 @Service
@@ -37,6 +44,16 @@ public class TrainServiceImpl implements TrainService {
     private final TrainStationRepository trainStationRepository;
     private final RailwayDataProvider railwayDataProvider;
     private final CacheManager cacheManager;
+    private final ObjectMapper coachObjectMapper = new ObjectMapper()
+            .registerModule(new JavaTimeModule())
+            .configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
+    private final ConcurrentHashMap<String, Long> missingCoachesCooldownMs = new ConcurrentHashMap<>();
+
+    @Value("${app.railradar.coach-refresh-days:30}")
+    private long coachRefreshDays = 30L;
+
+    @Value("${app.railradar.coach-missing-cooldown-ms:21600000}")
+    private long coachMissingCooldownMs = 6 * 60 * 60 * 1000L;
 
     @Autowired(required = false)
     @Lazy
@@ -900,6 +917,10 @@ public class TrainServiceImpl implements TrainService {
         return latitude != null && longitude != null && (latitude != 0.0 || longitude != 0.0);
     }
     private TrainDto mapToDto(Train train) {
+        String effectiveRake = normalizeExplicitRakeType(train.getRakeType());
+        if (effectiveRake == null) {
+            effectiveRake = inferRakeType(null, train.getCoachPosition(), List.of(), train.getTrainName(), train.getTrainType());
+        }
         return new TrainDto(
                 train.getTrainNumber(),
                 train.getTrainName(),
@@ -911,7 +932,8 @@ public class TrainServiceImpl implements TrainService {
                 train.getDuration(),
                 train.getRunningDays(),
                 train.getActive(),
-                train.getCoachPosition()
+                train.getCoachPosition(),
+                effectiveRake
         );
     }
 
@@ -983,6 +1005,361 @@ public class TrainServiceImpl implements TrainService {
     public List<TrainBetweenStationsDto> getTrainsBetween(String from, String to, String date) {
         logger.debug("Retrieving trains between {} and {} on date {}", from, to, date);
         return railwayDataProvider.getTrainsBetweenStations(from, to, date);
+    }
+
+    @Override
+    @Transactional
+    public CoachCompositionDto getTrainCoaches(String trainNumber, boolean forceRefresh) {
+        String cleanNum = trainNumber != null ? trainNumber.trim() : "";
+        if (cleanNum.isEmpty()) {
+            return null;
+        }
+        Train train = trainRepository.findByTrainNumber(cleanNum).orElse(null);
+
+        if (!forceRefresh && train != null && isDbCoachSnapshotFresh(train)) {
+            CoachCompositionDto fromDb = deserializeCoachesFromDb(train, null, null, null, null, "database");
+            if (fromDb != null) {
+                return fromDb;
+            }
+        }
+
+        if (!forceRefresh) {
+            Long lastMiss = missingCoachesCooldownMs.get(cleanNum);
+            if (lastMiss != null && (System.currentTimeMillis() - lastMiss) < coachMissingCooldownMs) {
+                if (train != null) {
+                    CoachCompositionDto staleDb = deserializeCoachesFromDb(train, null, null, null, null, "database-fallback");
+                    if (staleDb != null) return staleDb;
+                }
+                return buildEmptyCoachFallback(cleanNum, train, null, null);
+            }
+        }
+
+        CoachCompositionDto upstream = railwayDataProvider.getTrainCoaches(cleanNum);
+        if (upstream != null && hasUsableCoachData(upstream)) {
+            missingCoachesCooldownMs.remove(cleanNum);
+            CoachCompositionDto normalized = enrichAndNormalizeComposition(upstream, train, "railradar");
+            persistCoachCompositionToTrain(train, cleanNum, normalized);
+            return normalized;
+        }
+
+        missingCoachesCooldownMs.put(cleanNum, System.currentTimeMillis());
+        if (train != null) {
+            CoachCompositionDto staleDb = deserializeCoachesFromDb(train, null, null, null, null, "database-fallback");
+            if (staleDb != null) {
+                return staleDb;
+            }
+        }
+        return buildEmptyCoachFallback(cleanNum, train, null, null);
+    }
+
+    @Override
+    @Cacheable(
+            value = "train:coaches:station",
+            key = "#trainNumber.trim() + '_' + #stationCode.trim().toUpperCase()",
+            condition = "!#forceRefresh",
+            unless = "#result == null"
+    )
+    public CoachCompositionDto getTrainCoachesAtStation(String trainNumber, String stationCode, boolean forceRefresh) {
+        String cleanNum = trainNumber != null ? trainNumber.trim() : "";
+        String cleanStn = stationCode != null ? stationCode.trim().toUpperCase() : "";
+        if (cleanNum.isEmpty()) return null;
+        if (cleanStn.isEmpty()) return getTrainCoaches(cleanNum, forceRefresh);
+
+        Train train = trainRepository.findByTrainNumber(cleanNum).orElse(null);
+        CoachCompositionDto upstream = railwayDataProvider.getTrainCoachesAtStation(cleanNum, cleanStn);
+        if (upstream != null && hasUsableCoachData(upstream)) {
+            CoachCompositionDto normalized = enrichAndNormalizeComposition(upstream, train, "railradar");
+            // Seed Train row lazily if it still had no rakeType/coachPosition
+            if (train != null && (train.getRakeType() == null || train.getCoachUpdatedAt() == null)) {
+                persistCoachCompositionToTrain(train, cleanNum, normalized);
+            }
+            return normalized;
+        }
+
+        // Graceful fallback to train's base coach sequence annotated with the requested station
+        CoachCompositionDto base = getTrainCoaches(cleanNum, false);
+        if (base == null) return null;
+        return new CoachCompositionDto(
+                base.trainNumber(),
+                base.trainName(),
+                base.rakeType(),
+                base.rakeTypeInferred(),
+                base.totalCoaches(),
+                base.coachPosition(),
+                base.summary(),
+                base.coaches(),
+                cleanStn,
+                base.stationName(),
+                base.platform(),
+                false,
+                base.updatedAt(),
+                base.source() + "-fallback"
+        );
+    }
+
+    private boolean isDbCoachSnapshotFresh(Train train) {
+        if (train.getCoachUpdatedAt() == null) return false;
+        boolean hasContent = (train.getCoachesJson() != null && !train.getCoachesJson().isBlank())
+                || (train.getCoachPosition() != null && !train.getCoachPosition().isBlank());
+        if (!hasContent) return false;
+        Instant cutoff = Instant.now().minus(Math.max(1L, coachRefreshDays), ChronoUnit.DAYS);
+        return train.getCoachUpdatedAt().isAfter(cutoff);
+    }
+
+    private boolean hasUsableCoachData(CoachCompositionDto dto) {
+        if (dto == null) return false;
+        boolean hasList = dto.coaches() != null && !dto.coaches().isEmpty();
+        boolean hasStr = dto.coachPosition() != null && !dto.coachPosition().isBlank();
+        return hasList || hasStr;
+    }
+
+    private CoachCompositionDto enrichAndNormalizeComposition(CoachCompositionDto raw, Train train, String source) {
+        String tName = (raw.trainName() != null && !raw.trainName().isBlank())
+                ? raw.trainName()
+                : (train != null ? train.getTrainName() : null);
+        String tType = train != null ? train.getTrainType() : null;
+
+        String explicit = normalizeExplicitRakeType(raw.rakeType());
+        boolean inferred = false;
+        String effectiveRake = explicit;
+        if (effectiveRake == null) {
+            effectiveRake = inferRakeType(raw.rakeType(), raw.coachPosition(), raw.coaches(), tName, tType);
+            inferred = (effectiveRake != null);
+        }
+
+        List<CoachCompositionDto.CoachItemDto> items = raw.coaches();
+        if ((items == null || items.isEmpty()) && raw.coachPosition() != null && !raw.coachPosition().isBlank()) {
+            items = buildCoachItemsFromPositionString(raw.coachPosition(), effectiveRake);
+        }
+
+        String posStr = raw.coachPosition();
+        if ((posStr == null || posStr.isBlank()) && items != null && !items.isEmpty()) {
+            posStr = items.stream().map(CoachCompositionDto.CoachItemDto::code).collect(Collectors.joining("-"));
+        }
+
+        Integer total = raw.totalCoaches() != null ? raw.totalCoaches() : (items != null ? items.size() : 0);
+
+        return new CoachCompositionDto(
+                raw.trainNumber(),
+                tName,
+                effectiveRake,
+                inferred,
+                total,
+                posStr,
+                raw.summary() != null ? raw.summary() : Map.of(),
+                items != null ? items : List.of(),
+                raw.stationCode(),
+                raw.stationName(),
+                raw.platform(),
+                raw.reversal(),
+                raw.updatedAt() != null ? raw.updatedAt() : Instant.now(),
+                source
+        );
+    }
+
+    private void persistCoachCompositionToTrain(Train train, String trainNumber, CoachCompositionDto dto) {
+        if (train == null || dto == null) return;
+        try {
+            if (dto.coachPosition() != null && !dto.coachPosition().isBlank()) {
+                String trimmedPos = dto.coachPosition().length() > 500
+                        ? dto.coachPosition().substring(0, 500)
+                        : dto.coachPosition();
+                train.setCoachPosition(trimmedPos);
+            }
+            if (dto.rakeType() != null && !dto.rakeType().isBlank()) {
+                train.setRakeType(dto.rakeType());
+            }
+            train.setCoachesJson(coachObjectMapper.writeValueAsString(dto));
+            train.setCoachUpdatedAt(Instant.now());
+            trainRepository.save(train);
+            evictTrainDetailsCache(trainNumber);
+        } catch (Exception e) {
+            logger.warn("Failed saving coach composition to PostgreSQL for train {}: {}", trainNumber, e.getMessage());
+        }
+    }
+
+    private void evictTrainDetailsCache(String trainNumber) {
+        if (cacheManager == null || trainNumber == null) return;
+        try {
+            Cache details = cacheManager.getCache("train:details");
+            if (details != null) {
+                details.evict(trainNumber);
+                details.evict(trainNumber + "_default");
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private CoachCompositionDto deserializeCoachesFromDb(
+            Train train, String stnCode, String stnName, String platform, Boolean reversal, String source) {
+        if (train == null) return null;
+        if (train.getCoachesJson() != null && !train.getCoachesJson().isBlank()) {
+            try {
+                CoachCompositionDto stored = coachObjectMapper.readValue(train.getCoachesJson(), CoachCompositionDto.class);
+                String rake = normalizeExplicitRakeType(train.getRakeType() != null ? train.getRakeType() : stored.rakeType());
+                boolean inferred = stored.rakeTypeInferred();
+                if (rake == null) {
+                    rake = inferRakeType(null, stored.coachPosition(), stored.coaches(), train.getTrainName(), train.getTrainType());
+                    inferred = rake != null;
+                }
+                return new CoachCompositionDto(
+                        train.getTrainNumber(),
+                        train.getTrainName(),
+                        rake,
+                        inferred,
+                        stored.totalCoaches(),
+                        stored.coachPosition(),
+                        stored.summary(),
+                        stored.coaches(),
+                        stnCode,
+                        stnName,
+                        platform,
+                        reversal,
+                        train.getCoachUpdatedAt() != null ? train.getCoachUpdatedAt() : stored.updatedAt(),
+                        source
+                );
+            } catch (Exception e) {
+                logger.debug("Could not deserialize stored coachesJson for {}: {}", train.getTrainNumber(), e.getMessage());
+            }
+        }
+        if (train.getCoachPosition() != null && !train.getCoachPosition().isBlank()) {
+            String rake = normalizeExplicitRakeType(train.getRakeType());
+            boolean inferred = false;
+            if (rake == null) {
+                rake = inferRakeType(null, train.getCoachPosition(), List.of(), train.getTrainName(), train.getTrainType());
+                inferred = rake != null;
+            }
+            List<CoachCompositionDto.CoachItemDto> items = buildCoachItemsFromPositionString(train.getCoachPosition(), rake);
+            return new CoachCompositionDto(
+                    train.getTrainNumber(),
+                    train.getTrainName(),
+                    rake,
+                    inferred,
+                    items.size(),
+                    train.getCoachPosition(),
+                    Map.of(),
+                    items,
+                    stnCode,
+                    stnName,
+                    platform,
+                    reversal,
+                    train.getCoachUpdatedAt(),
+                    source
+            );
+        }
+        return null;
+    }
+
+    private CoachCompositionDto buildEmptyCoachFallback(String trainNumber, Train train, String stnCode, String stnName) {
+        String name = train != null ? train.getTrainName() : ("Train " + trainNumber);
+        String type = train != null ? train.getTrainType() : null;
+        String rake = train != null ? normalizeExplicitRakeType(train.getRakeType()) : null;
+        boolean inferred = false;
+        if (rake == null) {
+            rake = inferRakeType(null, train != null ? train.getCoachPosition() : null, List.of(), name, type);
+            inferred = rake != null;
+        }
+        return new CoachCompositionDto(
+                trainNumber,
+                name,
+                rake,
+                inferred,
+                0,
+                train != null ? train.getCoachPosition() : null,
+                Map.of(),
+                List.of(),
+                stnCode,
+                stnName,
+                null,
+                false,
+                train != null ? train.getCoachUpdatedAt() : null,
+                "fallback"
+        );
+    }
+
+    private List<CoachCompositionDto.CoachItemDto> buildCoachItemsFromPositionString(String coachPosition, String rakeType) {
+        if (coachPosition == null || coachPosition.isBlank()) return List.of();
+        String[] parts = coachPosition.split("-");
+        List<CoachCompositionDto.CoachItemDto> items = new ArrayList<>();
+        int pos = 1;
+        for (String rawPart : parts) {
+            String code = rawPart != null ? rawPart.trim().toUpperCase() : "";
+            if (code.isEmpty()) continue;
+            items.add(new CoachCompositionDto.CoachItemDto(
+                    pos++,
+                    code,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    rakeType
+            ));
+        }
+        return items;
+    }
+
+    private String normalizeExplicitRakeType(String raw) {
+        if (raw == null || raw.isBlank()) return null;
+        String up = raw.trim().toUpperCase();
+        if (up.contains("LHB")) return "LHB";
+        if (up.contains("ICF")) return "ICF";
+        if (up.contains("VANDE") || up.contains("TRAINSET") || up.contains("EMU") || up.contains("MEMU") || up.contains("DEMU")) {
+            return up.contains("MEMU") ? "MEMU" : (up.contains("DEMU") ? "DEMU" : "TRAINSET");
+        }
+        return null;
+    }
+
+    private String inferRakeType(
+            String rawRakeType,
+            String coachPosition,
+            List<CoachCompositionDto.CoachItemDto> items,
+            String trainName,
+            String trainType) {
+        String explicit = normalizeExplicitRakeType(rawRakeType);
+        if (explicit != null) return explicit;
+
+        if (items != null) {
+            for (CoachCompositionDto.CoachItemDto item : items) {
+                String compat = normalizeExplicitRakeType(item.rakeCompatibility());
+                if (compat != null) return compat;
+                String build = item.coachBuildType() != null ? item.coachBuildType().trim().toUpperCase() : "";
+                if (build.startsWith("LW") || build.equals("EOG") || build.equals("LSLRD") || build.equals("LPR") || build.equals("LGS")) {
+                    return "LHB";
+                }
+            }
+        }
+
+        if (coachPosition != null && !coachPosition.isBlank()) {
+            String[] tokens = coachPosition.toUpperCase().split("-");
+            boolean hasEogOrLpr = false;
+            boolean has3E = false;
+            boolean hasConventionalSlr = false;
+            for (String tok : tokens) {
+                String t = tok.trim();
+                if (t.isEmpty()) continue;
+                if (t.equals("EOG") || t.equals("LPR") || t.equals("LWLRRM") || t.equals("WLRRM") || t.equals("LSLRD") || t.startsWith("DL")) {
+                    hasEogOrLpr = true;
+                } else if (t.matches("M\\d+") || t.equals("3E")) {
+                    has3E = true;
+                } else if (t.equals("SLR") || t.equals("SLRD")) {
+                    hasConventionalSlr = true;
+                }
+            }
+            if (hasEogOrLpr || has3E) return "LHB";
+            if (hasConventionalSlr) return "ICF";
+        }
+
+        String combined = ((trainName != null ? trainName : "") + " " + (trainType != null ? trainType : "")).toUpperCase();
+        if (combined.contains("VANDE BHARAT")) return "TRAINSET";
+        if (combined.contains("MEMU")) return "MEMU";
+        if (combined.contains("DEMU")) return "DEMU";
+        if (combined.contains("RAJDHANI") || combined.contains("SHATABDI") || combined.contains("DURONTO")
+                || combined.contains("TEJAS") || combined.contains("HUMSAFAR") || combined.contains("GATIMAAN")
+                || combined.contains("AMRIT BHARAT") || combined.contains("ANTYODAYA") || combined.contains("VANDE")) {
+            return "LHB";
+        }
+        return null;
     }
 }
 
