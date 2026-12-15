@@ -901,6 +901,9 @@ public class RailRadarClient {
             Integer duration = firstInteger(item, "duration", "durationMinutes");
 
             List<TrainExceptionDTO.ExceptionDetail> details = new ArrayList<>();
+            List<String> skippedStations = new ArrayList<>();
+            collectSkippedStationsFromNode(item, skippedStations);
+
             JsonNode excArray = item.get("exceptions");
             if (excArray != null && excArray.isArray()) {
                 for (JsonNode exc : excArray) {
@@ -908,6 +911,18 @@ public class RailRadarClient {
                         text(exc, "type"),
                         text(exc, "message")
                     ));
+                    collectSkippedStationsFromNode(exc, skippedStations);
+                    JsonNode multiArr = exc.get("multipleExceptions");
+                    if (multiArr != null && multiArr.isArray()) {
+                        for (JsonNode sub : multiArr) {
+                            String subType = text(sub, "type");
+                            String subMsg = text(sub, "message");
+                            if ((subType != null && !subType.isBlank()) || (subMsg != null && !subMsg.isBlank())) {
+                                details.add(new TrainExceptionDTO.ExceptionDetail(subType, subMsg));
+                            }
+                            collectSkippedStationsFromNode(sub, skippedStations);
+                        }
+                    }
                 }
             }
 
@@ -926,7 +941,7 @@ public class RailRadarClient {
             if (fullText.contains("PARTIAL") || fullText.contains("SHORT TERMINAT") || fullText.contains("SHORT ORIGINAT")
                     || fullText.contains("SHORT-TERMINAT") || fullText.contains("SHORT-ORIGINAT")) {
                 primaryType = "PARTIALLY_CANCELLED";
-            } else if (primaryType == null || primaryType.isBlank()) {
+            } else if (primaryType == null || primaryType.isBlank() || "MULTIPLE".equalsIgnoreCase(primaryType)) {
                 if (fullText.contains("CANCEL")) {
                     primaryType = "CANCELLED";
                 } else if (fullText.contains("DIVERT")) {
@@ -954,10 +969,49 @@ public class RailRadarClient {
                 lastUpdatedAt,
                 runningDays,
                 distance,
-                duration
+                duration,
+                skippedStations.isEmpty() ? null : List.copyOf(skippedStations)
             ));
         }
         return list;
+    }
+
+    private void collectSkippedStationsFromNode(JsonNode node, List<String> sink) {
+        if (node == null || node.isNull()) return;
+        for (String field : new String[]{"skippedStations", "skipped_stations", "skipped", "stationsSkipped", "stations_skipped"}) {
+            JsonNode arr = node.get(field);
+            if (arr == null || arr.isNull()) continue;
+            if (arr.isArray()) {
+                for (JsonNode entry : arr) {
+                    String label = extractSkippedStationLabel(entry);
+                    if (label != null && !sink.contains(label)) {
+                        sink.add(label);
+                    }
+                }
+            } else if (arr.isTextual()) {
+                for (String part : arr.asText().split(",")) {
+                    String trimmed = part.trim();
+                    if (!trimmed.isEmpty() && !sink.contains(trimmed)) {
+                        sink.add(trimmed);
+                    }
+                }
+            }
+        }
+    }
+
+    private String extractSkippedStationLabel(JsonNode entry) {
+        if (entry == null || entry.isNull()) return null;
+        if (entry.isTextual()) {
+            String t = entry.asText().trim();
+            return t.isEmpty() ? null : t;
+        }
+        String name = text(entry, "stationName", "station_name", "name");
+        String code = text(entry, "stationCode", "station_code", "code");
+        if (name != null && !name.isBlank() && code != null && !code.isBlank() && !name.toUpperCase().contains("(" + code.toUpperCase() + ")")) {
+            return name.trim() + " (" + code.trim().toUpperCase() + ")";
+        }
+        if (name != null && !name.isBlank()) return name.trim();
+        return (code != null && !code.isBlank()) ? code.trim().toUpperCase() : null;
     }
 
     public TrainExceptionSummaryDTO getTrainExceptionsSummary() {

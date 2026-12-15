@@ -3,9 +3,13 @@ package com.example.railtracker.service;
 import com.example.railtracker.client.RailRadarClient;
 import com.example.railtracker.dto.TrainExceptionDTO;
 import com.example.railtracker.dto.TrainExceptionSummaryDTO;
+import com.example.railtracker.entity.Station;
+import com.example.railtracker.entity.Train;
+import com.example.railtracker.entity.TrainStation;
 import com.example.railtracker.exception.ApiException;
 import com.example.railtracker.repository.TrainDisruptionRecordRepository;
 import com.example.railtracker.repository.TrainRepository;
+import com.example.railtracker.repository.TrainStationRepository;
 import com.example.railtracker.service.impl.TrainDisruptionServiceImpl;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -18,6 +22,7 @@ import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.TestPropertySource;
 
 import java.time.LocalDate;
+import java.time.LocalTime;
 import java.time.ZoneId;
 import java.util.List;
 import java.util.Optional;
@@ -217,5 +222,49 @@ class TrainDisruptionServiceDbPersistenceTest {
         pool.shutdownNow();
 
         verify(railRadarClient, times(1)).getTrainExceptionsSummary();
+    }
+
+    @Test
+    void testResolvesSkippedHaltsForDivertedSpanUsingLocalTrainStationsZeroApiCalls() {
+        String today = LocalDate.now(ZoneId.of("Asia/Kolkata")).toString();
+
+        Train train = new Train("13240", "Kota - Patna Express", "Express", "EXPRESS", "KOTA", "PNBE", 1100, 1200, "Daily");
+        Station lko = new Station(); lko.setStationCode("LKO"); lko.setStationName("Lucknow Charbagh");
+        Station passStop = new Station(); passStop.setStationCode("PASS1"); passStop.setStationName("Intermediate Cabin");
+        Station sln = new Station(); sln.setStationCode("SLN"); sln.setStationName("Sultanpur");
+        Station jop = new Station(); jop.setStationCode("JOP"); jop.setStationName("Jaunpur City");
+        Station bsb = new Station(); bsb.setStationCode("BSB"); bsb.setStationName("Varanasi");
+
+        List<TrainStation> stops = List.of(
+                new TrainStation(train, lko, 1, LocalTime.of(10, 0), LocalTime.of(10, 10), 1, 1, 10, "STOPPING", true, 100.0),
+                new TrainStation(train, passStop, 2, LocalTime.of(10, 40), LocalTime.of(10, 40), 1, 1, 0, "PASS_THROUGH", false, 140.0),
+                new TrainStation(train, sln, 3, LocalTime.of(12, 0), LocalTime.of(12, 2), 1, 1, 2, "STOPPING", true, 240.0),
+                new TrainStation(train, jop, 4, LocalTime.of(13, 15), LocalTime.of(13, 17), 1, 1, 2, "STOPPING", true, 320.0),
+                new TrainStation(train, bsb, 5, LocalTime.of(14, 30), LocalTime.of(14, 40), 1, 1, 10, "STOPPING", true, 400.0)
+        );
+
+        TrainStationRepository tsRepoMock = mock(TrainStationRepository.class);
+        when(tsRepoMock.findByTrainNumberWithStationsOrderBySequenceNumberAsc("13240")).thenReturn(stops);
+
+        TrainDisruptionServiceImpl svcWithRouteRepo = new TrainDisruptionServiceImpl(
+                railRadarClient, trainRepository, recordRepository, tsRepoMock
+        );
+
+        TrainExceptionDTO divertedEx = new TrainExceptionDTO(
+                "13240", "Kota - Patna Express", "Express", today,
+                "KOTA", "Kota Jn", "PNBE", "Patna Jn",
+                "DIVERTED", "DIVERTED", "Between Lucknow Charbagh (LKO) and Varanasi (BSB) via alternate route",
+                List.of(), today + "T05:00:00Z"
+        );
+        when(railRadarClient.getTrainExceptions(null)).thenReturn(List.of(divertedEx));
+
+        List<TrainExceptionDTO> result = svcWithRouteRepo.getExceptions("DIVERTED", today, true);
+        assertEquals(1, result.size());
+        assertEquals(List.of("Sultanpur (SLN)", "Jaunpur City (JOP)"), result.get(0).skippedStations());
+
+        // Also verify DB persisted skipped_stations_json restores cleanly without calling RailRadar
+        List<TrainExceptionDTO> fromDb = service.getExceptions("DIVERTED", today, false);
+        assertEquals(1, fromDb.size());
+        assertEquals(List.of("Sultanpur (SLN)", "Jaunpur City (JOP)"), fromDb.get(0).skippedStations());
     }
 }

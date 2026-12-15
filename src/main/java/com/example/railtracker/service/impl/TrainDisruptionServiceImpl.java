@@ -5,8 +5,10 @@ import com.example.railtracker.dto.TrainExceptionDTO;
 import com.example.railtracker.dto.TrainExceptionSummaryDTO;
 import com.example.railtracker.entity.Train;
 import com.example.railtracker.entity.TrainDisruptionRecord;
+import com.example.railtracker.entity.TrainStation;
 import com.example.railtracker.repository.TrainDisruptionRecordRepository;
 import com.example.railtracker.repository.TrainRepository;
+import com.example.railtracker.repository.TrainStationRepository;
 import com.example.railtracker.service.TrainDisruptionService;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -23,6 +25,8 @@ import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.util.*;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 @Service
 public class TrainDisruptionServiceImpl implements TrainDisruptionService {
@@ -30,27 +34,42 @@ public class TrainDisruptionServiceImpl implements TrainDisruptionService {
     private static final Logger logger = LoggerFactory.getLogger(TrainDisruptionServiceImpl.class);
     private static final ZoneId IST_ZONE = ZoneId.of("Asia/Kolkata");
     private static final long DB_FRESHNESS_HOURS = 6L;
+    private static final Pattern DIVERSION_SPAN_PATTERN = Pattern.compile(
+            "(?:between|from)\\s*:?\\s*([^(|;]+?(?:\\([A-Z0-9]{1,6}\\))?)\\s+(?:to|-|and)\\s+([^(|;]+?(?:\\([A-Z0-9]{1,6}\\))?)(?:\\s+via|\\s*$|\\.|,|\\]|\\|)",
+            Pattern.CASE_INSENSITIVE
+    );
+    private static final Pattern STATION_CODE_PARENS_PATTERN = Pattern.compile("\\(([A-Z0-9]{1,6})\\)", Pattern.CASE_INSENSITIVE);
 
     private final RailRadarClient railRadarClient;
     private final TrainRepository trainRepository;
     private final TrainDisruptionRecordRepository recordRepository;
+    private final TrainStationRepository trainStationRepository;
     private final ObjectMapper objectMapper;
 
     @Value("${app.railradar.disruption-sync.enabled:true}")
     private boolean disruptionSyncEnabled = true;
 
     public TrainDisruptionServiceImpl(RailRadarClient railRadarClient, TrainRepository trainRepository) {
-        this(railRadarClient, trainRepository, null);
+        this(railRadarClient, trainRepository, null, null);
+    }
+
+    public TrainDisruptionServiceImpl(
+            RailRadarClient railRadarClient,
+            TrainRepository trainRepository,
+            TrainDisruptionRecordRepository recordRepository) {
+        this(railRadarClient, trainRepository, recordRepository, null);
     }
 
     @Autowired
     public TrainDisruptionServiceImpl(
             RailRadarClient railRadarClient,
             TrainRepository trainRepository,
-            @Autowired(required = false) TrainDisruptionRecordRepository recordRepository) {
+            @Autowired(required = false) TrainDisruptionRecordRepository recordRepository,
+            @Autowired(required = false) TrainStationRepository trainStationRepository) {
         this.railRadarClient = railRadarClient;
         this.trainRepository = trainRepository;
         this.recordRepository = recordRepository;
+        this.trainStationRepository = trainStationRepository;
         this.objectMapper = new ObjectMapper();
     }
 
@@ -190,7 +209,8 @@ public class TrainDisruptionServiceImpl implements TrainDisruptionService {
                             dto.lastUpdatedAt(),
                             finalDays,
                             finalDist,
-                            finalDur
+                            finalDur,
+                            resolveDivertedSkippedStations(normNum, dto.primaryType(), dto.status(), dto.message(), dto.exceptions(), dto.skippedStations())
                     ));
                 } else {
                     String days = dto.runningDays() != null && !dto.runningDays().isBlank()
@@ -231,7 +251,8 @@ public class TrainDisruptionServiceImpl implements TrainDisruptionService {
                             dto.lastUpdatedAt(),
                             days,
                             dto.distance(),
-                            dto.duration()
+                            dto.duration(),
+                            resolveDivertedSkippedStations(normNum, dto.primaryType(), dto.status(), dto.message(), dto.exceptions(), dto.skippedStations())
                     ));
                 }
             } catch (Exception e) {
@@ -468,6 +489,11 @@ public class TrainDisruptionServiceImpl implements TrainDisruptionService {
                     } else {
                         rec.setExceptionsJson(null);
                     }
+                    if (dto.skippedStations() != null && !dto.skippedStations().isEmpty()) {
+                        rec.setSkippedStationsJson(objectMapper.writeValueAsString(dto.skippedStations()));
+                    } else {
+                        rec.setSkippedStationsJson(null);
+                    }
                 } catch (Exception ignored) {}
                 toSave.add(rec);
             }
@@ -487,6 +513,15 @@ public class TrainDisruptionServiceImpl implements TrainDisruptionService {
                 details = objectMapper.readValue(rec.getExceptionsJson(), new TypeReference<>() {});
             } catch (Exception ignored) {}
         }
+        List<String> skipped = null;
+        if (rec.getSkippedStationsJson() != null && !rec.getSkippedStationsJson().isBlank()) {
+            try {
+                skipped = objectMapper.readValue(rec.getSkippedStationsJson(), new TypeReference<>() {});
+            } catch (Exception ignored) {}
+        }
+        skipped = resolveDivertedSkippedStations(
+                rec.getTrainNumber(), rec.getPrimaryType(), rec.getStatus(), rec.getMessage(), details, skipped
+        );
         return new TrainExceptionDTO(
                 rec.getTrainNumber(),
                 rec.getTrainName(),
@@ -503,8 +538,114 @@ public class TrainDisruptionServiceImpl implements TrainDisruptionService {
                 rec.getLastUpdatedAt(),
                 rec.getRunningDays(),
                 rec.getDistance(),
-                rec.getDuration()
+                rec.getDuration(),
+                skipped
         );
+    }
+
+    /**
+     * Resolves skipped intermediate commercial halts for diverted trains with 0 extra API calls
+     * using locally stored train_stations sequence when upstream exceptions only provide boundary names.
+     */
+    private List<String> resolveDivertedSkippedStations(
+            String trainNumber,
+            String primaryType,
+            String status,
+            String message,
+            List<TrainExceptionDTO.ExceptionDetail> details,
+            List<String> existingSkipped) {
+        if (existingSkipped != null && !existingSkipped.isEmpty()) {
+            return existingSkipped;
+        }
+        if (trainStationRepository == null || trainNumber == null || trainNumber.isBlank()) {
+            return null;
+        }
+        StringBuilder combined = new StringBuilder();
+        if (primaryType != null) combined.append(primaryType).append(' ');
+        if (status != null) combined.append(status).append(' ');
+        if (message != null) combined.append(message).append(' ');
+        if (details != null) {
+            for (TrainExceptionDTO.ExceptionDetail d : details) {
+                if (d.type() != null) combined.append(d.type()).append(' ');
+                if (d.message() != null) combined.append(d.message()).append(' ');
+            }
+        }
+        String text = combined.toString();
+        if (!text.toUpperCase().contains("DIVERT")) {
+            return null;
+        }
+
+        Matcher spanMatcher = DIVERSION_SPAN_PATTERN.matcher(text);
+        if (!spanMatcher.find()) {
+            return null;
+        }
+        String fromToken = spanMatcher.group(1);
+        String toToken = spanMatcher.group(2);
+
+        List<TrainStation> stops;
+        try {
+            stops = trainStationRepository.findByTrainNumberWithStationsOrderBySequenceNumberAsc(trainNumber.trim());
+        } catch (Exception e) {
+            return null;
+        }
+        if (stops == null || stops.size() < 3) {
+            return null;
+        }
+
+        int fromIdx = findStationStopIndex(stops, fromToken);
+        int toIdx = findStationStopIndex(stops, toToken);
+        if (fromIdx < 0 || toIdx < 0 || fromIdx == toIdx) {
+            return null;
+        }
+
+        int start = Math.min(fromIdx, toIdx);
+        int end = Math.max(fromIdx, toIdx);
+        List<String> skipped = new ArrayList<>();
+        for (int i = start + 1; i < end; i++) {
+            TrainStation ts = stops.get(i);
+            boolean halt = Boolean.TRUE.equals(ts.getIsHalt())
+                    || "STOPPING".equalsIgnoreCase(ts.getStopType())
+                    || (ts.getIsHalt() == null && ts.getStopType() == null && ts.getArrivalTime() != null);
+            if (!halt || ts.getStation() == null) {
+                continue;
+            }
+            String sName = ts.getStation().getStationName();
+            String sCode = ts.getStation().getStationCode();
+            String label = (sName != null && !sName.isBlank())
+                    ? (sCode != null && !sCode.isBlank() ? sName.trim() + " (" + sCode.trim().toUpperCase() + ")" : sName.trim())
+                    : (sCode != null ? sCode.trim().toUpperCase() : null);
+            if (label != null && !skipped.contains(label)) {
+                skipped.add(label);
+            }
+        }
+        return skipped.isEmpty() ? null : List.copyOf(skipped);
+    }
+
+    private int findStationStopIndex(List<TrainStation> stops, String rawToken) {
+        if (rawToken == null || rawToken.isBlank()) return -1;
+        String clean = rawToken.trim();
+        Matcher codeMatcher = STATION_CODE_PARENS_PATTERN.matcher(clean);
+        if (codeMatcher.find()) {
+            String targetCode = codeMatcher.group(1).trim().toUpperCase();
+            for (int i = 0; i < stops.size(); i++) {
+                if (stops.get(i).getStation() != null
+                        && targetCode.equalsIgnoreCase(stops.get(i).getStation().getStationCode())) {
+                    return i;
+                }
+            }
+        }
+        String nameClean = clean.replaceAll("\\([^)]*\\)", "")
+                .replaceAll("(?i)\\b(?:cabin|cabbin|jn|junction|cantt|city)\\b", "")
+                .trim().toLowerCase();
+        if (nameClean.length() < 3) return -1;
+        for (int i = 0; i < stops.size(); i++) {
+            if (stops.get(i).getStation() == null) continue;
+            String sName = stops.get(i).getStation().getStationName();
+            String sCode = stops.get(i).getStation().getStationCode();
+            if (sCode != null && sCode.equalsIgnoreCase(nameClean)) return i;
+            if (sName != null && sName.toLowerCase().contains(nameClean)) return i;
+        }
+        return -1;
     }
 
     private String normalizeDateOrDefault(String rawDate, String defaultDate) {

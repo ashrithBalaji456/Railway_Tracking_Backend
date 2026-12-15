@@ -56,6 +56,9 @@ public class TrainDisruptionRecord {
     @Column(name = "exceptions_json", columnDefinition = "TEXT")
     private String exceptionsJson;
 
+    @Column(name = "skipped_stations_json", columnDefinition = "TEXT")
+    private String skippedStationsJson;
+
     @Column(name = "last_updated_at", length = 80)
     private String lastUpdatedAt;
 
@@ -96,6 +99,8 @@ public class TrainDisruptionRecord {
     public void setMessage(String message) { this.message = message; }
     public String getExceptionsJson() { return exceptionsJson; }
     public void setExceptionsJson(String exceptionsJson) { this.exceptionsJson = exceptionsJson; }
+    public String getSkippedStationsJson() { return skippedStationsJson; }
+    public void setSkippedStationsJson(String skippedStationsJson) { this.skippedStationsJson = skippedStationsJson; }
     public String getLastUpdatedAt() { return lastUpdatedAt; }
     public void setLastUpdatedAt(String lastUpdatedAt) { this.lastUpdatedAt = lastUpdatedAt; }
     public String getRunningDays() { return runningDays; }
