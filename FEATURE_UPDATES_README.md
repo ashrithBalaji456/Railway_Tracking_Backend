@@ -1,0 +1,282 @@
+# 🚆 RailTrack India — Detailed Feature Updates & Product History
+
+> **Complete End-to-End Update Journal (Oct 05, 2026 – Dec 15, 2026)**  
+> This document explains **every new feature, enhancement, and fix** built in **RailTrack India**, written strictly in **plain everyday English** with **detailed Before vs. After explanations** and **real-world passenger examples**.  
+> All dates and times use **12-hour (`AM`/`PM`) IST** clocks.
+
+---
+
+## 📋 Release Eras at a Glance
+
+| Milestone Range | What Changed for Passengers |
+| :--- | :--- |
+| **Dec 13 – Dec 15, 2026** | Cross-board Cancel/Reschedule badges, Auto-shifting Rescheduled slots, Lock-screen Metro Wake Alarm & `0.5x` Sim, 3D LHB/ICF Coach Viewer & Seat Finder, Live Board Dwell/Departed Ledger |
+| **Dec 03 – Dec 11, 2026** | 18-City 854-Stop Metro Guide, Live Metro Companion, Regional Live Radar Map, Offline Satellite GPS Tracking, Partial-Cancellation Detection & 0-API Doze Alarms |
+| **Nov 17 – Nov 18, 2026** | 20 Himachal Heritage Rail Stories in 4K Photography, Seamless Email Deep Links & Story-Aware RailAI |
+| **Nov 10 – Nov 12, 2026** | Physical Station Milestone & Non-Stop Waypoint Alarms, Telemetry Dashboard, 10,768 Trains & 10,794 Stations Directory, 55 km Nearby Bypass Clusters |
+| **Nov 04 – Nov 08, 2026** | Unkillable Android Lock-Screen Alarms, Adaptive Delay Sync, Custom MP3 Ringtones, Dual Snooze, Smart Overnight Back-Off & Multi-City Journey Planner |
+| **Oct 26 – Nov 03, 2026** | Brevo Email Notifications & Gazette, 1-Tap WhatsApp Sharing, Smart PNR & 10-Hr Charting Countdown, Authentic IRCTC Fares & Live Station Board |
+| **Oct 05 – Oct 25, 2026** | App Foundation, Instant Local Search, Recent Search History, RailAI Assistant & Android App Bridge |
+
+---
+
+## 🗓️ Detailed Chronological Updates (Newest First)
+
+---
+
+### 1. Rescheduled Trains Auto-Shift to New Arrival Time on Live Station Board
+**Date & Time:** Dec 15, 2026 • 02:20 PM IST
+
+- **Before the Update:**  
+  Suppose a train was scheduled to pass Mancherial at **1:00 PM**, and Indian Railways announced that the train was **Rescheduled by 2 hours** (so it would actually pass at **3:00 PM**). Because the train had not even started from its origin yet, the live feed often showed `0` minutes delay. As a result, the Live Station Board treated it as a **1:00 PM** train: if you opened the board at **12:30 PM**, it appeared at **1:00 PM** instead of **3:00 PM**, and if you checked the board at **2:00 PM**, the train had already disappeared because the app thought 1:00 PM was in the past.
+- **After the Update:**  
+  Even before live delay telemetry begins updating on the tracks, the board automatically reads the reschedule timing from the disruption notice (whether written as *"Rescheduled by 2 hrs"*, *"Rescheduled by 2 hrs 15 mins"*, *"Rescheduled by 45 mins"*, or *"Rescheduled to 3:00 PM"*). It adds that shift to the scheduled arrival and passage times so the train stays inside the live board window, sorts chronologically at its true new time, and swaps `"Delayed by"` wording for clear **`Rescheduled`** labels.
+- **Real-World Example:**  
+  Train **12791** is scheduled at **1:00 PM** and gets rescheduled by **2 hours** to **3:00 PM**. You open the Live Station Board at **2:00 PM** (`8h` window). Instead of missing the train, you see it sitting right in the **3:00 PM** slot showing **`3:00 PM Rescheduled`**, original `1:00 PM` Scheduled below, a **`Rescheduled by 2 hrs 0 mins`** pill, and a yellow **`RESCHEDULED`** tag.
+
+---
+
+### 2. Cancelled, Partially Cancelled, Diverted & Rescheduled Warnings Across All Train Search Boards
+**Date & Time:** Dec 15, 2026 • 01:55 PM IST
+
+- **Before the Update:**  
+  Detailed cancellation and diversion badges only appeared inside the dedicated Disruptions page or after opening an individual train's tracking screen. If you searched a **Station Live Board**, **Station Scheduled Board**, **Trains Between Stations**, or **Local / MEMU Trains**, a cancelled or diverted train still looked completely normal — labeled `UPCOMING`, `SCHEDULED`, or `NEXT` — putting passengers at risk of turning up at the platform for a train that wasn't running.
+- **After the Update:**  
+  Every train search board now cross-checks the cached daily Indian Railways disruption ledger in one instant batch without making a single extra external API call:
+  - **Station Live & Scheduled Boards:** Replaces misleading `UPCOMING`/`SCHEDULED` pills on cancelled trains with a bright red **`CANCELLED`** badge, adds **`PARTIAL CANCEL`**, **`DIVERTED`**, and **`RESCHEDULED`** pills with short reason text right on the card, and shows a **`Disrupted`** count chip in the board header.
+  - **Trains Between Stations (Direct & 1-Transfer Connecting Routes):** Evaluates both the direct train and **each individual leg** of a connecting route using the travel date you picked (including multi-day trains that left their starting station a day earlier).
+  - **Local / MEMU / DEMU / Passenger Tab:** Displays disruption tags and skips cancelled trains when choosing the highlighted green `NEXT` upcoming train.
+- **Real-World Example:**  
+  You search **Mancherial to Secunderabad** with a transfer at **Kazipet** for today. If the Kazipet MEMU (Leg 1) is cancelled due to track maintenance while Charminar Express (Leg 2) is diverted, Leg 1 shows a red **`CANCELLED`** badge (*"Cancelled for track maintenance"*) and Leg 2 shows a purple **`DIVERTED`** badge right inside the journey card before you even open either train.
+
+---
+
+### 3. Continuous Metro Wake-Up Alarm (Interchanges & Final Stop), `0.5x` Speed & Lock-Screen Demo Mode
+**Date & Time:** Dec 15, 2026 • 01:44 PM IST
+
+- **Before the Update:**  
+  Metro ride tracking only popped subtle banner and status-bar notifications 1 stop before a line change or final station — useful when wide awake, but easy to sleep through on a noisy train. In addition, Demo Simulation only ran at 1 fixed speed, and locking your phone screen paused the demo simulation because screen sleep froze in-app timers.
+- **After the Update:**  
+  - Added a dedicated, full-screen continuous **Wake-Up Alarm** for Metro journeys that wakes the screen, rings loudly on the phone's alarm audio channel, and vibrates at **every line-change interchange** and **your final stop** — completely separate from mainline Express train alarms.
+  - Gives passengers two trigger choices below the header: **`Leave Prev Stop`** (begins ringing as soon as the Metro departs the station prior to your stop — after moving roughly `250 m` away, getting within `650 m` of your stop, or after a `75`-second underground tunnel backup timer if GPS disappears) or **`1 Stop Early`** (rings right when you pull into the previous station).
+  - Added **`0.5x` | `1x` | `2x`** simulation speed toggles and moved Android Demo Simulation into the native background service so even if you **lock your phone screen**, the simulated Metro keeps moving station-to-station and triggers the full-screen alarm over the lock screen.
+- **Real-World Example:**  
+  You board **Hyderabad Metro** at **Miyapur** heading to **Parade Ground** (transferring at **Ameerpet** from Red Line to Blue Line), select **`Leave Prev Stop`** and **`0.5x`** demo speed from home, and lock your phone. Shortly after the simulated train leaves **SR Nagar**, your locked phone wakes up and rings loudly for **Ameerpet Interchange**; you tap **Turn Off Alarm**, lock the phone again, and it rings a second time after leaving **Begumpet** before **Parade Ground Final Stop**.
+
+---
+
+### 4. Permanent 30-Day Per-Station Coach Position, Engine Reversal & Platform Cache
+**Date & Time:** Dec 15, 2026 • 11:55 AM IST
+
+- **Before the Update:**  
+  Base coach order for a train (like Engine → SL1 → SL2 → B1) was cached for 30 days, but when checking coach position specifically at a selected station (to know if the engine reversed direction and which platform the train uses there), the station lookup only lasted 24 hours in temporary cache and re-queried the upstream API on future days.
+- **After the Update:**  
+  Alongside the 30-day base coach formation, the platform number and engine-reversal orientation for each boarding station are also saved permanently in the database for 30 days.
+- **Real-World Example:**  
+  On Monday you open Train **12723** at **Secunderabad** and check Coach Position (`Platform 1`, `Reversed: Yes`). When another user — or you again next week — checks Train **12723** at **Secunderabad**, the app returns the exact platform and coach direction straight from the database with **0 external API calls**.
+
+---
+
+### 5. Real-Time 3D LHB/ICF Coach Viewer, Rake Badges, Seat Finder & Crisp HD Labels
+**Date & Time:** Dec 15, 2026 • 12:53 AM IST – 01:59 AM IST
+
+- **Before the Update:**  
+  Checking a train's coaches showed a basic list or simple flat block diagram with no real sense of whether the coach was red LHB or blue ICF, no interactive cabin walkthrough, no standalone tool to locate your berth without tracking a specific train, and small crowded PC navigation links.
+- **After the Update:**  
+  - **LHB / ICF Badges Everywhere:** Displays **`LHB`** (red pill), **`ICF`** (blue pill), or **`TRAINSET`** (orange pill) right beside train names on Train Details, Station Boards, Trains Between Stations, and Journey Planner whenever known (completely hidden when unknown so cards never show messy `N/A` text).
+  - **Authentic 3D Coach Cabin & Exterior:** Built an interactive 3D night-scene coach supporting real Indian Railways layouts across **`1A`** (24/18 berths, lockable cabins & coupes), **`2A`** (52/46 berths), **`3A`** (72/64 berths), **`3E`** (80/83 berths), **`SL`** (80/72 berths), **`HA`** (hybrid 1A+2A), **`2S`** (108 seats), **`CC` / `EC`** (LHB, ICF & Garib Rath), **Vande Bharat `CC` / `EC`**, and glass-roof **Vistadome `EV`**. Features realistic curved coach roofs, LHB horizontal white stripes, open vestibule doors with handle bars, side-berth partition walls, an **Open Top View** roof button, whole-seat glowing gold highlight frames, and crisp HD seat-number labels that stay hidden when behind cabin walls.
+  - **Standalone Where Is My Seat (`/seat-finder`) & Shortest-Door Walk:** Enter any coach type + LHB/ICF + seat number (even offline), and the 3D camera smoothly glides inside from whichever door (Front Door or Back Door) is closer to your berth and lights up your exact berth/seat.
+  - **Cleaner PC Header & Curved Dropdowns:** Grouped secondary PC header tabs into a **More** dropdown, widened desktop page containers, and added rounded custom dropdown selectors aligned safely for mobile screens.
+- **Real-World Example:**  
+  You hold **Coach `B3`, Seat `15` (Side Lower)** in an LHB **3A** coach. Open **Seat Layout**, select `3A` + `LHB`, enter **`15`**, and click **3D Walk**: the camera smoothly enters through the **Front Door** (closer than the back door), follows a glowing green floor path along the corridor, and highlights the entire **15 SL** mattress inside the bay with clear surrounding **LB / MB / UB / SL / SU** partitions.
+
+---
+
+### 6. Race-Safe Station Search, Multi-Day Active Disruptions & Rake Start-Date Labels
+**Date & Time:** Dec 14, 2026 • 01:50 PM IST
+
+- **Before the Update:**  
+  1. When typing **`MCI`** fast in station search, an older slower network response for **`MC`** could arrive half a second later and overwrite the dropdown, making stations like `MC` jump above **`MCI`** after a brief flicker.  
+  2. When choosing **"Today"** in the Disruptions hub, the count jumped lower or higher compared to specific calendar dates because multi-day trains that departed yesterday/day before and were still disrupted today weren't aligned clearly, confusing users into thinking today's morning departure was cancelled when it was yesterday's rake.
+- **After the Update:**  
+  Slower outdated autocomplete responses are discarded so exact station code matches always stay locked at position #1. The **"Today (All Active Now)"** view now fetches the full active multi-day sync batch consistently, matches summary KPI counts accurately, and adds an explicit **`Started <date>`** badge on every disruption card so users immediately see which physical rake start date is affected.
+- **Real-World Example:**  
+  On Dec 14, selecting **Today** displays a **`Started Dec 13`** pill on a long-distance express that started in New Delhi on Dec 13 and passes Mancherial on Dec 14 — instantly clarifying that the Dec 14 origin departure is not the cancelled rake.
+
+---
+
+### 7. Weekly Newsletter Email Rendering Fixes & Instant Story Loading
+**Date & Time:** Dec 14, 2026 • 11:49 AM IST
+
+- **Before the Update:**  
+  Weekly **Rail Gazette** digest emails looked broken in Gmail/Outlook mobile (malformed cards, mismatched pro tips, missing story images, and redirect URLs pointing to fallback links), and tapping a story link from the email briefly showed a loading error or blank page while waiting for the backend to wake up.
+- **After the Update:**  
+  Emails now use universally compatible inline HTML `<table>` layouts with clean cards, verified travel pro tips, balanced multi-category stories, and live configured Vercel/Render URLs. On the app side, opening any story link immediately renders bundled/cached story chapters and photography before refreshing quietly in the background.
+- **Real-World Example:**  
+  Opening Sunday morning's weekly newsletter in Gmail on Android displays crisp formatted story previews and Pro Tips cards cleanly; tapping **"Read Full Story →"** on *Shimla: The Timeless Queen of the Hills* opens the full illustrated article instantly with zero cold-start wait.
+
+---
+
+### 8. Live Station Board Snapshot Recovery, 20-Minute Departed Window & Non-Stop Halts
+**Date & Time:** Dec 13, 2026 • 05:54 PM IST – 07:13 PM IST
+
+- **Before the Update:**  
+  Live station boards suffered from trains abruptly vanishing the second they arrived or departed, non-stopping trains stopped unusually at a station due to crossing traffic looking confusing, `AT STATION` pills being tiny and hard to spot, and station endpoint names showing duplicated codes like `Kazipet Jn (KZJ) (KZJ)`.
+- **After the Update:**  
+  - Added a rolling **Station Snapshot Ledger** (`150`-minute memory) that remembers trains seen earlier and reconciles disappeared trains cleanly using live telemetry.
+  - Stopping trains holding at a platform stay visible up to **2 hours** (`STOPPING`) or **30 minutes** (`Terminating`) with a bold **`AT STATION • Xm`** elapsed timer right beside **`🟢 STOPS HERE`**.
+  - Unscheduled crossing/signal halts on non-stop trains appear as **`HALTED (NON-STOP)`** (up to 20 minutes).
+  - Trains that actually left stay visible for **20 minutes** with a **`DEPARTED • Xm ago`** red/slate indicator controlled by a toggleable **`Show Departed`** pill, heavily delayed trains are looked back up to **36 hours**, duplicate station code brackets are cleaned up, and cards expand edge-to-edge on mobile.
+- **Real-World Example:**  
+  User 1 opens **MCI Live Station Board** at **1:50 PM** while Dakshin Express arrives at **1:52 PM** and departs at **1:54 PM**. When User 2 opens MCI at **2:05 PM**, Dakshin Express doesn't vanish — it remains visible under **`Show Departed`** labeled **`DEPARTED • 11m ago`** with its **1:52 PM** Actual Arrival and **1:54 PM** Actual Departure times.
+
+---
+
+### 9. One-Tap Station Google Maps Redirects, Updated Hub Categories & Clean Local Layout
+**Date & Time:** Dec 11, 2026 • 11:11 PM IST
+
+- **Before the Update:**  
+  When nearby hub stations (e.g. a train leaving from Ramagundam instead of Ravindrakhani) appeared in search results, users had to switch apps manually and type the station name into Google Maps to check driving time. Local tab controls were also bulky on small phones.
+- **After the Update:**  
+  Added compact **`Maps`** buttons directly beside nearby stations and inside the nearby panel that launch Google Maps directions to that railway station's exact GPS pin, synced updated official Indian Railways `NSG` hub categories on server boot so major junctions always rank ahead of small halts, and streamlined the Local/MEMU tab into a tidy 3-bar interface.
+- **Real-World Example:**  
+  Searching **Secunderabad to Lingampalli** when a direct train leaves from **Kacheguda (`KCG`)** lets you tap the blue **`Nearby • Maps`** chip on the card to immediately open turn-by-turn Google Maps directions to Kacheguda Railway Station.
+
+---
+
+### 10. Dedicated Live Metro Tracking View (`/metro/track`) & Closed-App Android Service
+**Date & Time:** Dec 08, 2026 • 11:20 AM IST
+
+- **Before the Update:**  
+  Checking Metro routes only offered an inline tracker widget inside the Metro Guide tab; if you turned off your phone screen or switched to another app while riding, no background alerts fired.
+- **After the Update:**  
+  Added a full-screen dedicated **Live Metro Tracker** page featuring:
+  - Compact top **`Current Station ➔ Next Station`** cards with get-down/transfer cues.
+  - A smooth-gliding directional arrow on the compact top mini-map and vertical colored Metro line timeline.
+  - Nearby **Indian Railway stations** (clickable straight to their railway board) and **Bus Stops** listed beside every Metro stop.
+  - A background Android Metro service that keeps watching your route via phone GPS and posts clear plain-English status-bar alerts when the screen is off or the app is swiped closed.
+- **Real-World Example:**  
+  Boarding **Delhi Metro Yellow Line** from **New Delhi** towards **Hauz Khas** displays nearby **New Delhi (`NDLS`) IR Station** and city bus stops beside stops, and even after locking your phone, pops a heads-up notification 1 stop before Hauz Khas telling you which platform/corridor to walk to next.
+
+---
+
+### 11. Zero-API Background GPS Alarms, Phantom Alarm Elimination, "You're Awake" Notification & Lock-Screen Dismissal
+**Date & Time:** Dec 08, 2026 • 12:14 PM IST – 12:42 PM IST
+
+- **Before the Update:**  
+  Inside-train GPS mode saved battery only while the screen remained on; background wakeups still checked online APIs. In rare cases, rebooting a phone or stopping a leftover alarm could briefly flash a blank ringing alert, and dismissing an alarm while the phone was locked left the app open over your home screen instead of returning to the lock screen.
+- **After the Update:**  
+  - **0-API Background Satellite GPS Alarms:** When onboard GPS mode is enabled on a train, Android background wakeups compute train progression and ETA straight from satellite GPS distance markers with **0 internet or RailRadar API calls**.
+  - **True Halt Duration & Clean 12h Times:** Keeps original station arrival times while trains sit stopped (so a 5-minute unscheduled halt doesn't reset to 1 minute) and ensures clean `AM`/`PM` formatting without duplicate suffixes.
+  - **Phantom Blank-Alarm Prevention & Awake Confirmation:** Drops any unidentifiable background triggers cleanly, clears all alarm state on stop, posts an instant **`✅ You're Awake • Alarm Stopped`** confirmation notification, and calls lock-screen dismissal so Android returns straight back to your lock screen once you tap Stop or Snooze while locked.
+- **Real-World Example:**  
+  Your phone rings at **2:40 AM** on your locked screen 10 minutes before **Kazipet**. Without unlocking your phone with a PIN/fingerprint, you tap **`I AM AWAKE • STOP ALARM`**: the siren stops immediately, a `"You're Awake • Alarm Stopped for Kazipet"` notification confirms it, and the phone goes right back to the locked screen cleanly.
+
+---
+
+### 12. Partial Cancellation Splits, Past-Date Disruption History & True Operational Telemetry
+**Date & Time:** Dec 04, 2026 • 11:24 AM IST – Dec 05, 2026 • 01:56 AM IST
+
+- **Before the Update:**  
+  Short-terminated and short-originated trains were lumped into generic cancellation counts without clearly separating which stations remained running vs. cancelled. On Delay Analysis cards, missing upstream data sometimes showed generic `85% / Grade A` placeholders, and unstarted trains occasionally leaked static route speed numbers.
+- **After the Update:**  
+  - Dedicated **`PARTIALLY CANCELLED`** KPI tiles, filter chips, and clear station-range boundaries showing exactly where a train starts/terminates on partial runs, archived in PostgreSQL by calendar date for fast historical lookups without extra API calls.
+  - Removed synthetic fallback delay scores (displaying **`N/A`** honestly when data isn't reported), capped erratic GPS speed spikes cleanly, prevented unstarted trains from showing cruising speed, and added a dedicated full station-by-station delay breakdown page.
+- **Real-World Example:**  
+  If Train **17034** normally runs **Balharshah to Bhadrachalam** but is short-terminated at **Kazipet**, the Disruptions Hub files it under **`Partially Cancelled`**, highlights the active running stations cleanly, and clearly marks stations past Kazipet as cancelled.
+
+---
+
+### 13. Doze-Exempt Overnight Alarm Cadence, Battery Exemption Onboarding & N+1 Performance Boost
+**Date & Time:** Dec 04, 2026 • 01:39 AM IST – Dec 04, 2026 • 04:18 PM IST
+
+- **Before the Update:**  
+  Modern Android Doze power-saving could silently defer background train-delay sync checks overnight by 9+ minutes, 15-second network timeouts could fail while free cloud servers woke up from sleep, and loading train routes & station boards triggered dozens of sequential per-station database queries (slowing page loads).
+- **After the Update:**  
+  - Switched background delay checks onto high-priority **AlarmClock** scheduling (Doze-exempt) with a realistic multi-tier distance/time ladder (`60m` far out → `20m` → `10m` → `5m` → `3m` → `2m` → `1m` → `45s` → `30s` final approach) aligned with backend cache windows so a full 12-hour trip uses minimal API quota while still catching every delay shift.
+  - Extended server wakeup timeout tolerance to **45 seconds**, added **Battery Optimization Exemption** onboarding checks in the Alarm modal, added Day 1 / Day 2 / Day 3 timeline dividers + a smooth draggable **Live Telemetry Bottom Sheet**, and eliminated N+1 database query waterfalls using single-batch station and route lookups.
+- **Real-World Example:**  
+  You arm a **4:30 AM** alarm before going to sleep at **10:00 PM**. Every adaptive check wakes reliably despite Doze mode, survives a 35-second cloud backend cold start cleanly, catches a **1-hour** overnight delay at **1:00 AM**, and pushes your alarm smoothly to **5:30 AM**.
+
+---
+
+### 14. Daily Catalog Sync, Regional Live Radar Map, Route Mini-Map, Local Trains & 854-Stop Metro Guide
+**Date & Time:** Dec 03, 2026 • 02:02 PM IST – 07:57 PM IST
+
+- **Before the Update:**  
+  Brand-new `0xxxx` holiday special trains missing from the original database couldn't be found via local search, the map screen could only follow a single searched train, train details lacked an embedded mini-map and offline GPS mode, and users had no dedicated Local/MEMU or Metro route planner.
+- **After the Update:**  
+  - Added an automatic **24-hour catalog sync** updating all **10,768+ trains** daily and saving newly discovered special trains on the fly.
+  - Launched the **Zoom-Aware Regional Live Radar** (plotting active hubs and directional moving train arrows across whichever region you pan over, capped at 1 API call per hub every 5 minutes), the **Animated Bottom Navigation Dock**, the **Explore Hub**, and an in-page **Route Mini-Map** with the **"Are you inside the train?"** offline GPS toggle and non-running day warnings.
+  - Added **All-India Local / MEMU / DEMU / Passenger** boards across **10,794 stations** with auto-scroll to the next upcoming departure, plus an **18-city, 854-stop Metro & RRTS Guide & Route Planner** showing **`Fewest Exchanges & Fastest`**, **`Fastest Route`**, and **`Alternate Route`** options with platform transfer tips.
+- **Real-World Example:**  
+  Pan the Live Radar map over **Kazipet / Secunderabad / Vijayawada** and tap **"Find My Area"** — the radar locks onto the nearest major junction hub and plots moving green/cyan/amber train arrows heading along every corridor around you in real time.
+
+---
+
+### 15. 20 Himachal & Indian Railways 4K Heritage Stories + Story-Aware RailAI
+**Date & Time:** Nov 17, 2026 • 11:57 AM IST – Nov 18, 2026 • 12:31 PM IST
+
+- **Before the Update:**  
+  The Stories hub had basic articles without dedicated 4K photography, and RailAI couldn't tell which story or heritage train you were reading about when opened from a story page.
+- **After the Update:**  
+  Expanded to **20 encyclopedic Indian Railways & Himachal stories** powered by **120+ progressive 4K photos**, uncropped edge-to-edge full-bleed cards, fast thumbnails, smooth 3D card transitions, and story-aware **RailAI** prompts pre-loaded with the story's primary route and booking tips.
+- **Real-World Example:**  
+  Reading the **Kalka–Shimla Toy Train** story and tapping **"Ask RailAI"** automatically asks with Himalayan Queen (`52455`) and Vistadome coach context attached, replying immediately with Kalka transfer timings and booking rules.
+
+---
+
+### 16. Physical Station Milestone Alarms, Operational Telemetry Card & 55 km Nearby Cluster Routing
+**Date & Time:** Nov 10, 2026 • 02:54 PM IST – Nov 12, 2026 • 11:50 PM IST
+
+- **Before the Update:**  
+  Wake-up alarms only used arrival time countdowns (which wouldn't work on intermediate non-stopping stations where you simply want a heads-up), and **Trains Between Stations** only searched exact station codes — returning empty results if fast expresses skipped a suburb station (`RVKH` or `LPI`) and stopped 10 km away at `MCI` or `SC`.
+- **After the Update:**  
+  - Built **Physical Station Milestone Alarms** triggering by real kilometer progress & station sequence for **2-stations-before stops** and **non-stopping passing waypoints**, plus an **Operational Telemetry Card** (`Runs On`, average/max speeds, halt count, and 1-tap return train toggle).
+  - Upgraded the catalog to **10,768 trains & 10,794 stations** with full alphabetical & number search, nationwide **55 km Nearby Bypass & Satellite Terminal Clusters** (including Hyderabad's 4th terminal Charlapalli `CHZ`, Mumbai Dadar `DR`, and state-wide bypass hubs), and smart filters that remove silly backtracking transfers while keeping genuine connecting hubs.
+- **Real-World Example:**  
+  Searching **Ravindrakhani (`RVKH`) → Secunderabad (`SC`)** with **Search Nearby** automatically discovers expresses departing nearby **Mancherial (`MCI`)** and **Ramagundam (`RDM`)**, clearly marked with a purple **`Nearby`** badge so you don't miss fast trains just 15 km away.
+
+---
+
+### 17. Unkillable Android Lock-Screen Alarms, Adaptive Delay Sync, Custom Ringtones & Multi-City Planner
+**Date & Time:** Nov 04, 2026 • 12:18 AM IST – Nov 08, 2026 • 02:06 AM IST
+
+- **Before the Update:**  
+  Alarms depended on web audio inside the open app (which Android killed quickly once the phone locked), had no delay-aware rescheduling after arming, had no snooze or custom MP3 ringtone support, and lacked a dedicated Multi-City / Connecting Itinerary planner.
+- **After the Update:**  
+  - Engineered an unkillable native Android **Alarm Foreground Service + Adaptive Background Sync** using exact `AlarmClock` triggers, dual wake-locks, chunked custom MP3 audio looping, **Multi-Alarm support** across multiple stations/trains, **Smart Origin Sleep Back-Off**, **Dual Snooze** (`5-min clock` vs `5-min arrival buffer`), **`Awake`/`Snooze` confirmation emails**, **`1h`/`1.5h`/`2h` lead-time presets**, a **2-minute Lock-Screen Test Timer**, and an **Animated Welcome Guide**.
+  - Launched **Dedicated Trains Between Stations** (with **12h AM/PM** clock formatting and Popular Corridors), **1-Transfer Junction Corridor Solver** (e.g. connecting `MCI → BZA → CGL`), and **Multi-City Journey Planner**.
+- **Real-World Example:**  
+  You arm a **30-minute** alarm with your custom MP3 ringtone before a **12:40 AM** arrival at Kazipet and lock your phone. When the train gets delayed by 45 minutes overnight, the adaptive background engine shifts your alarm to **1:25 AM** automatically, wakes the dark locked screen loudly, and plays your uploaded ringtone continuously until you tap **Stop** or **Snooze**.
+
+---
+
+### 18. Automated Brevo Emails, 1-Tap WhatsApp Sharing, Smart PNR & Exact IRCTC/UTS Fares
+**Date & Time:** Oct 26, 2026 • 12:57 PM IST – Nov 03, 2026 • 11:56 PM IST
+
+- **Before the Update:**  
+  There were no live badges on station boards, no multi-rake isolation (yesterday's vs today's trains mixed on daily expresses), rough non-IRCTC fare guesses, no PNR confirmation predictor or charting countdown, no email or WhatsApp sharing tools, and no Indian Railways heritage stories.
+- **After the Update:**  
+  - **Multi-Rake Tracking & Live Station Boards:** Added live `AT STATION` / `DEPARTED` / `UPCOMING` indicators, separated yesterday's vs today's physical rakes cleanly by origin start date, and accelerated station boards with multi-layer caching.
+  - **Official IRCTC & UTS Fare Engine:** Calibrated exact telescopic distance slabs and minimum chargeable rules across `1A`, `2A`, `3A`, `3E`, `SL`, `CC`, `EC`, `2S`, `EV`, General Unreserved (`GN`), Amrit Bharat, Toy Trains, and `1.3x` Special Fares.
+  - **Smart PNR, 10-Hour Charting Clock & Food Guide:** Added PNR confirmation prediction, official 10-hour Indian Railways charting readiness countdowns, and a 8,500+ station delicacies & amenities directory.
+  - **Full Notification Suite:** Added **1-Tap WhatsApp Sharing**, an **Alerts & Preferences Center**, **Password OTP Reset**, **Sign-Up Welcome Emails**, **Travel Day Morning Reminders**, **Email Station Board Snapshots**, **Email Itineraries (with Google Calendar button)**, **Wake-Up Backup Emails**, **Disruption Safety Alerts**, **Food-on-Track Emails**, and the weekly **Rail Gazette Newsletter**.
+- **Real-World Example:**  
+  Checking fare for **710 km Sleeper (`SL`)** now computes the exact IRCTC **₹435** tariff breakdown cleanly instead of rough estimates, and tapping **WhatsApp** on any station live board generates a clean readable train status message ready to send to family in one tap.
+
+---
+
+### 19. Initial Platform Launch, Local Search, Search History & RailAI Assistant
+**Date & Time:** Oct 05, 2026 • 10:03 PM IST – Oct 25, 2026 • 07:11 PM IST
+
+- **Before the Update:**  
+  Initial project setup with raw empty search inputs and no saved search memory, no AI chat assistant, and no mobile Android wrapper.
+- **After the Update:**  
+  Launched the core **RailTrack India** web & Android Capacitor platform — pre-populated **8,184+ Indian Railway trains** for instant offline-capable autocomplete and smart 5-digit number suggestions, added **Recent Search Chips & History Filter Page**, integrated **RailAI** conversational intelligence (using live backend train/station/fare tools rather than guessing), configured Render cloud & Vercel deployments, and aligned mobile touch layouts.
+- **Real-World Example:**  
+  Typing `"127"` on Home instantly suggests matching trains (`12723`, `12724`, `12759`, `12760`) without waiting on slow upstream calls, remembers your recent searches as quick 1-tap chips below the bar, and lets you ask **RailAI** *"Is 12724 running late today and what is the 3A fare?"* for a real-data reply.
+
+---
+
+> **Last Updated:** Dec 15, 2026 • 02:28 PM IST
