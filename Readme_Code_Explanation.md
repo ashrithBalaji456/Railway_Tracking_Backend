@@ -131,6 +131,7 @@ This document is engineered for software engineers, systems architects, students
 29. [LHB/ICF/Trainset Coach Composition APIs & 30-Day PostgreSQL Persistence (`Train`, `TrainServiceImpl`)](#29-lhbicftrainset-coach-composition-apis--30-day-postgresql-persistence-train-trainserviceimpl)
 30. [Zero-API Batch Disruption Enrichment & Reschedule Time Shifting (`DisruptionLookupHelper`, `StationServiceImpl`, `JourneyServiceImpl`, `SuburbanTrainService`)](#30-zero-api-batch-disruption-enrichment--reschedule-time-shifting-disruptionlookuphelper-stationserviceimpl-journeyserviceimpl-suburbantrainservice)
 31. [Single-Flight Request Deduplication & Restart-Safe 24h Catalog Sync (`CacheConfig`, `TrainDisruptionServiceImpl`, `AppSyncState`)](#31-single-flight-request-deduplication--restart-safe-24h-catalog-sync-cacheconfig-traindisruptionserviceimpl-appsyncstate)
+32. [Zero-API Diverted Skipped-Station Resolution & Generic Off-Route Cabin Snapping (`RailRadarClient`, `TrainDisruptionServiceImpl`, `StationServiceImpl`)](#32-zero-api-diverted-skipped-station-resolution--generic-off-route-cabin-snapping-railradarclient-traindisruptionserviceimpl-stationserviceimpl)
 
 ## 1. High-Level Architecture & Request Flow
 
@@ -3585,6 +3586,20 @@ Because RailRadar's public API has no pan-India bounding-box live stream, `Radar
 - **Striped Key Single-Flight Locking (`CacheConfig.ResilientTtlCache` + `@Cacheable(sync = true)`):** Added 64-way `stripeLocks` inside `ResilientTtlCache.get(Object key, Callable<T> valueLoader)` and enabled `sync = true` across `train:live` (`TrainServiceImpl`) and `train:exceptions` / `train:exceptions:summary` (`TrainDisruptionServiceImpl`) so concurrent background wakeups or simultaneous clients hitting an expired cache coalesce into **1** upstream RailRadar request instead of firing duplicates 1 second apart.
 - **Restart-Safe 24h Catalog Sync Marker (`AppSyncState`, `AppSyncStateRepository`, `TrainCatalogSyncService`):** Persists `TRAIN_CATALOG` completion metadata (`lastSyncedAt`, status, feed counts) into PostgreSQL table `app_sync_state`. On Render restarts/redeploys within the configured `24h` interval (`app.railradar.catalog-sync.interval-ms:86400000`) when `trains` is non-empty, `scheduledCatalogSync()` logs `SKIPPED_FRESH_DB` and consumes **0** RailRadar `/v1/lookup/trains/compressed` calls.
 - Verified by `QuotaCachingOptimizationTest`, `TrainDisruptionServiceDbPersistenceTest`, and `TrainCatalogSyncAndSearchTest`.
+
+---
+
+## 32. Zero-API Diverted Skipped-Station Resolution & Generic Off-Route Cabin Snapping (`RailRadarClient`, `TrainDisruptionServiceImpl`, `StationServiceImpl`)
+
+- **Upstream Skipped-Stop Extraction & Storage (`RailRadarClient.java`, `TrainExceptionDTO.java`, `TrainDisruptionRecord.java`):**
+  - Updated `mapTrainExceptionsResponse` (`collectSkippedStationsFromNode`, `extractSkippedStationLabel`) to parse `skippedStations` / `skipped_stations` / `skipped` / `stationsSkipped` plus nested `exceptions[].multipleExceptions` from `/trains/exceptions` responses and store them in `train_disruption_records.skipped_stations_json`.
+- **PostgreSQL Span Fallback & Generic Off-Route Cabin Snap (`TrainDisruptionServiceImpl.java`):**
+  - Added `resolveDivertedSkippedStations(...)` to parse `"between|from X to|-|and Y"` from `DIVERTED` notices and resolve bypassed commercial halts strictly inside `(fromIdx, toIdx)` from `TrainStationRepository` with **`0` extra RailRadar calls**.
+  - When one diversion endpoint matches a scheduled route stop and the other endpoint is an off-route block cabin / bypass junction (not present on the train's timetable), `snapOffRouteCabinToNearestHalt(...)` resolves the cabin's coordinates via `StationRepository` (`resolveTokenCoordinatesFromDb`) and snaps it to the closest stopping halt on the valid side within **`MAX_CABIN_SNAP_KM = 100.0` km** via Haversine distance.
+- **Station Coordinate Negative-Cache (`StationServiceImpl.java`):**
+  - Added a 24-hour `missingStationLookupCooldownMs` `ConcurrentHashMap` in `getStationDetails(stationCode)` so repeated lookups for unmapped tiny block cabins never re-query RailRadar `/lookup/stations` within 24 hours.
+- Verified by `TrainDisruptionServiceDbPersistenceTest` (`6/6` passing, including `testResolvesSkippedHaltsForDivertedSpanUsingLocalTrainStationsZeroApiCalls` and `testResolvesSkippedHaltsForOffRouteCabinUsingCoordinateJunctionSnap`).
+
 
 
 

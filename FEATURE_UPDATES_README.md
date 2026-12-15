@@ -10,7 +10,7 @@
 
 | Milestone Range | What Changed for Passengers |
 | :--- | :--- |
-| **Dec 13 – Dec 15, 2026** | Full-Screen Mobile Modals & Edge-to-Edge UI, Unified Back Gesture & Live Board Back-Return (0 Extra APIs), Strict `Xh Ym` Delay/Duration Formatting & Non-Green Delay Colors, Permission-free Metro Sim & Android 15/16 service hardening, Cross-board Cancel/Reschedule badges, Auto-shifting Rescheduled slots, Lock-screen Metro Wake Alarm & `0.5x` Sim, 3D LHB/ICF Coach Viewer & Seat Finder |
+| **Dec 13 – Dec 15, 2026** | Diverted Skipped Stops & Off-Route Cabin Snapping, Smart Diversion Train-Icon Pin & Timeline Progression, Full-Screen Mobile Modals & Edge-to-Edge UI, Unified Back Gesture & Live Board Back-Return (0 Extra APIs), Strict `Xh Ym` Delay/Duration Formatting & Non-Green Delay Colors, Permission-free Metro Sim & Android 15/16 service hardening, Cross-board Cancel/Reschedule badges, Auto-shifting Rescheduled slots, Lock-screen Metro Wake Alarm & `0.5x` Sim, 3D LHB/ICF Coach Viewer & Seat Finder |
 | **Dec 03 – Dec 11, 2026** | 18-City 854-Stop Metro Guide, Live Metro Companion, Regional Live Radar Map, Offline Satellite GPS Tracking, Partial-Cancellation Detection & 0-API Doze Alarms |
 | **Nov 17 – Nov 18, 2026** | 20 Himachal Heritage Rail Stories in 4K Photography, Seamless Email Deep Links & Story-Aware RailAI |
 | **Nov 10 – Nov 12, 2026** | Physical Station Milestone & Non-Stop Waypoint Alarms, Telemetry Dashboard, 10,768 Trains & 10,794 Stations Directory, 55 km Nearby Bypass Clusters |
@@ -21,6 +21,22 @@
 ---
 
 ## 🗓️ Detailed Chronological Updates (Newest First)
+
+---
+
+### 0a. Diverted-Route Skipped Stops, Generic Cabin Snapping & Smart Live Diversion Tracking
+**Date & Time:** Dec 15, 2026 • 11:50 PM IST
+
+- **Before the Update:**
+  1. On **Disruptions & Alerts**, diverted cards parsed `between A to/- B` (missing railway notices worded with **`and`**, like *"Between Melpakkam (MLPM) and Gudur Jn (GDR)"*) and did not display a **`Skipped:`** station list below diverted advisories.
+  2. In **Train Details**, diverted routes did not automatically strike through scheduled main halts and non-stopping intermediate stations strictly inside the diverted span unless RailRadar `/live` explicitly flagged every single stop. Worse, if Indian Railways named an off-route operating cabin (e.g., `Melpakkam Cabin (MLPM)`) absent from that train's regular timetable, the diverted boundary matcher failed to match and left bypassed stops looking normal.
+  3. On live diverted runs (e.g., after the train had already crossed the diversion and rejoined the mainline near Samalkot), earlier live-status logic could trap the train icon on the first departed diverted station (`Arakkonam Jn`) or diversion entry (`Katpadi`), leave intermediate diverted stops (`Korukkupet`, `Gummidipundi`, `Sullurupeta`) marked `UPCOMING`, repeat the entry station's `km` on diverted stops, and trigger food-stall pills on diverted pass-through stations.
+- **After the Update:**
+  - **Zero-API Skipped Stops & Off-Route Cabin Snapping (`RailRadarClient`, `TrainDisruptionServiceImpl`, `StationServiceImpl`, `DisruptionsPage`, `TrainDetails`):** Extracts upstream `skippedStations` (and `multipleExceptions`) on `/trains/exceptions` and resolves intermediate halts from PostgreSQL `train_stations` with `0` extra RailRadar calls. Whenever one diversion boundary is an off-route railway cabin/bypass anywhere in India (using the 126+ seeded cabins in `stations` or a 24h negative-cached one-time coordinate lookup), both Backend and Frontend generically snap it to the nearest on-route main junction within `≤ 100 km` on the valid side of the known boundary.
+  - **Main & Intermediate Stop Strike-Through + Clean Diverted Route View:** Both regular halts and non-stopping intermediate pass-through stations inside `(fromIdx, toIdx)` are struck through and badged **`Skipped (Diverted)`**; `Show Diverted Route` adds a concise **`Bypassed Route`** summary bar, collapses minor diverted pass-through stops cleanly, removes fake copied distances and food badges on diverted stops, and fixes duplicate `Skipped` pills.
+  - **Accurate Live Icon Pin & Post-Diversion Release:** While the train is actively inside a diverted corridor without live diverted-stop progress, the train icon pins cleanly at the entry junction until the rejoin station (`toIdx`) is reached; if live diverted stops are reported, it advances to the **latest** active diverted station; and once the rejoin station or downstream stops (`reachedToOrBeyond`) are reached, the pin releases immediately to the train's live location (`bottomSheetTelemetry` skips bypassed stops too) while marking all earlier rendered stops (`itemIdx < bubbleTimelineIdx`) as **`DEPARTED`**.
+- **Real-World Example:**
+  On Train **22503 (Dibrugarh Vivek SF Express)** diverted between **Melpakkam (`MLPM`)** and **Gudur Jn (`GDR`)**, `MLPM` resolves generically to the nearest upstream junction (**Katpadi `KPD`**), all bypassed halts and intermediate stops through **Pakala / Tirupati / Renigunta** strike through as `Skipped (Diverted)`, the live diverted view tracks cleanly via **Arakkonam → Perambur → Vyasarpadi → Tiruvottiyur**, and once past Gudur near **Samalkot (`9 km to Samalkot Jn`)**, the icon sits accurately at **Dwarapudi** while passed diverted stops show `DEPARTED`.
 
 ---
 
