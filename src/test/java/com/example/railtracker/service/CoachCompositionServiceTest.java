@@ -92,7 +92,7 @@ class CoachCompositionServiceTest {
     }
 
     @Test
-    void getTrainCoachesAtStationPreservesReversalAndFallsBackCleanly() {
+    void getTrainCoachesAtStationPreservesReversalAndCachesInDbFor30Days() {
         TrainRepository trainRepo = mock(TrainRepository.class);
         StationRepository stationRepo = mock(StationRepository.class);
         TrainStationRepository tsRepo = mock(TrainStationRepository.class);
@@ -104,17 +104,58 @@ class CoachCompositionServiceTest {
         when(trainRepo.save(any(Train.class))).thenAnswer(inv -> inv.getArgument(0));
 
         CoachCompositionDto atKzj = new CoachCompositionDto(
-                "12721", "Dakshin SF Express", "LHB", false, 3, "ENG-EOG-B1",
-                Map.of(), List.of(new CoachCompositionDto.CoachItemDto(1, "ENG", "LOCO", "Loco", "loco", null, 0, false, null)),
+                "12721", "Dakshin SF Express", "LHB", false, 3, "B1-EOG-ENG",
+                Map.of(), List.of(new CoachCompositionDto.CoachItemDto(1, "B1", "3A", "AC 3 Tier", "ac3", null, 72, true, "LHB")),
                 "KZJ", "Kazipet Jn", "2", true, Instant.now(), "railradar"
         );
         when(provider.getTrainCoachesAtStation("12721", "KZJ")).thenReturn(atKzj);
 
-        CoachCompositionDto res = service.getTrainCoachesAtStation("12721", "KZJ", false);
-        assertNotNull(res);
-        assertEquals(Boolean.TRUE, res.reversal());
-        assertEquals("2", res.platform());
-        assertEquals("LHB", res.rakeType());
+        // 1. First call fetches from RailRadar once and persists station snapshot + reversal to DB
+        CoachCompositionDto first = service.getTrainCoachesAtStation("12721", "KZJ", false);
+        assertNotNull(first);
+        assertEquals(Boolean.TRUE, first.reversal());
+        assertEquals("2", first.platform());
+        assertEquals("LHB", first.rakeType());
+        assertNotNull(train.getStationCoachesJson());
+        // Reversed station sequence must NOT overwrite origin coachPosition
+        assertNull(train.getCoachPosition());
+        verify(provider, times(1)).getTrainCoachesAtStation("12721", "KZJ");
+
+        // 2. Subsequent calls (within 30 days, even without Redis cache) serve from DB with 0 API calls
+        CoachCompositionDto second = service.getTrainCoachesAtStation("12721", "kzj", false);
+        assertNotNull(second);
+        assertEquals("database-station", second.source());
+        assertEquals(Boolean.TRUE, second.reversal());
+        assertEquals("2", second.platform());
+        assertEquals("Kazipet Jn", second.stationName());
+        assertEquals("LHB", second.rakeType());
+        verify(provider, times(1)).getTrainCoachesAtStation("12721", "KZJ");
+
+        // 3. Different station on same train fetches once and caches separately
+        CoachCompositionDto atSc = new CoachCompositionDto(
+                "12721", "Dakshin SF Express", "LHB", false, 3, "ENG-EOG-B1",
+                Map.of(), List.of(new CoachCompositionDto.CoachItemDto(1, "ENG", "LOCO", "Loco", "loco", null, 0, false, null)),
+                "SC", "Secunderabad Jn", "1", false, Instant.now(), "railradar"
+        );
+        when(provider.getTrainCoachesAtStation("12721", "SC")).thenReturn(atSc);
+
+        CoachCompositionDto scFirst = service.getTrainCoachesAtStation("12721", "SC", false);
+        assertEquals(Boolean.FALSE, scFirst.reversal());
+        assertEquals("1", scFirst.platform());
+        CoachCompositionDto scSecond = service.getTrainCoachesAtStation("12721", "SC", false);
+        assertEquals("database-station", scSecond.source());
+        verify(provider, times(1)).getTrainCoachesAtStation("12721", "SC");
+
+        // 4. forceRefresh=true bypasses 30-day DB cache
+        CoachCompositionDto forced = service.getTrainCoachesAtStation("12721", "KZJ", true);
+        assertEquals("railradar", forced.source());
+        verify(provider, times(2)).getTrainCoachesAtStation("12721", "KZJ");
+
+        // 5. Stale station snapshot (>30 days old) refreshes automatically
+        train.setStationCoachesJson(train.getStationCoachesJson().replaceAll("\"updatedAt\":[^,}]+", "\"updatedAt\":" + (Instant.now().minus(35, ChronoUnit.DAYS).getEpochSecond())));
+        CoachCompositionDto expired = service.getTrainCoachesAtStation("12721", "KZJ", false);
+        assertEquals("railradar", expired.source());
+        verify(provider, times(3)).getTrainCoachesAtStation("12721", "KZJ");
     }
 
     @Test

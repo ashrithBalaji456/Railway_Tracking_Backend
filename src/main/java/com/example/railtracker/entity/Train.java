@@ -45,6 +45,9 @@ public class Train {
     @Column(columnDefinition = "TEXT")
     private String coachesJson;
 
+    @Column(columnDefinition = "TEXT")
+    private String stationCoachesJson;
+
     private Instant coachUpdatedAt;
 
     @Column(nullable = false)
@@ -179,6 +182,14 @@ public class Train {
 
     public void setCoachesJson(String coachesJson) {
         this.coachesJson = coachesJson;
+    }
+
+    public String getStationCoachesJson() {
+        return stationCoachesJson;
+    }
+
+    public void setStationCoachesJson(String stationCoachesJson) {
+        this.stationCoachesJson = stationCoachesJson;
     }
 
     public Instant getCoachUpdatedAt() {
