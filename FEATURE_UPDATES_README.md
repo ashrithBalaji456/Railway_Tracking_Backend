@@ -10,7 +10,7 @@
 
 | Milestone Range | What Changed for Passengers |
 | :--- | :--- |
-| **Dec 13 – Dec 15, 2026** | Permission-free Metro Sim & Android 15/16 service hardening, Cross-board Cancel/Reschedule badges, Auto-shifting Rescheduled slots, Lock-screen Metro Wake Alarm & `0.5x` Sim, 3D LHB/ICF Coach Viewer & Seat Finder, Live Board Dwell/Departed Ledger |
+| **Dec 13 – Dec 15, 2026** | Full-Screen Mobile Modals & Edge-to-Edge UI, Unified Back Gesture & Live Board Back-Return (0 Extra APIs), Strict `Xh Ym` Delay/Duration Formatting & Non-Green Delay Colors, Permission-free Metro Sim & Android 15/16 service hardening, Cross-board Cancel/Reschedule badges, Auto-shifting Rescheduled slots, Lock-screen Metro Wake Alarm & `0.5x` Sim, 3D LHB/ICF Coach Viewer & Seat Finder |
 | **Dec 03 – Dec 11, 2026** | 18-City 854-Stop Metro Guide, Live Metro Companion, Regional Live Radar Map, Offline Satellite GPS Tracking, Partial-Cancellation Detection & 0-API Doze Alarms |
 | **Nov 17 – Nov 18, 2026** | 20 Himachal Heritage Rail Stories in 4K Photography, Seamless Email Deep Links & Story-Aware RailAI |
 | **Nov 10 – Nov 12, 2026** | Physical Station Milestone & Non-Stop Waypoint Alarms, Telemetry Dashboard, 10,768 Trains & 10,794 Stations Directory, 55 km Nearby Bypass Clusters |
@@ -21,6 +21,24 @@
 ---
 
 ## 🗓️ Detailed Chronological Updates (Newest First)
+
+---
+
+### 0. Full-Screen Mobile Modals, Edge-to-Edge Pages, Back-Gesture Navigation & Strict Hours Formatting
+**Date & Time:** Dec 15, 2026 • 04:30 PM IST
+
+- **Before the Update:**
+  1. Large delays and durations in live status, delayed starts, map radar pins, notifications, and WhatsApp shares showed raw minutes like **`+1086m Delayed Start`** or **`1086 mins late`** instead of hours, and **Delayed Start** or small delays (`1–10m`) incorrectly rendered in **green** text.
+  2. Opening **Alarms & Custom MP3 Ringtones** or **Alerts & Preferences** from the mobile menu rendered inside the sticky `backdrop-blur` navbar, clipping the modals to half the screen height instead of showing the full page.
+  3. Tapping **Track Live** on a train from the **Live Station Board** and pressing Back reset `StationExplorer` back to the **Scheduled Timetable** tab and re-fired extra network calls; pressing Back on mobile also didn't consistently close stacked modals/drawers without triggering page reloads or extra API calls.
+  4. Nested `px-*` and `max-w-*` containers left empty dark margins on both sides of mobile pages.
+- **After the Update:**
+  - **Strict `Xh Ym` Formatting & Semantic Delay Colors Everywhere:** Standardized delays, delayed starts, halts, trip durations, layovers, and ETAs to `Xh Ym` (e.g., `+18h 6m Delayed Start`, `0h 45m late`) across `TrainDetails`, `StationExplorer`, `MapTracker`, `JourneyPlanner`, `TrainsBetweenStations`, `DisruptionsPage`, `LocalAndMetroPage`, `MetroTrackingPage`, `RingingAlarmOverlay`, `webNotificationService`, and `whatsappShareService`. Any positive delay (including Delayed Start and `1–10m` delays) now always renders in amber/rose warning colors — never green.
+  - **Full-Screen Portal Modals & Edge-to-Edge Mobile Layout:** Moved all modals (`AlarmCockpitModal`, `NotificationPreferencesModal`, `CustomSoundManagerModal`, `LockScreenTestAlarmModal`, `StationWakeUpAlarmModal`, `DisruptionAlertModal`, `FoodOnTrackModal`, `WelcomeGuideModal`) into `document.body` React Portals with `100dvh` full-screen mobile presentation and safe-area insets, and removed redundant outer horizontal gutters across all pages so content stretches cleanly edge-to-edge.
+  - **Smart Back-Gesture Handling & Zero-Extra-API Return:** Added a LIFO `useModalBackGesture` stack for both Capacitor Android hardware/edge-swipe back and mobile browser `popstate` back gestures; synced `StationExplorer` `mode` (`LIVE`/`SCHEDULED`/`FOOD`/`FACILITIES`) and `hours` into URL query params alongside client TTL caches for station timetable, live board, weather, favorites, `TrainsBetweenStations`, and `JourneyPlanner` so returning from **Track Live** stays directly on **Live Station Board** with **0 extra API calls**.
+  - **Single-Flight Live Telemetry Deduplication:** Added key-striped synchronization inside `CacheConfig.ResilientTtlCache` + `@Cacheable(sync = true)` on `train:live`, and cross-component atomic `tryReserveSyncSlot` coordination between `AdaptiveSyncReceiver` and `AdaptiveTrackingService` so concurrent alarm/service wakeups never fire duplicate `/live` RailRadar API calls.
+- **Real-World Example:**
+  You open **Vijayawada (`BZA`) → Live Station Board (`4h`)**, tap **Track Live** on a train showing **`+18h 6m Delayed Start`** in amber text, check its route, and swipe Back. You land right back on the **Live Station Board (`4h`)** at your exact scroll position with **0 extra API calls**; opening **Alarms** or **Alerts & Preferences** fills the entire mobile screen cleanly and closes smoothly on back swipe.
 
 ---
 

@@ -788,7 +788,7 @@ public class TrainServiceImpl implements TrainService {
     }
 
     @Override
-    @Cacheable(value = "train:live", key = "#trainNumber + '_' + (#journeyDate != null ? #journeyDate.trim() : 'current')")
+    @Cacheable(value = "train:live", key = "#trainNumber + '_' + (#journeyDate != null && !#journeyDate.isBlank() ? #journeyDate.trim() : 'current')", sync = true)
     public TrainLiveStatusDto getTrainLiveStatus(String trainNumber, String journeyDate) {
         if (journeyDate == null || journeyDate.isBlank()) {
             return getTrainLiveStatus(trainNumber);
@@ -810,7 +810,7 @@ public class TrainServiceImpl implements TrainService {
     }
 
     @Override
-    @Cacheable(value = "train:live", key = "#trainNumber + '_current'")
+    @Cacheable(value = "train:live", key = "#trainNumber + '_current'", sync = true)
     public TrainLiveStatusDto getTrainLiveStatus(String trainNumber) {
         logger.debug("Retrieving live status for train: {}", trainNumber);
         TrainLiveStatusDto status = railwayDataProvider.getTrainLiveStatus(trainNumber);

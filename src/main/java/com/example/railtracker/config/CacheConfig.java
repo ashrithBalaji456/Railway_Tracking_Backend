@@ -130,6 +130,7 @@ public class CacheConfig implements CachingConfigurer {
         private final AtomicLong redisRetryAfterMs;
         private final boolean inMemoryFallback;
         private final ConcurrentHashMap<Object, ExpiringValue> localStore = new ConcurrentHashMap<>();
+        private final Object[] stripeLocks = new Object[64];
 
         private record ExpiringValue(Object value, long expiresAtMs) {}
 
@@ -139,6 +140,9 @@ public class CacheConfig implements CachingConfigurer {
             this.ttlMillis = ttlMillis;
             this.redisRetryAfterMs = redisRetryAfterMs;
             this.inMemoryFallback = inMemoryFallback;
+            for (int i = 0; i < stripeLocks.length; i++) {
+                stripeLocks[i] = new Object();
+            }
         }
 
         @Override
@@ -226,14 +230,21 @@ public class CacheConfig implements CachingConfigurer {
             if (existing != null) {
                 return (T) existing.get();
             }
-            try {
-                T computed = valueLoader.call();
-                if (computed != null) {
-                    put(key, computed);
+            Object lock = stripeLocks[key == null ? 0 : (key.hashCode() & 0x7fffffff) % stripeLocks.length];
+            synchronized (lock) {
+                ValueWrapper rechecked = get(key);
+                if (rechecked != null) {
+                    return (T) rechecked.get();
                 }
-                return computed;
-            } catch (Exception ex) {
-                throw new ValueRetrievalException(key, valueLoader, ex);
+                try {
+                    T computed = valueLoader.call();
+                    if (computed != null) {
+                        put(key, computed);
+                    }
+                    return computed;
+                } catch (Exception ex) {
+                    throw new ValueRetrievalException(key, valueLoader, ex);
+                }
             }
         }
 

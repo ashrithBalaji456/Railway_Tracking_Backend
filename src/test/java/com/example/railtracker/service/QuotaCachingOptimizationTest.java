@@ -94,4 +94,43 @@ class QuotaCachingOptimizationTest {
         disabledCache.put("04149_current", "should-not-store");
         assertNull(disabledCache.get("04149_current"));
     }
+
+    @Test
+    void resilientTtlCacheSingleFlightDeduplicatesConcurrentLoaders() throws Exception {
+        Class<?> cacheClass = Class.forName("com.example.railtracker.config.CacheConfig$ResilientTtlCache");
+        Constructor<?> ctor = cacheClass.getDeclaredConstructor(
+                String.class,
+                org.springframework.data.redis.cache.RedisCacheManager.class,
+                long.class,
+                AtomicLong.class,
+                boolean.class
+        );
+        ctor.setAccessible(true);
+
+        org.springframework.data.redis.cache.RedisCacheManager brokenRedis = mock(org.springframework.data.redis.cache.RedisCacheManager.class);
+        when(brokenRedis.getCache(anyString())).thenThrow(new RuntimeException("Redis offline"));
+
+        Cache cache = (Cache) ctor.newInstance("train:live", brokenRedis, 5000L, new AtomicLong(0L), true);
+        java.util.concurrent.atomic.AtomicInteger loaderCalls = new java.util.concurrent.atomic.AtomicInteger(0);
+        java.util.concurrent.CountDownLatch startGate = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(2);
+
+        java.util.concurrent.Callable<String> task = () -> {
+            startGate.await();
+            return cache.get("16094_current", () -> {
+                loaderCalls.incrementAndGet();
+                Thread.sleep(80);
+                return "live-payload";
+            });
+        };
+
+        java.util.concurrent.Future<String> f1 = pool.submit(task);
+        java.util.concurrent.Future<String> f2 = pool.submit(task);
+        startGate.countDown();
+
+        assertEquals("live-payload", f1.get());
+        assertEquals("live-payload", f2.get());
+        assertEquals(1, loaderCalls.get(), "Concurrent misses for same key must invoke loader exactly once");
+        pool.shutdownNow();
+    }
 }
