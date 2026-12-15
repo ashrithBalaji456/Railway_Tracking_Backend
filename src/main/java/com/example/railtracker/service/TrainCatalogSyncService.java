@@ -2,7 +2,9 @@ package com.example.railtracker.service;
 
 import com.example.railtracker.client.RailwayDataProvider;
 import com.example.railtracker.dto.TrainDto;
+import com.example.railtracker.entity.AppSyncState;
 import com.example.railtracker.entity.Train;
+import com.example.railtracker.repository.AppSyncStateRepository;
 import com.example.railtracker.repository.TrainRepository;
 import com.example.railtracker.util.TrainCategoryHelper;
 import org.slf4j.Logger;
@@ -31,14 +33,19 @@ public class TrainCatalogSyncService {
 
     private static final Logger logger = LoggerFactory.getLogger(TrainCatalogSyncService.class);
     private static final int BATCH_SIZE = 500;
+    public static final String SYNC_STATE_KEY = "TRAIN_CATALOG";
 
     private final RailwayDataProvider railwayDataProvider;
     private final TrainRepository trainRepository;
     private final TransactionTemplate transactionTemplate;
     private final CacheManager cacheManager;
+    private final AppSyncStateRepository syncStateRepository;
 
     @Value("${app.railradar.catalog-sync.enabled:true}")
     private boolean syncEnabled = true;
+
+    @Value("${app.railradar.catalog-sync.interval-ms:86400000}")
+    private long syncIntervalMs = 86_400_000L;
 
     private volatile Instant lastSyncedAt;
     private volatile int lastAddedCount = 0;
@@ -48,21 +55,32 @@ public class TrainCatalogSyncService {
 
     public record SyncSummary(int added, int updated, int feedTotal, Instant syncedAt, String status) {}
 
+    public TrainCatalogSyncService(
+            RailwayDataProvider railwayDataProvider,
+            TrainRepository trainRepository,
+            PlatformTransactionManager transactionManager,
+            CacheManager cacheManager) {
+        this(railwayDataProvider, trainRepository, transactionManager, cacheManager, null);
+    }
+
     @Autowired
     public TrainCatalogSyncService(
             RailwayDataProvider railwayDataProvider,
             TrainRepository trainRepository,
             PlatformTransactionManager transactionManager,
-            @Autowired(required = false) CacheManager cacheManager) {
+            @Autowired(required = false) CacheManager cacheManager,
+            @Autowired(required = false) AppSyncStateRepository syncStateRepository) {
         this.railwayDataProvider = railwayDataProvider;
         this.trainRepository = trainRepository;
         this.transactionTemplate = new TransactionTemplate(transactionManager);
         this.cacheManager = cacheManager;
+        this.syncStateRepository = syncStateRepository;
     }
 
     /**
      * Runs 45 seconds after startup (after DataInitializer seeding) and then every 24 hours.
-     * With UptimeRobot keeping the backend awake 24/7, this consumes 1 RailRadar call per day.
+     * Skips calling RailRadar if PostgreSQL already holds a catalog synced within the sync interval
+     * (default 24h), preventing unnecessary /v1/lookup/trains/compressed calls on backend restarts.
      */
     @Scheduled(
             initialDelayString = "${app.railradar.catalog-sync.initial-delay-ms:45000}",
@@ -73,6 +91,9 @@ public class TrainCatalogSyncService {
             return;
         }
         try {
+            if (isDbCatalogFresh(Instant.now())) {
+                return;
+            }
             syncTrainCatalog();
         } catch (Exception e) {
             lastStatus = "ERROR: " + e.getMessage();
@@ -166,6 +187,7 @@ public class TrainCatalogSyncService {
         lastFeedCount = seenInFeed.size();
         lastStatus = "SUCCESS";
 
+        persistSyncState();
         evictSearchAndCatalogCaches();
 
         logger.info("[TrainCatalogSync] Completed sync: feedTotal={}, added={}, updated={}",
@@ -201,6 +223,7 @@ public class TrainCatalogSyncService {
     }
 
     public Map<String, Object> getSyncStatus() {
+        hydrateFromPersistedStateIfEmpty();
         Map<String, Object> status = new LinkedHashMap<>();
         status.put("status", lastStatus);
         status.put("lastSyncedAt", lastSyncedAt != null ? lastSyncedAt.toString() : null);
@@ -210,6 +233,65 @@ public class TrainCatalogSyncService {
         status.put("totalTrainsInDb", trainRepository.count());
         status.put("syncEnabled", syncEnabled);
         return status;
+    }
+
+    private boolean isDbCatalogFresh(Instant now) {
+        hydrateFromPersistedStateIfEmpty();
+        if (lastSyncedAt == null || syncIntervalMs <= 0) {
+            return false;
+        }
+        long totalTrains = trainRepository.count();
+        if (totalTrains <= 0) {
+            return false;
+        }
+        if (lastSyncedAt.plusMillis(syncIntervalMs).isAfter(now)) {
+            lastStatus = "SKIPPED_FRESH_DB";
+            logger.info("[TrainCatalogSync] Skipping scheduled sync: DB catalog is fresh (lastSyncedAt={}, totalTrains={}).",
+                    lastSyncedAt, totalTrains);
+            return true;
+        }
+        return false;
+    }
+
+    private void hydrateFromPersistedStateIfEmpty() {
+        if (lastSyncedAt != null || syncStateRepository == null) {
+            return;
+        }
+        try {
+            syncStateRepository.findById(SYNC_STATE_KEY).ifPresent(state -> {
+                if (state.getLastSyncedAt() != null) {
+                    lastSyncedAt = state.getLastSyncedAt();
+                    lastAddedCount = state.getLastAddedCount() != null ? state.getLastAddedCount() : 0;
+                    lastUpdatedCount = state.getLastUpdatedCount() != null ? state.getLastUpdatedCount() : 0;
+                    lastFeedCount = state.getLastFeedCount() != null ? state.getLastFeedCount() : 0;
+                    if ("PENDING".equals(lastStatus) && state.getLastStatus() != null) {
+                        lastStatus = state.getLastStatus();
+                    }
+                }
+            });
+        } catch (RuntimeException e) {
+            logger.warn("[TrainCatalogSync] Could not read persisted sync state: {}", e.getMessage());
+        }
+    }
+
+    private void persistSyncState() {
+        if (syncStateRepository == null) {
+            return;
+        }
+        try {
+            transactionTemplate.executeWithoutResult(status -> {
+                AppSyncState state = syncStateRepository.findById(SYNC_STATE_KEY)
+                        .orElseGet(() -> new AppSyncState(SYNC_STATE_KEY));
+                state.setLastSyncedAt(lastSyncedAt);
+                state.setLastStatus(lastStatus);
+                state.setLastAddedCount(lastAddedCount);
+                state.setLastUpdatedCount(lastUpdatedCount);
+                state.setLastFeedCount(lastFeedCount);
+                syncStateRepository.save(state);
+            });
+        } catch (RuntimeException e) {
+            logger.warn("[TrainCatalogSync] Could not persist sync state: {}", e.getMessage());
+        }
     }
 
     private void evictSearchAndCatalogCaches() {

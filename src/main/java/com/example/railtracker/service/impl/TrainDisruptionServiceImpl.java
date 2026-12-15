@@ -77,7 +77,7 @@ public class TrainDisruptionServiceImpl implements TrainDisruptionService {
     }
 
     @Override
-    @Cacheable(value = "train:exceptions", key = "#type != null && !#type.equalsIgnoreCase('ALL') ? #type : 'ALL'")
+    @Cacheable(value = "train:exceptions", key = "#type != null && !#type.equalsIgnoreCase('ALL') ? #type : 'ALL'", sync = true)
     public List<TrainExceptionDTO> getExceptions(String type) {
         return getExceptions(type, null, false);
     }
@@ -529,7 +529,7 @@ public class TrainDisruptionServiceImpl implements TrainDisruptionService {
     }
 
     @Override
-    @Cacheable(value = "train:exceptions:summary")
+    @Cacheable(value = "train:exceptions:summary", sync = true)
     public TrainExceptionSummaryDTO getExceptionsSummary() {
         logger.debug("Retrieving train exceptions summary");
         try {

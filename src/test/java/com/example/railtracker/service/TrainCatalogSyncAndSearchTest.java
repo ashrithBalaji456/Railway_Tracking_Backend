@@ -4,13 +4,16 @@ import com.example.railtracker.client.RailRadarClient;
 import com.example.railtracker.client.RailRadarClient.RailRadarCompressedTrain;
 import com.example.railtracker.client.RailwayDataProvider;
 import com.example.railtracker.dto.TrainDto;
+import com.example.railtracker.entity.AppSyncState;
 import com.example.railtracker.entity.Train;
+import com.example.railtracker.repository.AppSyncStateRepository;
 import com.example.railtracker.repository.TrainRepository;
 import com.example.railtracker.repository.TrainStationRepository;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.mock.mockito.MockBean;
@@ -19,6 +22,8 @@ import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.web.reactive.function.client.WebClient;
 
+import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -44,6 +49,12 @@ class TrainCatalogSyncAndSearchTest {
     @Autowired
     private TrainCatalogSyncService trainCatalogSyncService;
 
+    @Autowired
+    private AppSyncStateRepository appSyncStateRepository;
+
+    @Autowired
+    private PlatformTransactionManager transactionManager;
+
     @MockBean
     private RailwayDataProvider railwayDataProvider;
 
@@ -51,6 +62,7 @@ class TrainCatalogSyncAndSearchTest {
     void setUp() {
         trainStationRepository.deleteAll();
         trainRepository.deleteAll();
+        appSyncStateRepository.deleteAll();
     }
 
     @Test
@@ -154,5 +166,48 @@ class TrainCatalogSyncAndSearchTest {
         mockMvc.perform(get("/api/v1/trains/sync-status").contentType(MediaType.APPLICATION_JSON))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.data.totalTrainsInDb").value(1));
+    }
+
+    @Test
+    void testScheduledCatalogSyncSkipsRailRadarOnRestartWhenDbSyncedWithin24Hours() {
+        trainRepository.save(new Train("16094", "Lucknow - Chennai Express", "Express", "EXPRESS", "LJN", "MAS", 2100, 2200, "Mon,Thu"));
+        AppSyncState freshState = new AppSyncState(TrainCatalogSyncService.SYNC_STATE_KEY);
+        freshState.setLastSyncedAt(Instant.now().minus(2, ChronoUnit.HOURS));
+        freshState.setLastStatus("SUCCESS");
+        freshState.setLastFeedCount(11200);
+        appSyncStateRepository.save(freshState);
+
+        TrainCatalogSyncService restartedService = new TrainCatalogSyncService(
+                railwayDataProvider, trainRepository, transactionManager, null, appSyncStateRepository
+        );
+        restartedService.scheduledCatalogSync();
+
+        verify(railwayDataProvider, never()).getCompressedTrainsLookup();
+        assertEquals("SKIPPED_FRESH_DB", restartedService.getSyncStatus().get("status"));
+        assertNotNull(restartedService.getSyncStatus().get("lastSyncedAt"));
+    }
+
+    @Test
+    void testScheduledCatalogSyncRunsAfter24HoursAndPersistsNewSyncState() {
+        trainRepository.save(new Train("16094", "Lucknow - Chennai Express", "Express", "EXPRESS", "LJN", "MAS", 2100, 2200, "Mon,Thu"));
+        AppSyncState staleState = new AppSyncState(TrainCatalogSyncService.SYNC_STATE_KEY);
+        staleState.setLastSyncedAt(Instant.now().minus(25, ChronoUnit.HOURS));
+        staleState.setLastStatus("SUCCESS");
+        appSyncStateRepository.save(staleState);
+
+        when(railwayDataProvider.getCompressedTrainsLookup()).thenReturn(List.of(
+                new TrainDto("07171", "Sirpur Kaghaznagar - Kollam Special", "Special", "SPECIAL", "SKZR", "QLN", null, null, "Daily", true, null)
+        ));
+
+        TrainCatalogSyncService restartedService = new TrainCatalogSyncService(
+                railwayDataProvider, trainRepository, transactionManager, null, appSyncStateRepository
+        );
+        restartedService.scheduledCatalogSync();
+
+        verify(railwayDataProvider, times(1)).getCompressedTrainsLookup();
+        AppSyncState saved = appSyncStateRepository.findById(TrainCatalogSyncService.SYNC_STATE_KEY).orElseThrow();
+        assertEquals("SUCCESS", saved.getLastStatus());
+        assertEquals(1, saved.getLastFeedCount());
+        assertTrue(saved.getLastSyncedAt().isAfter(Instant.now().minus(1, ChronoUnit.MINUTES)));
     }
 }

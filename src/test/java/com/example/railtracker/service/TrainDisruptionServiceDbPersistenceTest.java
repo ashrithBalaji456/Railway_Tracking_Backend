@@ -2,6 +2,7 @@ package com.example.railtracker.service;
 
 import com.example.railtracker.client.RailRadarClient;
 import com.example.railtracker.dto.TrainExceptionDTO;
+import com.example.railtracker.dto.TrainExceptionSummaryDTO;
 import com.example.railtracker.exception.ApiException;
 import com.example.railtracker.repository.TrainDisruptionRecordRepository;
 import com.example.railtracker.repository.TrainRepository;
@@ -11,18 +12,27 @@ import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.mock.mockito.MockBean;
+import org.springframework.cache.Cache;
+import org.springframework.cache.CacheManager;
 import org.springframework.test.context.ActiveProfiles;
+import org.springframework.test.context.TestPropertySource;
 
 import java.time.LocalDate;
 import java.time.ZoneId;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
 @SpringBootTest
 @ActiveProfiles("test")
+@TestPropertySource(properties = "app.cache.in-memory-fallback=true")
 class TrainDisruptionServiceDbPersistenceTest {
 
     @MockBean
@@ -33,6 +43,12 @@ class TrainDisruptionServiceDbPersistenceTest {
 
     @Autowired
     private TrainDisruptionRecordRepository recordRepository;
+
+    @Autowired
+    private TrainDisruptionService cachedDisruptionService;
+
+    @Autowired(required = false)
+    private CacheManager cacheManager;
 
     private TrainDisruptionServiceImpl service;
 
@@ -168,5 +184,38 @@ class TrainDisruptionServiceDbPersistenceTest {
         assertEquals("12626", startedYesterdayOnly.get(0).trainNumber());
 
         verify(railRadarClient, times(1)).getTrainExceptions(null);
+    }
+
+    @Test
+    void testConcurrentExceptionsSummaryCallsAreDeduplicatedToSingleUpstreamCall() throws Exception {
+        if (cacheManager != null) {
+            Cache summaryCache = cacheManager.getCache("train:exceptions:summary");
+            if (summaryCache != null) {
+                summaryCache.clear();
+            }
+        }
+
+        TrainExceptionSummaryDTO expected = new TrainExceptionSummaryDTO(120, 45, 25, 10, 15, 30, 20, "2026-12-15T16:35:00Z");
+        when(railRadarClient.getTrainExceptionsSummary()).thenAnswer(inv -> {
+            Thread.sleep(100);
+            return expected;
+        });
+
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        CountDownLatch startGate = new CountDownLatch(1);
+        Callable<TrainExceptionSummaryDTO> call = () -> {
+            startGate.await();
+            return cachedDisruptionService.getExceptionsSummary();
+        };
+
+        Future<TrainExceptionSummaryDTO> f1 = pool.submit(call);
+        Future<TrainExceptionSummaryDTO> f2 = pool.submit(call);
+        startGate.countDown();
+
+        assertEquals(expected, f1.get());
+        assertEquals(expected, f2.get());
+        pool.shutdownNow();
+
+        verify(railRadarClient, times(1)).getTrainExceptionsSummary();
     }
 }
