@@ -130,6 +130,7 @@ This document is engineered for software engineers, systems architects, students
 28. [HTML Newsletter Digest, Dynamic Public URLs & Multi-Day Active Disruptions (`BrevoEmailService`, `TrainDisruptionServiceImpl`)](#28-html-newsletter-digest-dynamic-public-urls--multi-day-active-disruptions-brevoemailservice-traindisruptionserviceimpl)
 29. [LHB/ICF/Trainset Coach Composition APIs & 30-Day PostgreSQL Persistence (`Train`, `TrainServiceImpl`)](#29-lhbicftrainset-coach-composition-apis--30-day-postgresql-persistence-train-trainserviceimpl)
 30. [Zero-API Batch Disruption Enrichment & Reschedule Time Shifting (`DisruptionLookupHelper`, `StationServiceImpl`, `JourneyServiceImpl`, `SuburbanTrainService`)](#30-zero-api-batch-disruption-enrichment--reschedule-time-shifting-disruptionlookuphelper-stationserviceimpl-journeyserviceimpl-suburbantrainservice)
+31. [Single-Flight Request Deduplication & Restart-Safe 24h Catalog Sync (`CacheConfig`, `TrainDisruptionServiceImpl`, `AppSyncState`)](#31-single-flight-request-deduplication--restart-safe-24h-catalog-sync-cacheconfig-traindisruptionserviceimpl-appsyncstate)
 
 ## 1. High-Level Architecture & Request Flow
 
@@ -3547,8 +3548,20 @@ Because RailRadar's public API has no pan-India bounding-box live stream, `Radar
 - Annotated `@Cacheable` entries `train:coaches` and `train:coaches:station` in `CacheConfig.java` alongside `TrainCategoryHelper.resolveSavedRakeType` batch enrichment across `StationBoardTrainDto`, `LiveStationBoardResponse.LiveStationBoardTrain`, `JourneyOptionDto`, and `TrainDto`.
 
 ### 29.2. Zero-Repeat-API 30-Day Database Caching (`f435622`)
-- Extended `Train.java` (`rakeType`, `coachCompositionJson`, `coachLayoutFetchedAt`, and `stationCoachesJson`) and `TrainServiceImpl.java` so both the base train coach formation **and** per-station engine reversal / platform records are cached inside PostgreSQL for **30 days** — avoiding repeated RailRadar coach API calls across subsequent days for the same train or station.
+- Extended `Train.java` (`rakeType`, `coachPosition`, `coachesJson`, `coachUpdatedAt`, and `stationCoachesJson`) and `TrainServiceImpl.java` (`isDbCoachSnapshotFresh`, `coachRefreshDays = 30`) so both the base train coach formation **and** up to 25 per-station engine reversal / platform records are stored in PostgreSQL for **30 days** — avoiding repeated RailRadar coach API calls across subsequent days while lazily detecting `ICF → LHB` upgrades on the first Coach Composition view after 30 days (with `database-fallback` safety if upstream fails).
 - Verified by `CoachCompositionServiceTest`.
+
+### 29.3. Four-Tier `TRAINSET` vs. `LHB` vs. `ICF` Detection Hierarchy (`RailRadarClient`, `TrainServiceImpl`, `TrainCategoryHelper`)
+- Distinguishes real-world Indian Railways rolling stock cleanly without guessing on mixed Express/Superfast fleets:
+  - **`TRAINSET`:** Self-propelled distributed-traction EMUs with driving cabs at both ends and no separate locomotive (e.g., **Vande Bharat**, **Namo Bharat**).
+  - **`LHB`:** Modern Linke-Hofmann-Busch stainless-steel locomotive-hauled or push-pull coaches (e.g., **Rajdhani, Shatabdi, Duronto, Tejas, Humsafar, Gatimaan, Amrit Bharat, Antyodaya**, and upgraded Express/SF rakes).
+  - **`ICF`:** Legacy Integral Coach Factory coaches paired with conventional `SLR` / `SLRD` guard-luggage vans.
+- Resolved strictly in **4 priority tiers** across `TrainServiceImpl.inferRakeType`, `TrainCategoryHelper.resolveSavedRakeType`, `StationServiceImpl`, and `JourneyServiceImpl`:
+  1. **Explicit Upstream / DB `rakeType`:** `RailRadarClient.mapCoachComposition` reads `rakeType`/`rake_type` (and per-coach `rakeCompatibility`), normalized by `TrainServiceImpl.normalizeExplicitRakeType` / `TrainCategoryHelper.normalizeSavedRakeType` into `LHB`, `ICF`, `TRAINSET`, `MEMU`, or `DEMU`.
+  2. **Per-Coach Build Codes (`CoachItemDto`):** If top-level `rakeType` is absent, any coach with `buildType` starting with `LW` (`LWSCN`, `LWACCN`, `LWLRRM`) or matching `EOG`, `LSLRD`, `LPR`, or `LGS` resolves directly to **`LHB`**.
+  3. **Coach Position Sequence Tokens (`coachPosition`):** `TrainCategoryHelper.inferRakeTypeFromCoachPosition` and `TrainServiceImpl.inferRakeType` inspect hyphen-delimited coach codes: `EOG`, `LPR`, `LWLRRM`, `WLRRM`, `LSLRD`, `DL*`, `3E`, or `M\d+` (LHB 3-Tier Economy / power vans) → **`LHB`**; conventional `SLR` or `SLRD` (without LHB power cars) → **`ICF`**.
+  4. **Zero-API Guaranteed Rolling-Stock Class Fallback (`TrainCategoryHelper.inferGuaranteedBoardRakeType`):** When neither PostgreSQL `rakeType` nor `coachPosition` exists yet (including brand-new live trains not yet opened in Coach View), names/types matching `VANDE BHARAT` or `NAMO BHARAT` resolve to **`TRAINSET`**, while `RAJDHANI`, `SHATABDI`, `DURONTO`, `TEJAS`, `HUMSAFAR`, `GATIMAAN`, `AMRIT BHARAT`, and `ANTYODAYA` resolve to **`LHB`** (checked across Live Station Boards, Scheduled Timetables, Trains Between Stations, and Train Details at `0` extra API cost). Regular Express / Superfast / Passenger / Special trains remain `null` until verified by Coach Composition so ICF trains are never mislabeled.
+- Verified by `CoachCompositionServiceTest` and `BoardAndJourneyDisruptionEnrichmentTest.guaranteedRollingStockClassesShowLhbAndTrainsetOnLiveBoardWithoutExtraApis`.
 
 ---
 
@@ -3564,6 +3577,15 @@ Because RailRadar's public API has no pan-India bounding-box live stream, `Radar
 - **Reschedule Offset Shifting (`Scenario B`):** Even when live telemetry reports `delayMinutes = 0` or `null` before departure, `DisruptionLookupHelper.parseRescheduledDelayMinutes` / `resolveRescheduledDelayMinutes` extracts `"Rescheduled by X hrs Y mins"`, `"by HH:MM hrs"`, `"by X mins"`, or `"Rescheduled to HH:MM"` from `disruptionMessage`; `StationServiceImpl` applies that offset inside both `tryBuildScheduledCandidate` and `getLiveStationBoardDetails` so a `1:00 PM` train rescheduled by 2 hours stays visible in the live window and shifts to `3:00 PM` (`15:00`).
 - **Trains Between Stations & Local Trains (`JourneyServiceImpl.java`, `SuburbanTrainService.java`):** Enriches `JourneyOptionDto` (Direct trains plus both Leg 1 and Leg 2 of 2-leg connecting journeys, reusing in-memory `sourceHalts` day offsets with zero extra DB queries) and `SuburbanDtos.SuburbanTrainItemDto` dynamically after 24-hour cache lookup.
 - Verified by `DisruptionLookupHelperTest`, `BoardAndJourneyDisruptionEnrichmentTest`, `StationServiceLiveBoardReconciliationTest`, and `CoachCompositionServiceTest` (`23/23` passing).
+
+---
+
+## 31. Single-Flight Request Deduplication & Restart-Safe 24h Catalog Sync (`CacheConfig`, `TrainDisruptionServiceImpl`, `AppSyncState`)
+
+- **Striped Key Single-Flight Locking (`CacheConfig.ResilientTtlCache` + `@Cacheable(sync = true)`):** Added 64-way `stripeLocks` inside `ResilientTtlCache.get(Object key, Callable<T> valueLoader)` and enabled `sync = true` across `train:live` (`TrainServiceImpl`) and `train:exceptions` / `train:exceptions:summary` (`TrainDisruptionServiceImpl`) so concurrent background wakeups or simultaneous clients hitting an expired cache coalesce into **1** upstream RailRadar request instead of firing duplicates 1 second apart.
+- **Restart-Safe 24h Catalog Sync Marker (`AppSyncState`, `AppSyncStateRepository`, `TrainCatalogSyncService`):** Persists `TRAIN_CATALOG` completion metadata (`lastSyncedAt`, status, feed counts) into PostgreSQL table `app_sync_state`. On Render restarts/redeploys within the configured `24h` interval (`app.railradar.catalog-sync.interval-ms:86400000`) when `trains` is non-empty, `scheduledCatalogSync()` logs `SKIPPED_FRESH_DB` and consumes **0** RailRadar `/v1/lookup/trains/compressed` calls.
+- Verified by `QuotaCachingOptimizationTest`, `TrainDisruptionServiceDbPersistenceTest`, and `TrainCatalogSyncAndSearchTest`.
+
 
 
 
