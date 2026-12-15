@@ -10,7 +10,7 @@
 
 | Milestone Range | What Changed for Passengers |
 | :--- | :--- |
-| **Dec 13 – Dec 15, 2026** | Cross-board Cancel/Reschedule badges, Auto-shifting Rescheduled slots, Lock-screen Metro Wake Alarm & `0.5x` Sim, 3D LHB/ICF Coach Viewer & Seat Finder, Live Board Dwell/Departed Ledger |
+| **Dec 13 – Dec 15, 2026** | Permission-free Metro Sim & Android 15/16 service hardening, Cross-board Cancel/Reschedule badges, Auto-shifting Rescheduled slots, Lock-screen Metro Wake Alarm & `0.5x` Sim, 3D LHB/ICF Coach Viewer & Seat Finder, Live Board Dwell/Departed Ledger |
 | **Dec 03 – Dec 11, 2026** | 18-City 854-Stop Metro Guide, Live Metro Companion, Regional Live Radar Map, Offline Satellite GPS Tracking, Partial-Cancellation Detection & 0-API Doze Alarms |
 | **Nov 17 – Nov 18, 2026** | 20 Himachal Heritage Rail Stories in 4K Photography, Seamless Email Deep Links & Story-Aware RailAI |
 | **Nov 10 – Nov 12, 2026** | Physical Station Milestone & Non-Stop Waypoint Alarms, Telemetry Dashboard, 10,768 Trains & 10,794 Stations Directory, 55 km Nearby Bypass Clusters |
@@ -24,7 +24,20 @@
 
 ---
 
-### 1. Rescheduled Trains Auto-Shift to New Arrival Time on Live Station Board
+### 1. Permission-Free Metro Demo Simulation & Android 15/16 Foreground Service Hardening
+**Date & Time:** Dec 15, 2026 • 03:24 PM IST
+
+- **Before the Update:**  
+  Tapping **Simulate** inside the Live Metro Tracker unexpectedly popped up a Location permission prompt even though Demo Simulation doesn't use real GPS. Worse, on newer Android 15/16 phones, if Location permission wasn't granted yet when starting Simulation, Android immediately blocked the background Metro tracker and closed the app cleanly off the screen. Additionally, the backup recovery blocks inside the mainline train tracking and ringing services lacked modern Android type guards if the operating system ever restricted a background start.
+- **After the Update:**  
+  - **Zero-Location Demo Mode:** Metro Demo Simulation now runs entirely as a timer/data background service without asking for GPS or Location access — tapping **Simulate** starts immediately whether Location is allowed or denied, while still keeping full lock-screen `0.5x` / `1x` / `2x` alarms working seamlessly. Real-life **Metro Live GPS** and **"I am in train"** onboard tracking still request Location only when actually needed.
+  - **Safe Foreground Recovery Across All Alarms:** Both mainline train tracking and alarm ringing services now recover safely without crashing on Android 15/16 devices if a strict battery/OS rule blocks a fallback foreground start, while leaving normal Adaptive Alarms and Landmark Alarms completely untouched.
+- **Real-World Example:**  
+  You open a **Hyderabad Metro** route on an Android 15/16 phone, deny Location access, and tap **Simulate (`0.5x`)**. Instead of prompting again or crashing back to the home screen, the simulated train glides smoothly from station to station cleanly, and still rings loudly over the locked screen before your interchange and final destination.
+
+---
+
+### 2. Rescheduled Trains Auto-Shift to New Arrival Time on Live Station Board
 **Date & Time:** Dec 15, 2026 • 02:20 PM IST
 
 - **Before the Update:**  
@@ -36,7 +49,7 @@
 
 ---
 
-### 2. Cancelled, Partially Cancelled, Diverted & Rescheduled Warnings Across All Train Search Boards
+### 3. Cancelled, Partially Cancelled, Diverted & Rescheduled Warnings Across All Train Search Boards
 **Date & Time:** Dec 15, 2026 • 01:55 PM IST
 
 - **Before the Update:**  
@@ -51,7 +64,7 @@
 
 ---
 
-### 3. Continuous Metro Wake-Up Alarm (Interchanges & Final Stop), `0.5x` Speed & Lock-Screen Demo Mode
+### 4. Continuous Metro Wake-Up Alarm (Interchanges & Final Stop), `0.5x` Speed & Lock-Screen Demo Mode
 **Date & Time:** Dec 15, 2026 • 01:44 PM IST
 
 - **Before the Update:**  
@@ -65,7 +78,7 @@
 
 ---
 
-### 4. Permanent 30-Day Per-Station Coach Position, Engine Reversal & Platform Cache
+### 5. Permanent 30-Day Per-Station Coach Position, Engine Reversal & Platform Cache
 **Date & Time:** Dec 15, 2026 • 11:55 AM IST
 
 - **Before the Update:**  
@@ -77,7 +90,7 @@
 
 ---
 
-### 5. Real-Time 3D LHB/ICF Coach Viewer, Rake Badges, Seat Finder & Crisp HD Labels
+### 6. Real-Time 3D LHB/ICF Coach Viewer, Rake Badges, Seat Finder & Crisp HD Labels
 **Date & Time:** Dec 15, 2026 • 12:53 AM IST – 01:59 AM IST
 
 - **Before the Update:**  
@@ -92,7 +105,7 @@
 
 ---
 
-### 6. Race-Safe Station Search, Multi-Day Active Disruptions & Rake Start-Date Labels
+### 7. Race-Safe Station Search, Multi-Day Active Disruptions & Rake Start-Date Labels
 **Date & Time:** Dec 14, 2026 • 01:50 PM IST
 
 - **Before the Update:**  
@@ -105,7 +118,7 @@
 
 ---
 
-### 7. Weekly Newsletter Email Rendering Fixes & Instant Story Loading
+### 8. Weekly Newsletter Email Rendering Fixes & Instant Story Loading
 **Date & Time:** Dec 14, 2026 • 11:49 AM IST
 
 - **Before the Update:**  
@@ -117,7 +130,7 @@
 
 ---
 
-### 8. Live Station Board Snapshot Recovery, 20-Minute Departed Window & Non-Stop Halts
+### 9. Live Station Board Snapshot Recovery, 20-Minute Departed Window & Non-Stop Halts
 **Date & Time:** Dec 13, 2026 • 05:54 PM IST – 07:13 PM IST
 
 - **Before the Update:**  
@@ -132,7 +145,7 @@
 
 ---
 
-### 9. One-Tap Station Google Maps Redirects, Updated Hub Categories & Clean Local Layout
+### 10. One-Tap Station Google Maps Redirects, Updated Hub Categories & Clean Local Layout
 **Date & Time:** Dec 11, 2026 • 11:11 PM IST
 
 - **Before the Update:**  
@@ -144,7 +157,7 @@
 
 ---
 
-### 10. Dedicated Live Metro Tracking View (`/metro/track`) & Closed-App Android Service
+### 11. Dedicated Live Metro Tracking View (`/metro/track`) & Closed-App Android Service
 **Date & Time:** Dec 08, 2026 • 11:20 AM IST
 
 - **Before the Update:**  
@@ -160,7 +173,7 @@
 
 ---
 
-### 11. Zero-API Background GPS Alarms, Phantom Alarm Elimination, "You're Awake" Notification & Lock-Screen Dismissal
+### 12. Zero-API Background GPS Alarms, Phantom Alarm Elimination, "You're Awake" Notification & Lock-Screen Dismissal
 **Date & Time:** Dec 08, 2026 • 12:14 PM IST – 12:42 PM IST
 
 - **Before the Update:**  
@@ -174,7 +187,7 @@
 
 ---
 
-### 12. Partial Cancellation Splits, Past-Date Disruption History & True Operational Telemetry
+### 13. Partial Cancellation Splits, Past-Date Disruption History & True Operational Telemetry
 **Date & Time:** Dec 04, 2026 • 11:24 AM IST – Dec 05, 2026 • 01:56 AM IST
 
 - **Before the Update:**  
@@ -187,7 +200,7 @@
 
 ---
 
-### 13. Doze-Exempt Overnight Alarm Cadence, Battery Exemption Onboarding & N+1 Performance Boost
+### 14. Doze-Exempt Overnight Alarm Cadence, Battery Exemption Onboarding & N+1 Performance Boost
 **Date & Time:** Dec 04, 2026 • 01:39 AM IST – Dec 04, 2026 • 04:18 PM IST
 
 - **Before the Update:**  
@@ -200,7 +213,7 @@
 
 ---
 
-### 14. Daily Catalog Sync, Regional Live Radar Map, Route Mini-Map, Local Trains & 854-Stop Metro Guide
+### 15. Daily Catalog Sync, Regional Live Radar Map, Route Mini-Map, Local Trains & 854-Stop Metro Guide
 **Date & Time:** Dec 03, 2026 • 02:02 PM IST – 07:57 PM IST
 
 - **Before the Update:**  
@@ -214,7 +227,7 @@
 
 ---
 
-### 15. 20 Himachal & Indian Railways 4K Heritage Stories + Story-Aware RailAI
+### 16. 20 Himachal & Indian Railways 4K Heritage Stories + Story-Aware RailAI
 **Date & Time:** Nov 17, 2026 • 11:57 AM IST – Nov 18, 2026 • 12:31 PM IST
 
 - **Before the Update:**  
@@ -226,7 +239,7 @@
 
 ---
 
-### 16. Physical Station Milestone Alarms, Operational Telemetry Card & 55 km Nearby Cluster Routing
+### 17. Physical Station Milestone Alarms, Operational Telemetry Card & 55 km Nearby Cluster Routing
 **Date & Time:** Nov 10, 2026 • 02:54 PM IST – Nov 12, 2026 • 11:50 PM IST
 
 - **Before the Update:**  
@@ -239,7 +252,7 @@
 
 ---
 
-### 17. Unkillable Android Lock-Screen Alarms, Adaptive Delay Sync, Custom Ringtones & Multi-City Planner
+### 18. Unkillable Android Lock-Screen Alarms, Adaptive Delay Sync, Custom Ringtones & Multi-City Planner
 **Date & Time:** Nov 04, 2026 • 12:18 AM IST – Nov 08, 2026 • 02:06 AM IST
 
 - **Before the Update:**  
@@ -252,7 +265,7 @@
 
 ---
 
-### 18. Automated Brevo Emails, 1-Tap WhatsApp Sharing, Smart PNR & Exact IRCTC/UTS Fares
+### 19. Automated Brevo Emails, 1-Tap WhatsApp Sharing, Smart PNR & Exact IRCTC/UTS Fares
 **Date & Time:** Oct 26, 2026 • 12:57 PM IST – Nov 03, 2026 • 11:56 PM IST
 
 - **Before the Update:**  
@@ -267,7 +280,7 @@
 
 ---
 
-### 19. Initial Platform Launch, Local Search, Search History & RailAI Assistant
+### 20. Initial Platform Launch, Local Search, Search History & RailAI Assistant
 **Date & Time:** Oct 05, 2026 • 10:03 PM IST – Oct 25, 2026 • 07:11 PM IST
 
 - **Before the Update:**  
@@ -279,4 +292,4 @@
 
 ---
 
-> **Last Updated:** Dec 15, 2026 • 02:28 PM IST
+> **Last Updated:** Dec 15, 2026 • 03:24 PM IST
