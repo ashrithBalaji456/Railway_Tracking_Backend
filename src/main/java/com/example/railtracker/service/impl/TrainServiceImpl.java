@@ -1488,15 +1488,11 @@ public class TrainServiceImpl implements TrainService {
             if (hasConventionalSlr) return "ICF";
         }
 
+        String guaranteed = com.example.railtracker.util.TrainCategoryHelper.inferGuaranteedBoardRakeType(trainName, trainType);
+        if (guaranteed != null) return guaranteed;
         String combined = ((trainName != null ? trainName : "") + " " + (trainType != null ? trainType : "")).toUpperCase();
-        if (combined.contains("VANDE BHARAT")) return "TRAINSET";
         if (combined.contains("MEMU")) return "MEMU";
         if (combined.contains("DEMU")) return "DEMU";
-        if (combined.contains("RAJDHANI") || combined.contains("SHATABDI") || combined.contains("DURONTO")
-                || combined.contains("TEJAS") || combined.contains("HUMSAFAR") || combined.contains("GATIMAAN")
-                || combined.contains("AMRIT BHARAT") || combined.contains("ANTYODAYA") || combined.contains("VANDE")) {
-            return "LHB";
-        }
         return null;
     }
 }

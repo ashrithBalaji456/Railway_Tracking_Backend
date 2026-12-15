@@ -50,15 +50,38 @@ public final class TrainCategoryHelper {
     }
 
     /**
-     * Resolves a train's confirmed rake type ("LHB", "ICF", "TRAINSET") solely from data
-     * stored in the database (explicit rakeType or saved coachPosition string). Returns null
-     * if unknown so boards never display guessed or "N/A" labels.
+     * Resolves a train's confirmed rake type ("LHB", "ICF", "TRAINSET") from data stored
+     * in the database (explicit rakeType or saved coachPosition string) or 100%-certain
+     * Indian Railways rolling-stock classes (e.g. Vande Bharat, Rajdhani, Shatabdi,
+     * Duronto, Tejas, Humsafar, Gatimaan, Amrit Bharat, Antyodaya). Returns null for
+     * mixed classes (Express/SF/Passenger/Special) until verified by Coach Composition.
      */
     public static String resolveSavedRakeType(com.example.railtracker.entity.Train train) {
         if (train == null) return null;
         String explicit = normalizeSavedRakeType(train.getRakeType());
         if (explicit != null) return explicit;
-        return inferRakeTypeFromCoachPosition(train.getCoachPosition());
+        String fromCoaches = inferRakeTypeFromCoachPosition(train.getCoachPosition());
+        if (fromCoaches != null) return fromCoaches;
+        return inferGuaranteedBoardRakeType(train.getTrainName(), train.getTrainType());
+    }
+
+    /**
+     * Infers rake type strictly for modern Indian Railways classes that exclusively operate
+     * with LHB or Trainset rolling stock (0 API calls, safe against ICF false positives).
+     */
+    public static String inferGuaranteedBoardRakeType(String trainName, String trainType) {
+        String combined = ((trainName != null ? trainName : "") + " " + (trainType != null ? trainType : ""))
+                .trim().toUpperCase();
+        if (combined.isEmpty()) return null;
+        if (combined.contains("VANDE BHARAT") || combined.contains("NAMO BHARAT")) {
+            return "TRAINSET";
+        }
+        if (combined.contains("RAJDHANI") || combined.contains("SHATABDI") || combined.contains("DURONTO")
+                || combined.contains("TEJAS") || combined.contains("HUMSAFAR") || combined.contains("GATIMAAN")
+                || combined.contains("AMRIT BHARAT") || combined.contains("ANTYODAYA") || combined.contains("VANDE")) {
+            return "LHB";
+        }
+        return null;
     }
 
     public static String normalizeSavedRakeType(String raw) {

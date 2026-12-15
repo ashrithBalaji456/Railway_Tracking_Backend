@@ -3623,10 +3623,6 @@ public class StationServiceImpl implements StationService {
                     : Map.of();
             String todayIst = disruptionLookupHelper != null ? disruptionLookupHelper.todayIst() : null;
 
-            if (rakeByNum.isEmpty() && disIdx.isEmpty()) {
-                return list;
-            }
-
             return list.stream().map(t -> {
                 String normNum = t.trainNumber() != null ? t.trainNumber().trim() : null;
                 String rake = normNum != null ? rakeByNum.get(normNum) : null;
@@ -3638,7 +3634,9 @@ public class StationServiceImpl implements StationService {
                     String expectedOrigin = DisruptionLookupHelper.computeOriginDate(todayIst, dayOffset);
                     dis = disruptionLookupHelper.resolve(disIdx, normNum, expectedOrigin, true);
                 }
-                String resolvedRake = rake != null ? rake : t.rakeType();
+                String resolvedRake = rake != null ? rake
+                        : (t.rakeType() != null ? t.rakeType()
+                        : TrainCategoryHelper.inferGuaranteedBoardRakeType(t.trainName(), t.trainType()));
                 String resolvedDisStatus = dis != null ? dis.status() : t.disruptionStatus();
                 String resolvedDisMsg = dis != null ? dis.message() : t.disruptionMessage();
                 if (Objects.equals(resolvedRake, t.rakeType())
@@ -3691,10 +3689,6 @@ public class StationServiceImpl implements StationService {
                     ? disruptionLookupHelper.loadActiveIndex()
                     : Map.of();
 
-            if (rakeByNum.isEmpty() && disIdx.isEmpty()) {
-                return response;
-            }
-
             List<LiveStationBoardResponse.LiveStationBoardTrain> enriched = response.trains().stream().map(t -> {
                 String normNum = t.trainNumber() != null ? t.trainNumber().trim() : null;
                 String rake = normNum != null ? rakeByNum.get(normNum) : null;
@@ -3702,7 +3696,9 @@ public class StationServiceImpl implements StationService {
                 if (normNum != null && !disIdx.isEmpty() && disruptionLookupHelper != null) {
                     dis = disruptionLookupHelper.resolve(disIdx, normNum, t.journeyDate(), true);
                 }
-                String resolvedRake = rake != null ? rake : t.rakeType();
+                String resolvedRake = rake != null ? rake
+                        : (t.rakeType() != null ? t.rakeType()
+                        : TrainCategoryHelper.inferGuaranteedBoardRakeType(t.trainName(), t.trainType()));
                 String resolvedDisStatus = dis != null ? dis.status() : t.disruptionStatus();
                 String resolvedDisMsg = dis != null ? dis.message() : t.disruptionMessage();
                 if (Objects.equals(resolvedRake, t.rakeType())

@@ -181,4 +181,52 @@ class BoardAndJourneyDisruptionEnrichmentTest {
         assertEquals("RESCHEDULED", tr.disruptionStatus());
         assertNotNull(tr.expectedArrival());
     }
+
+    @Test
+    void guaranteedRollingStockClassesShowLhbAndTrainsetOnLiveBoardWithoutExtraApis() {
+        java.time.ZonedDateTime nowIst = java.time.ZonedDateTime.now(IST);
+        String today = nowIst.toLocalDate().toString();
+        String t1Str = nowIst.plusHours(1).format(java.time.format.DateTimeFormatter.ofPattern("HH:mm"));
+        String t1Iso = nowIst.plusHours(1).format(java.time.format.DateTimeFormatter.ISO_OFFSET_DATE_TIME);
+
+        RailwayDataProvider provider = Mockito.mock(RailwayDataProvider.class);
+        LiveStationBoardResponse rawBoard = new LiveStationBoardResponse(
+                new LiveStationBoardResponse.StationInfo("BZA", "Vijayawada", "Vijayawada", 16.51, 80.62),
+                new LiveStationBoardResponse.WindowInfo("13:00", "21:00", 8),
+                List.of(
+                        new LiveStationBoardResponse.LiveStationBoardTrain(
+                                "20707", "Secunderabad Vande Bharat Exp", "Vande Bharat",
+                                new LiveStationBoardResponse.StationCodeName("SC", "SC"),
+                                new LiveStationBoardResponse.StationCodeName("VSKP", "VSKP"),
+                                StationPassType.STOPPING, t1Str, t1Str, t1Iso, t1Iso,
+                                0, "1", StationTrainLiveStatus.UPCOMING, "Daily", null, null, today),
+                        new LiveStationBoardResponse.LiveStationBoardTrain(
+                                "12437", "Secunderabad Rajdhani Exp", "Rajdhani",
+                                new LiveStationBoardResponse.StationCodeName("SC", "SC"),
+                                new LiveStationBoardResponse.StationCodeName("NZM", "NZM"),
+                                StationPassType.STOPPING, t1Str, t1Str, t1Iso, t1Iso,
+                                0, "2", StationTrainLiveStatus.UPCOMING, "Wed", null, null, today),
+                        new LiveStationBoardResponse.LiveStationBoardTrain(
+                                "12760", "Charminar SF Express", "Superfast",
+                                new LiveStationBoardResponse.StationCodeName("HYB", "HYB"),
+                                new LiveStationBoardResponse.StationCodeName("MS", "MS"),
+                                StationPassType.STOPPING, t1Str, t1Str, t1Iso, t1Iso,
+                                0, "3", StationTrainLiveStatus.UPCOMING, "Daily", null, null, today)
+                )
+        );
+        when(provider.getLiveStationBoardDetails("BZA", 8)).thenReturn(rawBoard);
+        when(provider.getStationBoard("BZA", true)).thenReturn(List.of());
+
+        StationRepository stationRepo = Mockito.mock(StationRepository.class);
+        TrainStationRepository tsRepo = Mockito.mock(TrainStationRepository.class);
+        TrainRepository trainRepo = Mockito.mock(TrainRepository.class);
+        when(trainRepo.findByTrainNumberIn(anyCollection())).thenReturn(List.of());
+
+        StationServiceImpl service = new StationServiceImpl(stationRepo, provider, tsRepo, trainRepo, null);
+        LiveStationBoardResponse res = service.getLiveStationBoardDetails("BZA", 8);
+
+        assertEquals("TRAINSET", res.trains().get(0).rakeType());
+        assertEquals("LHB", res.trains().get(1).rakeType());
+        assertNull(res.trains().get(2).rakeType(), "Unverified regular SF train should stay null until coach layout is fetched");
+    }
 }

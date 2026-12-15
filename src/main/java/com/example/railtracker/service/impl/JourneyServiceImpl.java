@@ -576,10 +576,6 @@ public class JourneyServiceImpl implements JourneyService {
             }
             boolean allowTodayFallback = normTravelDate != null && normTravelDate.equals(todayIst);
 
-            if (rakeByNum.isEmpty() && disIdx.isEmpty()) {
-                return options;
-            }
-
             final String resolvedTravelDate = normTravelDate;
             return options.stream().map(opt -> {
                 String t1 = opt.firstTrainNumber() != null ? opt.firstTrainNumber().trim() : null;
@@ -600,8 +596,12 @@ public class JourneyServiceImpl implements JourneyService {
                     dis2 = disruptionLookupHelper.resolve(disIdx, t2, expectedOrigin2, allowTodayFallback);
                 }
 
-                String finalR1 = r1 != null ? r1 : opt.firstTrainRakeType();
-                String finalR2 = r2 != null ? r2 : opt.secondTrainRakeType();
+                String finalR1 = r1 != null ? r1
+                        : (opt.firstTrainRakeType() != null ? opt.firstTrainRakeType()
+                        : TrainCategoryHelper.inferGuaranteedBoardRakeType(opt.firstTrainName(), null));
+                String finalR2 = r2 != null ? r2
+                        : (opt.secondTrainRakeType() != null ? opt.secondTrainRakeType()
+                        : (t2 != null ? TrainCategoryHelper.inferGuaranteedBoardRakeType(opt.secondTrainName(), null) : null));
                 String d1Status = dis1 != null ? dis1.status() : opt.firstTrainDisruptionStatus();
                 String d1Msg = dis1 != null ? dis1.message() : opt.firstTrainDisruptionMessage();
                 String d2Status = dis2 != null ? dis2.status() : opt.secondTrainDisruptionStatus();
