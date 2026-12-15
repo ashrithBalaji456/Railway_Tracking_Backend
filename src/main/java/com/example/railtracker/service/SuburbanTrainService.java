@@ -5,6 +5,7 @@ import com.example.railtracker.dto.StationBoardTrainDto;
 import com.example.railtracker.dto.SuburbanDtos.SuburbanCityDto;
 import com.example.railtracker.dto.SuburbanDtos.SuburbanTrainItemDto;
 import com.example.railtracker.dto.SuburbanDtos.SuburbanTrainsResponseDto;
+import com.example.railtracker.dto.TrainExceptionDTO;
 import com.example.railtracker.entity.Train;
 import com.example.railtracker.repository.TrainRepository;
 import org.slf4j.Logger;
@@ -62,6 +63,9 @@ public class SuburbanTrainService {
     private volatile CachedCities cachedCities;
     private final Map<String, CachedCityTrains> cityTrainsCache = new ConcurrentHashMap<>();
     private final Map<String, CachedCityTrains> stationLocalCache = new ConcurrentHashMap<>();
+
+    @Autowired(required = false)
+    private DisruptionLookupHelper disruptionLookupHelper;
 
     public SuburbanTrainService(RailwayDataProvider railwayDataProvider) {
         this(railwayDataProvider, null, null);
@@ -295,8 +299,33 @@ public class SuburbanTrainService {
             }
         }
         int limit = limitParam != null ? Math.max(1, Math.min(limitParam, MAX_LIMIT)) : DEFAULT_LIMIT;
-        List<SuburbanTrainItemDto> limited = items.stream().limit(limit).toList();
+        List<SuburbanTrainItemDto> limited = enrichWithDisruptions(items.stream().limit(limit).toList());
         return new SuburbanTrainsResponseDto("India", "All-India Local & MEMU Catalog", items.size(), limited.size(), true, now, limited);
+    }
+
+    private List<SuburbanTrainItemDto> enrichWithDisruptions(List<SuburbanTrainItemDto> items) {
+        if (items == null || items.isEmpty() || disruptionLookupHelper == null) {
+            return items;
+        }
+        try {
+            Map<String, List<TrainExceptionDTO>> disIdx = disruptionLookupHelper.loadActiveIndex();
+            if (disIdx.isEmpty()) {
+                return items;
+            }
+            String todayIst = disruptionLookupHelper.todayIst();
+            return items.stream().map(t -> {
+                DisruptionLookupHelper.ResolvedDisruption dis =
+                        disruptionLookupHelper.resolve(disIdx, t.trainNumber(), todayIst, true);
+                if (dis == null) return t;
+                return new SuburbanTrainItemDto(
+                        t.trainNumber(), t.trainName(), t.city(), t.lineTag(),
+                        t.sourceStation(), t.destinationStation(), t.scheduledTime(), t.isHalt(),
+                        dis.status(), dis.message());
+            }).toList();
+        } catch (Exception e) {
+            logger.debug("[SuburbanTrainService] Disruption enrichment skipped: {}", e.getMessage());
+            return items;
+        }
     }
 
     private SuburbanTrainsResponseDto buildFilteredResponse(
@@ -325,6 +354,7 @@ public class SuburbanTrainService {
                     .toList();
         }
 
+        filtered = enrichWithDisruptions(filtered);
         return new SuburbanTrainsResponseDto(
                 cityOrStation,
                 networkName,

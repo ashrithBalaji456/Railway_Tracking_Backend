@@ -12,6 +12,7 @@ import com.example.railtracker.dto.StationPassType;
 
 import com.example.railtracker.dto.StationTrainLiveStatus;
 
+import com.example.railtracker.dto.TrainExceptionDTO;
 import com.example.railtracker.dto.TrainLiveStatusDto;
 
 import com.example.railtracker.entity.Station;
@@ -24,6 +25,7 @@ import com.example.railtracker.repository.TrainStationRepository;
 
 import com.example.railtracker.entity.TrainStation;
 
+import com.example.railtracker.service.DisruptionLookupHelper;
 import com.example.railtracker.service.StationService;
 
 import com.example.railtracker.service.TrainService;
@@ -67,6 +69,8 @@ import java.util.HashSet;
 
 import java.util.HashMap;
 
+import java.util.Objects;
+
 import java.util.concurrent.ConcurrentHashMap;
 
 import java.util.stream.Collectors;
@@ -106,6 +110,10 @@ public class StationServiceImpl implements StationService {
     @Autowired(required = false)
 
     private org.springframework.cache.CacheManager cacheManager;
+
+    @Autowired(required = false)
+
+    private DisruptionLookupHelper disruptionLookupHelper;
 
     private final ConcurrentHashMap<String, Object> stationTrainsLocks = new ConcurrentHashMap<>();
 
@@ -458,6 +466,32 @@ public class StationServiceImpl implements StationService {
 
             DateTimeFormatter timeFmt) {
 
+        return tryBuildScheduledCandidate(sbt, candDate, schedTime, expectedJourneyDate, stationCode,
+                live, refStart, refEnd, timeFmt, null);
+    }
+
+    private LiveStationBoardResponse.LiveStationBoardTrain tryBuildScheduledCandidate(
+
+            StationBoardTrainDto sbt,
+
+            LocalDate candDate,
+
+            LocalTime schedTime,
+
+            String expectedJourneyDate,
+
+            String stationCode,
+
+            TrainLiveStatusDto live,
+
+            ZonedDateTime refStart,
+
+            ZonedDateTime refEnd,
+
+            DateTimeFormatter timeFmt,
+
+            Integer fallbackRescheduledDelay) {
+
         if (live != null && live.startDate() != null && !live.startDate().isBlank()) {
 
             try {
@@ -492,6 +526,15 @@ public class StationServiceImpl implements StationService {
         StationTrainLiveStatus status = state.status();
 
         Integer delay = state.delay();
+
+        if ((delay == null || delay <= 0)
+                && fallbackRescheduledDelay != null
+                && fallbackRescheduledDelay > 0
+                && status != StationTrainLiveStatus.ARRIVED
+                && status != StationTrainLiveStatus.AT_STATION
+                && status != StationTrainLiveStatus.DEPARTED) {
+            delay = fallbackRescheduledDelay;
+        }
 
         String actArr = state.actArr();
 
@@ -1169,7 +1212,7 @@ public class StationServiceImpl implements StationService {
 
         }
 
-        return enrichArrivalDays(liveBoard, stationCode);
+        return enrichStationBoardWithDbRakeTypes(enrichArrivalDays(liveBoard, stationCode));
 
     }
 
@@ -1427,6 +1470,10 @@ public class StationServiceImpl implements StationService {
 
         Map<String, Integer> departureDayMap = new HashMap<>();
 
+        Map<String, List<TrainExceptionDTO>> liveDisruptionIdx = disruptionLookupHelper != null
+                ? disruptionLookupHelper.loadActiveIndex()
+                : Map.of();
+
         if (scheduledTrains != null) {
 
             for (StationBoardTrainDto sbt : scheduledTrains) {
@@ -1535,9 +1582,22 @@ public class StationServiceImpl implements StationService {
                     TrainLiveStatusDto cachedLive = getCachedTrainLiveStatus(normNum, expectedJourneyDate, stationCode,
                             candDate, schedTime);
 
-                    boolean isPastCandidate = candPassage.isBefore(refStart.minusMinutes(2));
+                    Integer reschedDelay = null;
+                    if (!liveDisruptionIdx.isEmpty() && disruptionLookupHelper != null) {
+                        DisruptionLookupHelper.ResolvedDisruption dis =
+                                disruptionLookupHelper.resolve(liveDisruptionIdx, normNum, expectedJourneyDate, true);
+                        reschedDelay = DisruptionLookupHelper.resolveRescheduledDelayMinutes(dis, schedTime);
+                    }
 
-                    if (cachedLive == null && isPastCandidate) {
+                    boolean isPastCandidate = candPassage.isBefore(refStart.minusMinutes(2));
+                    boolean isReschedStillInsideWindow = false;
+                    if (reschedDelay != null && reschedDelay > 0) {
+                        ZonedDateTime reschedPassage = candPassage.plusMinutes(reschedDelay);
+                        isReschedStillInsideWindow = !reschedPassage.isBefore(refStart.minusMinutes(2))
+                                && !reschedPassage.isAfter(refEnd);
+                    }
+
+                    if (cachedLive == null && isPastCandidate && !isReschedStillInsideWindow) {
 
                         long minsInPast = Duration.between(candPassage, refStart).toMinutes();
 
@@ -1561,7 +1621,7 @@ public class StationServiceImpl implements StationService {
 
                             sbt, candDate, schedTime, expectedJourneyDate, stationCode,
 
-                            cachedLive, refStart, refEnd, timeFmt
+                            cachedLive, refStart, refEnd, timeFmt, reschedDelay
 
                     );
 
@@ -1817,6 +1877,25 @@ public class StationServiceImpl implements StationService {
 
                         platform = liveState.platform();
 
+                    }
+
+                    if ((delay == null || delay <= 0)
+                            && resolvedStatus != StationTrainLiveStatus.ARRIVED
+                            && resolvedStatus != StationTrainLiveStatus.AT_STATION
+                            && resolvedStatus != StationTrainLiveStatus.DEPARTED
+                            && !liveDisruptionIdx.isEmpty()
+                            && disruptionLookupHelper != null
+                            && t.trainNumber() != null) {
+                        LocalTime schRef = parseLocalTime(t.scheduledArrival());
+                        if (schRef == null) {
+                            schRef = parseLocalTime(t.scheduledDeparture());
+                        }
+                        DisruptionLookupHelper.ResolvedDisruption dis = disruptionLookupHelper.resolve(
+                                liveDisruptionIdx, t.trainNumber().trim(), effectiveJourneyDate, true);
+                        Integer reschedDelay = DisruptionLookupHelper.resolveRescheduledDelayMinutes(dis, schRef);
+                        if (reschedDelay != null && reschedDelay > 0) {
+                            delay = reschedDelay;
+                        }
                     }
 
                     // Precedence 1: Confirmed departure telemetry -> DEPARTED
@@ -3514,92 +3593,135 @@ public class StationServiceImpl implements StationService {
     }
 
     private List<StationBoardTrainDto> enrichStationBoardWithDbRakeTypes(List<StationBoardTrainDto> list) {
-        if (list == null || list.isEmpty() || trainRepository == null) {
+        if (list == null || list.isEmpty()) {
             return list;
         }
         try {
-            Set<String> nums = new HashSet<>();
-            for (StationBoardTrainDto t : list) {
-                if (t.trainNumber() != null && !t.trainNumber().isBlank()) {
-                    nums.add(t.trainNumber().trim());
-                }
-            }
-            if (nums.isEmpty())
-                return list;
-            List<com.example.railtracker.entity.Train> dbTrains = trainRepository.findByTrainNumberIn(nums);
-            if (dbTrains == null || dbTrains.isEmpty())
-                return list;
-
             Map<String, String> rakeByNum = new HashMap<>();
-            for (com.example.railtracker.entity.Train dbTrain : dbTrains) {
-                String rake = TrainCategoryHelper.resolveSavedRakeType(dbTrain);
-                if (rake != null && dbTrain.getTrainNumber() != null) {
-                    rakeByNum.put(dbTrain.getTrainNumber().trim(), rake);
+            if (trainRepository != null) {
+                Set<String> nums = new HashSet<>();
+                for (StationBoardTrainDto t : list) {
+                    if (t.trainNumber() != null && !t.trainNumber().isBlank()) {
+                        nums.add(t.trainNumber().trim());
+                    }
+                }
+                if (!nums.isEmpty()) {
+                    List<com.example.railtracker.entity.Train> dbTrains = trainRepository.findByTrainNumberIn(nums);
+                    if (dbTrains != null) {
+                        for (com.example.railtracker.entity.Train dbTrain : dbTrains) {
+                            String rake = TrainCategoryHelper.resolveSavedRakeType(dbTrain);
+                            if (rake != null && dbTrain.getTrainNumber() != null) {
+                                rakeByNum.put(dbTrain.getTrainNumber().trim(), rake);
+                            }
+                        }
+                    }
                 }
             }
-            if (rakeByNum.isEmpty())
+
+            Map<String, List<TrainExceptionDTO>> disIdx = disruptionLookupHelper != null
+                    ? disruptionLookupHelper.loadActiveIndex()
+                    : Map.of();
+            String todayIst = disruptionLookupHelper != null ? disruptionLookupHelper.todayIst() : null;
+
+            if (rakeByNum.isEmpty() && disIdx.isEmpty()) {
                 return list;
+            }
 
             return list.stream().map(t -> {
-                String rake = t.trainNumber() != null ? rakeByNum.get(t.trainNumber().trim()) : null;
-                if (rake == null)
+                String normNum = t.trainNumber() != null ? t.trainNumber().trim() : null;
+                String rake = normNum != null ? rakeByNum.get(normNum) : null;
+                DisruptionLookupHelper.ResolvedDisruption dis = null;
+                if (normNum != null && !disIdx.isEmpty() && disruptionLookupHelper != null) {
+                    Integer dayOffset = (t.departureDay() != null && t.departureDay() > 0)
+                            ? t.departureDay()
+                            : t.arrivalDay();
+                    String expectedOrigin = DisruptionLookupHelper.computeOriginDate(todayIst, dayOffset);
+                    dis = disruptionLookupHelper.resolve(disIdx, normNum, expectedOrigin, true);
+                }
+                String resolvedRake = rake != null ? rake : t.rakeType();
+                String resolvedDisStatus = dis != null ? dis.status() : t.disruptionStatus();
+                String resolvedDisMsg = dis != null ? dis.message() : t.disruptionMessage();
+                if (Objects.equals(resolvedRake, t.rakeType())
+                        && Objects.equals(resolvedDisStatus, t.disruptionStatus())
+                        && Objects.equals(resolvedDisMsg, t.disruptionMessage())) {
                     return t;
+                }
                 return new StationBoardTrainDto(
                         t.trainNumber(), t.trainName(), t.trainType(), t.runningDays(),
                         t.sourceStation(), t.destinationStation(),
                         t.scheduledArrival(), t.scheduledDeparture(),
                         t.actualArrival(), t.actualDeparture(),
                         t.delayMinutes(), t.stopType(), t.isHalt(), t.currentStatus(),
-                        t.arrivalDay(), t.departureDay(), t.platform(), rake);
+                        t.arrivalDay(), t.departureDay(), t.platform(),
+                        resolvedRake, resolvedDisStatus, resolvedDisMsg);
             }).collect(Collectors.toList());
         } catch (Exception e) {
-            logger.debug("Skipped DB rakeType enrichment for station board: {}", e.getMessage());
+            logger.debug("Skipped DB rakeType/disruption enrichment for station board: {}", e.getMessage());
             return list;
         }
     }
 
     private LiveStationBoardResponse enrichLiveBoardWithDbRakeTypes(LiveStationBoardResponse response) {
-        if (response == null || response.trains() == null || response.trains().isEmpty() || trainRepository == null) {
+        if (response == null || response.trains() == null || response.trains().isEmpty()) {
             return response;
         }
         try {
-            Set<String> nums = new HashSet<>();
-            for (LiveStationBoardResponse.LiveStationBoardTrain t : response.trains()) {
-                if (t.trainNumber() != null && !t.trainNumber().isBlank()) {
-                    nums.add(t.trainNumber().trim());
-                }
-            }
-            if (nums.isEmpty())
-                return response;
-            List<com.example.railtracker.entity.Train> dbTrains = trainRepository.findByTrainNumberIn(nums);
-            if (dbTrains == null || dbTrains.isEmpty())
-                return response;
-
             Map<String, String> rakeByNum = new HashMap<>();
-            for (com.example.railtracker.entity.Train dbTrain : dbTrains) {
-                String rake = TrainCategoryHelper.resolveSavedRakeType(dbTrain);
-                if (rake != null && dbTrain.getTrainNumber() != null) {
-                    rakeByNum.put(dbTrain.getTrainNumber().trim(), rake);
+            if (trainRepository != null) {
+                Set<String> nums = new HashSet<>();
+                for (LiveStationBoardResponse.LiveStationBoardTrain t : response.trains()) {
+                    if (t.trainNumber() != null && !t.trainNumber().isBlank()) {
+                        nums.add(t.trainNumber().trim());
+                    }
+                }
+                if (!nums.isEmpty()) {
+                    List<com.example.railtracker.entity.Train> dbTrains = trainRepository.findByTrainNumberIn(nums);
+                    if (dbTrains != null) {
+                        for (com.example.railtracker.entity.Train dbTrain : dbTrains) {
+                            String rake = TrainCategoryHelper.resolveSavedRakeType(dbTrain);
+                            if (rake != null && dbTrain.getTrainNumber() != null) {
+                                rakeByNum.put(dbTrain.getTrainNumber().trim(), rake);
+                            }
+                        }
+                    }
                 }
             }
-            if (rakeByNum.isEmpty())
+
+            Map<String, List<TrainExceptionDTO>> disIdx = disruptionLookupHelper != null
+                    ? disruptionLookupHelper.loadActiveIndex()
+                    : Map.of();
+
+            if (rakeByNum.isEmpty() && disIdx.isEmpty()) {
                 return response;
+            }
 
             List<LiveStationBoardResponse.LiveStationBoardTrain> enriched = response.trains().stream().map(t -> {
-                String rake = t.trainNumber() != null ? rakeByNum.get(t.trainNumber().trim()) : null;
-                if (rake == null)
+                String normNum = t.trainNumber() != null ? t.trainNumber().trim() : null;
+                String rake = normNum != null ? rakeByNum.get(normNum) : null;
+                DisruptionLookupHelper.ResolvedDisruption dis = null;
+                if (normNum != null && !disIdx.isEmpty() && disruptionLookupHelper != null) {
+                    dis = disruptionLookupHelper.resolve(disIdx, normNum, t.journeyDate(), true);
+                }
+                String resolvedRake = rake != null ? rake : t.rakeType();
+                String resolvedDisStatus = dis != null ? dis.status() : t.disruptionStatus();
+                String resolvedDisMsg = dis != null ? dis.message() : t.disruptionMessage();
+                if (Objects.equals(resolvedRake, t.rakeType())
+                        && Objects.equals(resolvedDisStatus, t.disruptionStatus())
+                        && Objects.equals(resolvedDisMsg, t.disruptionMessage())) {
                     return t;
+                }
                 return new LiveStationBoardResponse.LiveStationBoardTrain(
                         t.trainNumber(), t.trainName(), t.trainType(), t.source(), t.destination(),
                         t.passType(), t.scheduledArrival(), t.scheduledDeparture(),
                         t.expectedArrival(), t.expectedDeparture(), t.delayMinutes(),
                         t.platform(), t.liveStatus(), t.runningDays(),
-                        t.actualArrival(), t.actualDeparture(), t.journeyDate(), rake);
+                        t.actualArrival(), t.actualDeparture(), t.journeyDate(),
+                        resolvedRake, resolvedDisStatus, resolvedDisMsg);
             }).collect(Collectors.toList());
 
             return new LiveStationBoardResponse(response.station(), response.window(), enriched);
         } catch (Exception e) {
-            logger.debug("Skipped DB rakeType enrichment for live station board: {}", e.getMessage());
+            logger.debug("Skipped DB rakeType/disruption enrichment for live station board: {}", e.getMessage());
             return response;
         }
     }

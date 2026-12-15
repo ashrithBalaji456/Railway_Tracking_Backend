@@ -1,0 +1,184 @@
+package com.example.railtracker.service;
+
+import com.example.railtracker.client.RailwayDataProvider;
+import com.example.railtracker.dto.*;
+import com.example.railtracker.dto.SuburbanDtos.SuburbanTrainsResponseDto;
+import com.example.railtracker.repository.StationRepository;
+import com.example.railtracker.repository.TrainRepository;
+import com.example.railtracker.repository.TrainStationRepository;
+import com.example.railtracker.service.impl.JourneyServiceImpl;
+import com.example.railtracker.service.impl.StationServiceImpl;
+import org.junit.jupiter.api.Test;
+import org.mockito.Mockito;
+import org.springframework.test.util.ReflectionTestUtils;
+
+import java.time.LocalDate;
+import java.time.LocalTime;
+import java.time.ZoneId;
+import java.util.List;
+
+import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.*;
+import static org.mockito.Mockito.*;
+
+class BoardAndJourneyDisruptionEnrichmentTest {
+
+    private static final ZoneId IST = ZoneId.of("Asia/Kolkata");
+
+    @Test
+    void liveStationBoardEnrichesCancelledAndDivertedInSingleBatch() {
+        java.time.ZonedDateTime nowIst = java.time.ZonedDateTime.now(IST);
+        String today = nowIst.toLocalDate().toString();
+        String t1Str = nowIst.plusHours(1).format(java.time.format.DateTimeFormatter.ofPattern("HH:mm"));
+        String t2Str = nowIst.plusHours(2).format(java.time.format.DateTimeFormatter.ofPattern("HH:mm"));
+        String t1Iso = nowIst.plusHours(1).format(java.time.format.DateTimeFormatter.ISO_OFFSET_DATE_TIME);
+        String t2Iso = nowIst.plusHours(2).format(java.time.format.DateTimeFormatter.ISO_OFFSET_DATE_TIME);
+        TrainDisruptionService disruptionService = Mockito.mock(TrainDisruptionService.class);
+        when(disruptionService.getExceptions("ALL", null, false)).thenReturn(List.of(
+                new TrainExceptionDTO("12724", "Telangana Exp", "SF", today, "HYB", "Hyderabad", "NDLS", "New Delhi",
+                        "CANCELLED", "CANCELLED", "Cancelled for track maintenance", List.of(), null),
+                new TrainExceptionDTO("17034", "Singareni MEMU", "MEMU", today, "BPQ", "Balharshah", "BDCR", "Bhadrachalam",
+                        "PARTIALLY_CANCELLED", "PARTIALLY_CANCELLED", "Short terminated at MCI", List.of(), null)
+        ));
+        DisruptionLookupHelper helper = new DisruptionLookupHelper(disruptionService);
+
+        RailwayDataProvider provider = Mockito.mock(RailwayDataProvider.class);
+        LiveStationBoardResponse rawBoard = new LiveStationBoardResponse(
+                new LiveStationBoardResponse.StationInfo("MCI", "Mancherial", "Mancherial", 18.87, 79.44),
+                new LiveStationBoardResponse.WindowInfo("13:00", "21:00", 8),
+                List.of(
+                        new LiveStationBoardResponse.LiveStationBoardTrain(
+                                "12724", "Telangana Exp", "SF",
+                                new LiveStationBoardResponse.StationCodeName("HYB", "HYB"),
+                                new LiveStationBoardResponse.StationCodeName("NDLS", "NDLS"),
+                                StationPassType.STOPPING, t1Str, t1Str, t1Iso, t1Iso,
+                                0, "1", StationTrainLiveStatus.UPCOMING, "Daily", null, null, today),
+                        new LiveStationBoardResponse.LiveStationBoardTrain(
+                                "17034", "Singareni MEMU", "MEMU",
+                                new LiveStationBoardResponse.StationCodeName("BPQ", "BPQ"),
+                                new LiveStationBoardResponse.StationCodeName("BDCR", "BDCR"),
+                                StationPassType.STOPPING, t2Str, t2Str, t2Iso, t2Iso,
+                                0, "2", StationTrainLiveStatus.UPCOMING, "Daily", null, null, today)
+                )
+        );
+        when(provider.getLiveStationBoardDetails("MCI", 8)).thenReturn(rawBoard);
+        when(provider.getStationBoard("MCI", true)).thenReturn(List.of());
+
+        StationRepository stationRepo = Mockito.mock(StationRepository.class);
+        TrainStationRepository tsRepo = Mockito.mock(TrainStationRepository.class);
+        TrainRepository trainRepo = Mockito.mock(TrainRepository.class);
+        when(trainRepo.findByTrainNumberIn(anyCollection())).thenReturn(List.of());
+
+        StationServiceImpl service = new StationServiceImpl(stationRepo, provider, tsRepo, trainRepo, null);
+        ReflectionTestUtils.setField(service, "disruptionLookupHelper", helper);
+
+        LiveStationBoardResponse res = service.getLiveStationBoardDetails("MCI", 8);
+        assertEquals(2, res.trains().size());
+        assertEquals("CANCELLED", res.trains().get(0).disruptionStatus());
+        assertTrue(res.trains().get(0).disruptionMessage().contains("track maintenance"));
+        assertEquals("PARTIALLY_CANCELLED", res.trains().get(1).disruptionStatus());
+        assertTrue(res.trains().get(1).disruptionMessage().contains("Short terminated at MCI"));
+
+        // Single batch lookup for all trains on the board
+        verify(disruptionService, times(1)).getExceptions("ALL", null, false);
+    }
+
+    @Test
+    void trainsBetweenStationsAndLocalTrainsEnrichBothLegsInSingleBatch() {
+        String today = LocalDate.now(IST).toString();
+        TrainDisruptionService disruptionService = Mockito.mock(TrainDisruptionService.class);
+        when(disruptionService.getExceptions("ALL", null, false)).thenReturn(List.of(
+                new TrainExceptionDTO("12760", "Charminar Exp", "SF", today, "HYB", "Hyderabad", "MAS", "Chennai",
+                        "DIVERTED", "DIVERTED", "Diverted via GNT", List.of(), null),
+                new TrainExceptionDTO("67268", "Kazipet MEMU", "MEMU", today, "BPQ", "Balharshah", "KZJ", "Kazipet",
+                        "CANCELLED", "CANCELLED", "Cancelled today", List.of(), null)
+        ));
+        DisruptionLookupHelper helper = new DisruptionLookupHelper(disruptionService);
+
+        RailwayDataProvider provider = Mockito.mock(RailwayDataProvider.class);
+        when(provider.planMultiStopJourneys(anyList(), isNull(), eq(1))).thenReturn(List.of(
+                new JourneyOptionDto(true, "12760", "Charminar Exp", "MCI", "Mancherial", LocalTime.of(19, 0),
+                        "KZJ", "Kazipet", LocalTime.of(21, 0), null, null, null, null, null, null,
+                        0, null, 120, "Daily", null, 120.0, null, 120.0),
+                new JourneyOptionDto(false, "67268", "Kazipet MEMU", "MCI", "Mancherial", LocalTime.of(14, 0),
+                        "SC", "Secunderabad", LocalTime.of(20, 0), "12760", "Charminar Exp", "KZJ", "Kazipet",
+                        LocalTime.of(16, 30), LocalTime.of(17, 0), 30, null, 360, "Daily", "Daily", 100.0, 130.0, 230.0)
+        ));
+
+        TrainStationRepository tsRepo = Mockito.mock(TrainStationRepository.class);
+        StationRepository stRepo = Mockito.mock(StationRepository.class);
+        TrainRepository trainRepo = Mockito.mock(TrainRepository.class);
+        when(tsRepo.findByStationCodeWithDetails(anyString())).thenReturn(List.of());
+        when(trainRepo.findByTrainNumberIn(anyCollection())).thenReturn(List.of());
+
+        JourneyServiceImpl journeyService = new JourneyServiceImpl(tsRepo, provider, stRepo, trainRepo);
+        ReflectionTestUtils.setField(journeyService, "disruptionLookupHelper", helper);
+
+        List<JourneyOptionDto> options = journeyService.planJourney("MCI", "KZJ", null, false);
+        JourneyOptionDto direct = options.stream().filter(o -> o.direct() && "12760".equals(o.firstTrainNumber())).findFirst().orElseThrow();
+        JourneyOptionDto connecting = options.stream().filter(o -> !o.direct() && "67268".equals(o.firstTrainNumber())).findFirst().orElseThrow();
+
+        assertEquals("DIVERTED", direct.firstTrainDisruptionStatus());
+        assertEquals("CANCELLED", connecting.firstTrainDisruptionStatus());
+        assertEquals("DIVERTED", connecting.secondTrainDisruptionStatus());
+
+        // Verify SuburbanTrainService enriches cached local board dynamically without hitting RailRadar again
+        when(provider.getLocalTrainsByCity("Hyderabad")).thenReturn(
+                java.util.Map.of("67268", "Kazipet MEMU")
+        );
+        SuburbanTrainService localService = new SuburbanTrainService(provider);
+        ReflectionTestUtils.setField(localService, "disruptionLookupHelper", helper);
+
+        SuburbanTrainsResponseDto localRes = localService.getLocalTrains("hyderabad", null, 50);
+        assertEquals(1, localRes.trains().size());
+        assertEquals("CANCELLED", localRes.trains().get(0).disruptionStatus());
+        assertEquals("Cancelled today", localRes.trains().get(0).disruptionMessage());
+    }
+
+    @Test
+    void rescheduledTrainWithoutLiveDelayShiftsExpectedTimeAndSurvivesWindow() {
+        java.time.ZonedDateTime nowIst = java.time.ZonedDateTime.now(IST);
+        String today = nowIst.toLocalDate().toString();
+        // Train was scheduled 1 hour ago, rescheduled by 2 hrs -> expected 1 hour from now (inside live window!)
+        java.time.LocalTime schTime = nowIst.minusHours(1).toLocalTime();
+        String schStr = schTime.format(java.time.format.DateTimeFormatter.ofPattern("HH:mm"));
+        // Keep test deterministic across midnight rollover boundaries by shifting window test only if same day
+        if (nowIst.getHour() < 2) return;
+
+        TrainDisruptionService disruptionService = Mockito.mock(TrainDisruptionService.class);
+        when(disruptionService.getExceptions("ALL", null, false)).thenReturn(List.of(
+                new TrainExceptionDTO("12791", "Secunderabad Exp", "SF", today, "DNR", "Danapur", "SC", "Secunderabad",
+                        "RESCHEDULED", "RESCHEDULED", "Rescheduled by 2 hrs from origin", List.of(), null)
+        ));
+        DisruptionLookupHelper helper = new DisruptionLookupHelper(disruptionService);
+
+        RailwayDataProvider provider = Mockito.mock(RailwayDataProvider.class);
+        LiveStationBoardResponse rawBoard = new LiveStationBoardResponse(
+                new LiveStationBoardResponse.StationInfo("MCI", "Mancherial", "Mancherial", 18.87, 79.44),
+                new LiveStationBoardResponse.WindowInfo("13:00", "21:00", 8),
+                List.of(new LiveStationBoardResponse.LiveStationBoardTrain(
+                        "12791", "Secunderabad Exp", "SF",
+                        new LiveStationBoardResponse.StationCodeName("DNR", "DNR"),
+                        new LiveStationBoardResponse.StationCodeName("SC", "SC"),
+                        StationPassType.STOPPING, schStr, schStr, null, null,
+                        0, "1", StationTrainLiveStatus.SCHEDULED, "Daily", null, null, today))
+        );
+        when(provider.getLiveStationBoardDetails("MCI", 8)).thenReturn(rawBoard);
+        when(provider.getStationBoard("MCI", true)).thenReturn(List.of());
+
+        StationRepository stationRepo = Mockito.mock(StationRepository.class);
+        TrainStationRepository tsRepo = Mockito.mock(TrainStationRepository.class);
+        TrainRepository trainRepo = Mockito.mock(TrainRepository.class);
+        when(trainRepo.findByTrainNumberIn(anyCollection())).thenReturn(List.of());
+
+        StationServiceImpl service = new StationServiceImpl(stationRepo, provider, tsRepo, trainRepo, null);
+        ReflectionTestUtils.setField(service, "disruptionLookupHelper", helper);
+
+        LiveStationBoardResponse res = service.getLiveStationBoardDetails("MCI", 8);
+        assertEquals(1, res.trains().size());
+        LiveStationBoardResponse.LiveStationBoardTrain tr = res.trains().get(0);
+        assertEquals(120, tr.delayMinutes());
+        assertEquals("RESCHEDULED", tr.disruptionStatus());
+        assertNotNull(tr.expectedArrival());
+    }
+}

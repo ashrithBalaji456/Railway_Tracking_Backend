@@ -20,10 +20,25 @@ public class SuburbanDtos {
             String sourceStation,
             String destinationStation,
             String scheduledTime,
-            Boolean isHalt
+            Boolean isHalt,
+            String disruptionStatus,
+            String disruptionMessage
     ) {
+        public SuburbanTrainItemDto(
+                String trainNumber,
+                String trainName,
+                String city,
+                String lineTag,
+                String sourceStation,
+                String destinationStation,
+                String scheduledTime,
+                Boolean isHalt
+        ) {
+            this(trainNumber, trainName, city, lineTag, sourceStation, destinationStation, scheduledTime, isHalt, null, null);
+        }
+
         public SuburbanTrainItemDto(String trainNumber, String trainName, String city, String lineTag) {
-            this(trainNumber, trainName, city, lineTag, null, null, null, true);
+            this(trainNumber, trainName, city, lineTag, null, null, null, true, null, null);
         }
     }
 

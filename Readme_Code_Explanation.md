@@ -124,8 +124,12 @@ This document is engineered for software engineers, systems architects, students
 22. [🏙️ Multi-Station Corridor Clusters & Dynamic Nearby Discovery Engine](#22-multi-station-corridor-clusters--dynamic-nearby-discovery-engine)
 23. [🔄 Scheduled 24-Hour Compressed Train Catalog Sync & Live Registry Fallback](#23-scheduled-24-hour-compressed-train-catalog-sync--live-registry-fallback)
 24. [📡 Quota-Safe Regional Live Radar Engine (`RadarService` & `/api/v1/stations/radar`)](#24-quota-safe-regional-live-radar-engine-radarservice--apiv1stationsradar)
-25. [🚊 Pan-India Suburban, MEMU/DEMU & Local Train Discovery (`SuburbanTrainService`)](#25-pan-india-suburban-memudemu--local-train-discovery-suburbantrainservice)
-26. [⚡ Quota-Saving Caching Fallback, N+1 Elimination & Partial-Cancellation Disruption Handling](#26-quota-saving-caching-fallback--route-deduplication-cacheconfig-railradardataprovider-trainserviceimpl)
+25. [Pan-India Suburban, MEMU/DEMU & Local Train Discovery (`SuburbanTrainService`)](#25-pan-india-suburban-memudemu--local-train-discovery-suburbantrainservice)
+26. [Quota-Saving Caching Fallback, N+1 Elimination & Partial-Cancellation Disruption Handling](#26-quota-saving-caching-fallback--route-deduplication-cacheconfig-railradardataprovider-trainserviceimpl)
+27. [Dynamic NSG Category Sync & Live Board Reconciliation Ledger (`DataInitializer`, `StationServiceImpl`)](#27-dynamic-nsg-category-sync--live-board-reconciliation-ledger-datainitializer-stationserviceimpl)
+28. [HTML Newsletter Digest, Dynamic Public URLs & Multi-Day Active Disruptions (`BrevoEmailService`, `TrainDisruptionServiceImpl`)](#28-html-newsletter-digest-dynamic-public-urls--multi-day-active-disruptions-brevoemailservice-traindisruptionserviceimpl)
+29. [LHB/ICF/Trainset Coach Composition APIs & 30-Day PostgreSQL Persistence (`Train`, `TrainServiceImpl`)](#29-lhbicftrainset-coach-composition-apis--30-day-postgresql-persistence-train-trainserviceimpl)
+30. [Zero-API Batch Disruption Enrichment & Reschedule Time Shifting (`DisruptionLookupHelper`, `StationServiceImpl`, `JourneyServiceImpl`, `SuburbanTrainService`)](#30-zero-api-batch-disruption-enrichment--reschedule-time-shifting-disruptionlookuphelper-stationserviceimpl-journeyserviceimpl-suburbantrainservice)
 
 ## 1. High-Level Architecture & Request Flow
 
@@ -3505,6 +3509,61 @@ Because RailRadar's public API has no pan-India bounding-box live stream, `Radar
 ### 26.4. Short-Originated, Short-Terminated & Partially Cancelled Disruption Mapping (`RailRadarClient`, `TrainDisruptionServiceImpl`)
 - Enhanced `RailRadarClient.java` and `TrainDisruptionServiceImpl.java` to cleanly map and persist short-originated, short-terminated, diverted, and partially cancelled train statuses along with impacted source/destination bounds and PostgreSQL date-indexed persistence.
 - Verified with `RailRadarClientLiveStatusMappingTest` and `TrainDisruptionServiceDbPersistenceTest`.
+
+---
+
+## 27. Dynamic NSG Category Sync & Live Board Reconciliation Ledger (`DataInitializer`, `StationServiceImpl`)
+
+### 27.1. Startup NSG Station Category Sync (`750ec9e`)
+- Updated `stations_data.json`, `DataInitializer.java`, `RadarService.java`, and `JourneyServiceImpl.java` to normalize hyphenated `NSG-1` through `NSG-6` tags consistently and sync updated commercial hub categories into PostgreSQL on boot.
+
+### 27.2. Snapshot Ledger Reconciliation & Realistic Dwell / Departed Windows (`beb872d`)
+- **`stationSnapshotLedger` (`StationServiceImpl.java`):** Maintains a `150`-minute rolling ledger (`LEDGER_RETENTION_MINUTES = 150`) of trains seen at each station (`collectDisappearedLedgerTrains`) so trains dropped prematurely from upstream `/stations/{code}/live` responses are recovered and reconciled via cached live status or up to `MAX_LIVE_PROBES_PER_REFRESH = 4` prioritized probes.
+- **Explicit Dwell & Retention Guardrails:**
+  - `DEPARTED_RETENTION_MINUTES = 20`: Keeps recently departed trains visible for `20` minutes after `actualDeparture`.
+  - `STOPPING_DWELL_RETENTION_MINUTES = 120`: Retains un-departed continuing stopping trains up to `2` hours (with a `180`-minute arrival sanity cap), and `TERMINATING_DWELL_RETENTION_MINUTES = 30` for terminating services.
+  - `PASS_THROUGH_DWELL_RETENTION_MINUTES = 20` & `PASS_THROUGH_FEED_STALE_MINUTES = 15`: Shows unscheduled crossing/signal halts for non-stopping trains while capping stale ghost halts.
+  - Supports up to `36`-hour lookback (`candPassage.isBefore(refStart.minusHours(36))`) for heavily delayed multi-day rakes.
+- Verified by `StationServiceLiveBoardReconciliationTest` and `LiveStationBoardControllerTest`.
+
+---
+
+## 28. HTML Newsletter Digest, Dynamic Public URLs & Multi-Day Active Disruptions (`BrevoEmailService`, `TrainDisruptionServiceImpl`)
+
+### 28.1. Weekly Newsletter HTML Email & Deep-Link URL Fixes (`ef20264`)
+- Rebuilt weekly newsletter markup in `BrevoEmailService.java` using email-client-safe nested `<table>` inline HTML styling (eliminating broken dark CSS layouts), extracted curated travel tips and balanced story selection in `BlogDigestRotatorService.java`, and parameterized `app.frontend.public-url` in `application.yml` so email links point cleanly to the live Vercel frontend.
+- Verified by `WeeklyNewsletterDigestTest`.
+
+### 28.2. Multi-Day Active Sync Batch for Today Disruptions (`6414f57`)
+- Added `findLatestFetchedAt` and `findByFetchedAtGreaterThanEqualOrderByPrimaryTypeAscTrainNumberAsc` to `TrainDisruptionRecordRepository` so `TrainDisruptionServiceImpl.getExceptions("ALL", null, false)` serves the complete latest active disruption batch (including multi-day trains originating 1–2 days earlier that remain disrupted today), while date-filtered queries continue returning exact `effectiveDate` snapshots.
+- Verified by `TrainDisruptionServiceDbPersistenceTest`.
+
+---
+
+## 29. LHB/ICF/Trainset Coach Composition APIs & 30-Day PostgreSQL Persistence (`Train`, `TrainServiceImpl`)
+
+### 29.1. Coach Layout & Station-Orientation Endpoints (`6589350`)
+- Added `GET /api/v1/trains/{trainNumber}/coaches` and `GET /api/v1/trains/{trainNumber}/coaches/station/{stationCode}` in `TrainController`, `TrainService`, `TrainServiceImpl`, `RailwayDataProvider`, `RailRadarDataProvider`, and `RailRadarClient`, returning structured `CoachCompositionDto` payloads (`rakeType`, engine reversal flag, platform, and ordered coach positions).
+- Annotated `@Cacheable` entries `train:coaches` and `train:coaches:station` in `CacheConfig.java` alongside `TrainCategoryHelper.resolveSavedRakeType` batch enrichment across `StationBoardTrainDto`, `LiveStationBoardResponse.LiveStationBoardTrain`, `JourneyOptionDto`, and `TrainDto`.
+
+### 29.2. Zero-Repeat-API 30-Day Database Caching (`f435622`)
+- Extended `Train.java` (`rakeType`, `coachCompositionJson`, `coachLayoutFetchedAt`, and `stationCoachesJson`) and `TrainServiceImpl.java` so both the base train coach formation **and** per-station engine reversal / platform records are cached inside PostgreSQL for **30 days** — avoiding repeated RailRadar coach API calls across subsequent days for the same train or station.
+- Verified by `CoachCompositionServiceTest`.
+
+---
+
+## 30. Zero-API Batch Disruption Enrichment & Reschedule Time Shifting (`DisruptionLookupHelper`, `StationServiceImpl`, `JourneyServiceImpl`, `SuburbanTrainService`)
+
+### 30.1. Shared O(1) Batch Disruption Resolver (`DisruptionLookupHelper.java`)
+- Centralized disruption lookup in `@Component DisruptionLookupHelper` backed by `TrainDisruptionService`:
+  - `loadActiveIndex()` loads today's active batch once and memoizes it per bean instance for `60s`, building a `Map<String, List<TrainExceptionDTO>>` (`O(E)`) and resolving individual trains in `O(1)` memory with **0 N+1 SQL queries** and **0 extra RailRadar calls**.
+  - `loadIndexForTravelDate(travelDate)` and `computeOriginDate(travelDateIso, dayOffsetAtStation)` resolve multi-day rakes originating yesterday/day-before when passing intermediate stations today, while `allowTodayFallback = false` prevents future dates from showing today's cancellations falsely.
+
+### 30.2. Cross-Board Enrichment & Rescheduled Expected Time Calculation
+- **Station Boards (`StationServiceImpl.java`):** Enriches both `StationBoardTrainDto` (scheduled timetable) and `LiveStationBoardResponse.LiveStationBoardTrain` (live board) in the same single stream pass as DB `rakeType` enrichment (so cached boards always display fresh disruption status).
+- **Reschedule Offset Shifting (`Scenario B`):** Even when live telemetry reports `delayMinutes = 0` or `null` before departure, `DisruptionLookupHelper.parseRescheduledDelayMinutes` / `resolveRescheduledDelayMinutes` extracts `"Rescheduled by X hrs Y mins"`, `"by HH:MM hrs"`, `"by X mins"`, or `"Rescheduled to HH:MM"` from `disruptionMessage`; `StationServiceImpl` applies that offset inside both `tryBuildScheduledCandidate` and `getLiveStationBoardDetails` so a `1:00 PM` train rescheduled by 2 hours stays visible in the live window and shifts to `3:00 PM` (`15:00`).
+- **Trains Between Stations & Local Trains (`JourneyServiceImpl.java`, `SuburbanTrainService.java`):** Enriches `JourneyOptionDto` (Direct trains plus both Leg 1 and Leg 2 of 2-leg connecting journeys, reusing in-memory `sourceHalts` day offsets with zero extra DB queries) and `SuburbanDtos.SuburbanTrainItemDto` dynamically after 24-hour cache lookup.
+- Verified by `DisruptionLookupHelperTest`, `BoardAndJourneyDisruptionEnrichmentTest`, `StationServiceLiveBoardReconciliationTest`, and `CoachCompositionServiceTest` (`23/23` passing).
 
 
 

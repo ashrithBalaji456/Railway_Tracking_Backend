@@ -45,8 +45,34 @@ public record LiveStationBoardResponse(
         String actualArrival,
         String actualDeparture,
         String journeyDate,
-        String rakeType
+        String rakeType,
+        String disruptionStatus,
+        String disruptionMessage
     ) {
+        public LiveStationBoardTrain(
+            String trainNumber,
+            String trainName,
+            String trainType,
+            StationCodeName source,
+            StationCodeName destination,
+            StationPassType passType,
+            String scheduledArrival,
+            String scheduledDeparture,
+            String expectedArrival,
+            String expectedDeparture,
+            Integer delayMinutes,
+            String platform,
+            StationTrainLiveStatus liveStatus,
+            String runningDays,
+            String actualArrival,
+            String actualDeparture,
+            String journeyDate,
+            String rakeType
+        ) {
+            this(trainNumber, trainName, trainType, source, destination, passType, scheduledArrival, scheduledDeparture,
+                 expectedArrival, expectedDeparture, delayMinutes, platform, liveStatus, runningDays,
+                 actualArrival, actualDeparture, journeyDate, rakeType, null, null);
+        }
         public LiveStationBoardTrain(
             String trainNumber,
             String trainName,

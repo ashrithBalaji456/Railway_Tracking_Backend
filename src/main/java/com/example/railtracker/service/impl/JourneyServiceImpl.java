@@ -3,6 +3,7 @@ package com.example.railtracker.service.impl;
 import com.example.railtracker.dto.JourneyOptionDto;
 import com.example.railtracker.dto.JourneyOverlayDTO;
 import com.example.railtracker.dto.TrainBetweenStationsDto;
+import com.example.railtracker.dto.TrainExceptionDTO;
 import com.example.railtracker.entity.Train;
 import com.example.railtracker.entity.TrainStation;
 import com.example.railtracker.entity.Station;
@@ -10,10 +11,12 @@ import com.example.railtracker.repository.StationRepository;
 import com.example.railtracker.repository.TrainRepository;
 import com.example.railtracker.repository.TrainStationRepository;
 import com.example.railtracker.client.RailwayDataProvider;
+import com.example.railtracker.service.DisruptionLookupHelper;
 import com.example.railtracker.service.JourneyService;
 import com.example.railtracker.util.TrainCategoryHelper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.cache.annotation.Cacheable;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -184,6 +187,9 @@ public class JourneyServiceImpl implements JourneyService {
     private final Map<String, CacheEntry<List<TrainBetweenStationsDto>>> directTrainsCache = new ConcurrentHashMap<>();
     private final Map<String, CacheEntry<List<JourneyOptionDto>>> journeysPlanCache = new ConcurrentHashMap<>();
     private static final long CACHE_TTL_MS = 5 * 60 * 1000L; // 5 minutes cache TTL
+
+    @Autowired(required = false)
+    private DisruptionLookupHelper disruptionLookupHelper;
 
     public JourneyServiceImpl(
             TrainStationRepository trainStationRepository,
@@ -514,40 +520,102 @@ public class JourneyServiceImpl implements JourneyService {
         });
 
         logger.info("Found {} total journey options (direct + connecting) for '{}' -> '{}'", options.size(), src, dst);
-        return enrichJourneyOptionsWithDbRakeTypes(options);
+        Map<String, Integer> originDayOffsetByTrain = new HashMap<>();
+        if (!sourceHalts.isEmpty()) {
+            for (TrainStation sHalt : sourceHalts) {
+                if (sHalt.getTrain() != null && sHalt.getTrain().getTrainNumber() != null) {
+                    Integer depDay = (sHalt.getDepartureDay() != null && sHalt.getDepartureDay() > 0)
+                            ? sHalt.getDepartureDay()
+                            : sHalt.getArrivalDay();
+                    originDayOffsetByTrain.putIfAbsent(sHalt.getTrain().getTrainNumber().trim(), depDay);
+                }
+            }
+        }
+        return enrichJourneyOptionsWithDbRakeTypes(options, date, originDayOffsetByTrain);
     }
 
-    private List<JourneyOptionDto> enrichJourneyOptionsWithDbRakeTypes(List<JourneyOptionDto> options) {
-        if (options == null || options.isEmpty() || trainRepository == null) {
+    private List<JourneyOptionDto> enrichJourneyOptionsWithDbRakeTypes(
+            List<JourneyOptionDto> options,
+            String travelDate,
+            Map<String, Integer> originDayOffsetByTrain) {
+        if (options == null || options.isEmpty()) {
             return options;
         }
         try {
-            Set<String> nums = new HashSet<>();
-            for (JourneyOptionDto opt : options) {
-                if (opt.firstTrainNumber() != null && !opt.firstTrainNumber().isBlank()) {
-                    nums.add(opt.firstTrainNumber().trim());
-                }
-                if (opt.secondTrainNumber() != null && !opt.secondTrainNumber().isBlank()) {
-                    nums.add(opt.secondTrainNumber().trim());
-                }
-            }
-            if (nums.isEmpty()) return options;
-            List<Train> dbTrains = trainRepository.findByTrainNumberIn(nums);
-            if (dbTrains == null || dbTrains.isEmpty()) return options;
-
             Map<String, String> rakeByNum = new HashMap<>();
-            for (Train t : dbTrains) {
-                String rake = TrainCategoryHelper.resolveSavedRakeType(t);
-                if (rake != null && t.getTrainNumber() != null) {
-                    rakeByNum.put(t.getTrainNumber().trim(), rake);
+            if (trainRepository != null) {
+                Set<String> nums = new HashSet<>();
+                for (JourneyOptionDto opt : options) {
+                    if (opt.firstTrainNumber() != null && !opt.firstTrainNumber().isBlank()) {
+                        nums.add(opt.firstTrainNumber().trim());
+                    }
+                    if (opt.secondTrainNumber() != null && !opt.secondTrainNumber().isBlank()) {
+                        nums.add(opt.secondTrainNumber().trim());
+                    }
+                }
+                if (!nums.isEmpty()) {
+                    List<Train> dbTrains = trainRepository.findByTrainNumberIn(nums);
+                    if (dbTrains != null) {
+                        for (Train t : dbTrains) {
+                            String rake = TrainCategoryHelper.resolveSavedRakeType(t);
+                            if (rake != null && t.getTrainNumber() != null) {
+                                rakeByNum.put(t.getTrainNumber().trim(), rake);
+                            }
+                        }
+                    }
                 }
             }
-            if (rakeByNum.isEmpty()) return options;
 
+            Map<String, List<TrainExceptionDTO>> disIdx = disruptionLookupHelper != null
+                    ? disruptionLookupHelper.loadIndexForTravelDate(travelDate)
+                    : Map.of();
+            String normTravelDate = DisruptionLookupHelper.normalizeIsoDate(travelDate);
+            String todayIst = disruptionLookupHelper != null ? disruptionLookupHelper.todayIst() : null;
+            if (normTravelDate == null) {
+                normTravelDate = todayIst;
+            }
+            boolean allowTodayFallback = normTravelDate != null && normTravelDate.equals(todayIst);
+
+            if (rakeByNum.isEmpty() && disIdx.isEmpty()) {
+                return options;
+            }
+
+            final String resolvedTravelDate = normTravelDate;
             return options.stream().map(opt -> {
-                String r1 = opt.firstTrainNumber() != null ? rakeByNum.get(opt.firstTrainNumber().trim()) : null;
-                String r2 = opt.secondTrainNumber() != null ? rakeByNum.get(opt.secondTrainNumber().trim()) : null;
-                if (r1 == null && r2 == null) return opt;
+                String t1 = opt.firstTrainNumber() != null ? opt.firstTrainNumber().trim() : null;
+                String t2 = opt.secondTrainNumber() != null ? opt.secondTrainNumber().trim() : null;
+                String r1 = t1 != null ? rakeByNum.get(t1) : null;
+                String r2 = t2 != null ? rakeByNum.get(t2) : null;
+
+                DisruptionLookupHelper.ResolvedDisruption dis1 = null;
+                if (t1 != null && !disIdx.isEmpty() && disruptionLookupHelper != null) {
+                    Integer offset1 = originDayOffsetByTrain != null ? originDayOffsetByTrain.get(t1) : null;
+                    String expectedOrigin1 = DisruptionLookupHelper.computeOriginDate(resolvedTravelDate, offset1);
+                    dis1 = disruptionLookupHelper.resolve(disIdx, t1, expectedOrigin1, allowTodayFallback);
+                }
+                DisruptionLookupHelper.ResolvedDisruption dis2 = null;
+                if (t2 != null && !disIdx.isEmpty() && disruptionLookupHelper != null) {
+                    Integer offset2 = originDayOffsetByTrain != null ? originDayOffsetByTrain.get(t2) : null;
+                    String expectedOrigin2 = DisruptionLookupHelper.computeOriginDate(resolvedTravelDate, offset2);
+                    dis2 = disruptionLookupHelper.resolve(disIdx, t2, expectedOrigin2, allowTodayFallback);
+                }
+
+                String finalR1 = r1 != null ? r1 : opt.firstTrainRakeType();
+                String finalR2 = r2 != null ? r2 : opt.secondTrainRakeType();
+                String d1Status = dis1 != null ? dis1.status() : opt.firstTrainDisruptionStatus();
+                String d1Msg = dis1 != null ? dis1.message() : opt.firstTrainDisruptionMessage();
+                String d2Status = dis2 != null ? dis2.status() : opt.secondTrainDisruptionStatus();
+                String d2Msg = dis2 != null ? dis2.message() : opt.secondTrainDisruptionMessage();
+
+                if (Objects.equals(finalR1, opt.firstTrainRakeType())
+                        && Objects.equals(finalR2, opt.secondTrainRakeType())
+                        && Objects.equals(d1Status, opt.firstTrainDisruptionStatus())
+                        && Objects.equals(d1Msg, opt.firstTrainDisruptionMessage())
+                        && Objects.equals(d2Status, opt.secondTrainDisruptionStatus())
+                        && Objects.equals(d2Msg, opt.secondTrainDisruptionMessage())) {
+                    return opt;
+                }
+
                 return new JourneyOptionDto(
                         opt.direct(), opt.firstTrainNumber(), opt.firstTrainName(),
                         opt.originStationCode(), opt.originStationName(), opt.originDepartureTime(),
@@ -557,12 +625,11 @@ public class JourneyServiceImpl implements JourneyService {
                         opt.layoverMinutes(), opt.layoverWarning(), opt.totalDurationMinutes(),
                         opt.firstTrainRunDays(), opt.secondTrainRunDays(),
                         opt.firstLegDistanceKm(), opt.secondLegDistanceKm(), opt.totalDistanceKm(),
-                        r1 != null ? r1 : opt.firstTrainRakeType(),
-                        r2 != null ? r2 : opt.secondTrainRakeType()
+                        finalR1, finalR2, d1Status, d1Msg, d2Status, d2Msg
                 );
             }).collect(Collectors.toList());
         } catch (Exception e) {
-            logger.debug("Skipped DB rakeType enrichment for journey options: {}", e.getMessage());
+            logger.debug("Skipped DB rakeType/disruption enrichment for journey options: {}", e.getMessage());
             return options;
         }
     }
