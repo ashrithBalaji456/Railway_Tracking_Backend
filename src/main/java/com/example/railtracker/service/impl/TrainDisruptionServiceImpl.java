@@ -3,9 +3,11 @@ package com.example.railtracker.service.impl;
 import com.example.railtracker.client.RailRadarClient;
 import com.example.railtracker.dto.TrainExceptionDTO;
 import com.example.railtracker.dto.TrainExceptionSummaryDTO;
+import com.example.railtracker.entity.Station;
 import com.example.railtracker.entity.Train;
 import com.example.railtracker.entity.TrainDisruptionRecord;
 import com.example.railtracker.entity.TrainStation;
+import com.example.railtracker.repository.StationRepository;
 import com.example.railtracker.repository.TrainDisruptionRecordRepository;
 import com.example.railtracker.repository.TrainRepository;
 import com.example.railtracker.repository.TrainStationRepository;
@@ -40,24 +42,35 @@ public class TrainDisruptionServiceImpl implements TrainDisruptionService {
     );
     private static final Pattern STATION_CODE_PARENS_PATTERN = Pattern.compile("\\(([A-Z0-9]{1,6})\\)", Pattern.CASE_INSENSITIVE);
 
+    private static final double MAX_CABIN_SNAP_KM = 100.0;
+
     private final RailRadarClient railRadarClient;
     private final TrainRepository trainRepository;
     private final TrainDisruptionRecordRepository recordRepository;
     private final TrainStationRepository trainStationRepository;
+    private final StationRepository stationRepository;
     private final ObjectMapper objectMapper;
 
     @Value("${app.railradar.disruption-sync.enabled:true}")
     private boolean disruptionSyncEnabled = true;
 
     public TrainDisruptionServiceImpl(RailRadarClient railRadarClient, TrainRepository trainRepository) {
-        this(railRadarClient, trainRepository, null, null);
+        this(railRadarClient, trainRepository, null, null, null);
     }
 
     public TrainDisruptionServiceImpl(
             RailRadarClient railRadarClient,
             TrainRepository trainRepository,
             TrainDisruptionRecordRepository recordRepository) {
-        this(railRadarClient, trainRepository, recordRepository, null);
+        this(railRadarClient, trainRepository, recordRepository, null, null);
+    }
+
+    public TrainDisruptionServiceImpl(
+            RailRadarClient railRadarClient,
+            TrainRepository trainRepository,
+            TrainDisruptionRecordRepository recordRepository,
+            TrainStationRepository trainStationRepository) {
+        this(railRadarClient, trainRepository, recordRepository, trainStationRepository, null);
     }
 
     @Autowired
@@ -65,11 +78,13 @@ public class TrainDisruptionServiceImpl implements TrainDisruptionService {
             RailRadarClient railRadarClient,
             TrainRepository trainRepository,
             @Autowired(required = false) TrainDisruptionRecordRepository recordRepository,
-            @Autowired(required = false) TrainStationRepository trainStationRepository) {
+            @Autowired(required = false) TrainStationRepository trainStationRepository,
+            @Autowired(required = false) StationRepository stationRepository) {
         this.railRadarClient = railRadarClient;
         this.trainRepository = trainRepository;
         this.recordRepository = recordRepository;
         this.trainStationRepository = trainStationRepository;
+        this.stationRepository = stationRepository;
         this.objectMapper = new ObjectMapper();
     }
 
@@ -594,6 +609,11 @@ public class TrainDisruptionServiceImpl implements TrainDisruptionService {
 
         int fromIdx = findStationStopIndex(stops, fromToken);
         int toIdx = findStationStopIndex(stops, toToken);
+        if (fromIdx < 0 && toIdx >= 1) {
+            fromIdx = snapOffRouteCabinToNearestHalt(stops, fromToken, 0, toIdx - 1);
+        } else if (toIdx < 0 && fromIdx >= 0 && fromIdx < stops.size() - 1) {
+            toIdx = snapOffRouteCabinToNearestHalt(stops, toToken, fromIdx + 1, stops.size() - 1);
+        }
         if (fromIdx < 0 || toIdx < 0 || fromIdx == toIdx) {
             return null;
         }
@@ -646,6 +666,70 @@ public class TrainDisruptionServiceImpl implements TrainDisruptionService {
             if (sName != null && sName.toLowerCase().contains(nameClean)) return i;
         }
         return -1;
+    }
+
+    private int snapOffRouteCabinToNearestHalt(List<TrainStation> stops, String rawToken, int minIdx, int maxIdx) {
+        if (stationRepository == null || rawToken == null || minIdx > maxIdx) {
+            return -1;
+        }
+        double[] cabinCoords = resolveTokenCoordinatesFromDb(rawToken);
+        if (cabinCoords == null) {
+            return -1;
+        }
+        int bestIdx = -1;
+        double bestDistKm = MAX_CABIN_SNAP_KM;
+        for (int i = minIdx; i <= maxIdx; i++) {
+            TrainStation ts = stops.get(i);
+            boolean halt = Boolean.TRUE.equals(ts.getIsHalt())
+                    || "STOPPING".equalsIgnoreCase(ts.getStopType())
+                    || (ts.getIsHalt() == null && ts.getStopType() == null && ts.getArrivalTime() != null);
+            Station st = ts.getStation();
+            if (!halt || st == null || st.getLatitude() == null || st.getLongitude() == null) {
+                continue;
+            }
+            double dist = haversineKm(cabinCoords[0], cabinCoords[1], st.getLatitude(), st.getLongitude());
+            if (dist <= bestDistKm) {
+                bestDistKm = dist;
+                bestIdx = i;
+            }
+        }
+        return bestIdx;
+    }
+
+    private double[] resolveTokenCoordinatesFromDb(String rawToken) {
+        String clean = rawToken.trim();
+        Matcher codeMatcher = STATION_CODE_PARENS_PATTERN.matcher(clean);
+        if (codeMatcher.find()) {
+            String code = codeMatcher.group(1).trim().toUpperCase();
+            Optional<Station> byCode = stationRepository.findByStationCode(code);
+            if (byCode.isPresent() && byCode.get().getLatitude() != null && byCode.get().getLongitude() != null) {
+                return new double[]{byCode.get().getLatitude(), byCode.get().getLongitude()};
+            }
+        }
+        String nameClean = clean.replaceAll("\\([^)]*\\)", "")
+                .replaceAll("(?i)\\b(?:cabin|cabbin)\\b", "cabin")
+                .trim();
+        if (nameClean.length() >= 3) {
+            List<Station> matches = stationRepository.searchStations(nameClean);
+            if (matches != null) {
+                for (Station s : matches) {
+                    if (s.getLatitude() != null && s.getLongitude() != null) {
+                        return new double[]{s.getLatitude(), s.getLongitude()};
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    private static double haversineKm(double lat1, double lon1, double lat2, double lon2) {
+        final double r = 6371.0;
+        double dLat = Math.toRadians(lat2 - lat1);
+        double dLon = Math.toRadians(lon2 - lon1);
+        double a = Math.sin(dLat / 2) * Math.sin(dLat / 2)
+                + Math.cos(Math.toRadians(lat1)) * Math.cos(Math.toRadians(lat2))
+                * Math.sin(dLon / 2) * Math.sin(dLon / 2);
+        return r * 2.0 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
     }
 
     private String normalizeDateOrDefault(String rawDate, String defaultDate) {

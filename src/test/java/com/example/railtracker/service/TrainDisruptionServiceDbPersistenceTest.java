@@ -7,6 +7,7 @@ import com.example.railtracker.entity.Station;
 import com.example.railtracker.entity.Train;
 import com.example.railtracker.entity.TrainStation;
 import com.example.railtracker.exception.ApiException;
+import com.example.railtracker.repository.StationRepository;
 import com.example.railtracker.repository.TrainDisruptionRecordRepository;
 import com.example.railtracker.repository.TrainRepository;
 import com.example.railtracker.repository.TrainStationRepository;
@@ -266,5 +267,52 @@ class TrainDisruptionServiceDbPersistenceTest {
         List<TrainExceptionDTO> fromDb = service.getExceptions("DIVERTED", today, false);
         assertEquals(1, fromDb.size());
         assertEquals(List.of("Sultanpur (SLN)", "Jaunpur City (JOP)"), fromDb.get(0).skippedStations());
+    }
+
+    @Test
+    void testResolvesSkippedHaltsForOffRouteCabinUsingCoordinateJunctionSnap() {
+        String today = LocalDate.now(ZoneId.of("Asia/Kolkata")).toString();
+
+        Train train = new Train("22503", "Dibrugarh Vivek SF Express", "Superfast", "SF", "CAPE", "DBRG", 4189, 4500, "Daily");
+        Station kpd = new Station(); kpd.setStationCode("KPD"); kpd.setStationName("Katpadi"); kpd.setLatitude(12.9727); kpd.setLongitude(79.1353);
+        Station pak = new Station(); pak.setStationCode("PAK"); pak.setStationName("Pakala Jn"); pak.setLatitude(13.4530); pak.setLongitude(79.1150);
+        Station tpty = new Station(); tpty.setStationCode("TPTY"); tpty.setStationName("Tirupati"); tpty.setLatitude(13.6276); tpty.setLongitude(79.4190);
+        Station ru = new Station(); ru.setStationCode("RU"); ru.setStationName("Renigunta Jn"); ru.setLatitude(13.6363); ru.setLongitude(79.5063);
+        Station gdr = new Station(); gdr.setStationCode("GDR"); gdr.setStationName("Gudur Jn"); gdr.setLatitude(14.1482); gdr.setLongitude(79.8451);
+
+        Station mlpmCabin = new Station();
+        mlpmCabin.setStationCode("MLPM");
+        mlpmCabin.setStationName("Melpakkam Cabin");
+        mlpmCabin.setLatitude(13.0810);
+        mlpmCabin.setLongitude(79.6400);
+
+        List<TrainStation> stops = List.of(
+                new TrainStation(train, kpd, 1, LocalTime.of(9, 55), LocalTime.of(10, 0), 1, 1, 5, "STOPPING", true, 879.0),
+                new TrainStation(train, pak, 2, LocalTime.of(11, 10), LocalTime.of(11, 12), 1, 1, 2, "STOPPING", true, 941.0),
+                new TrainStation(train, tpty, 3, LocalTime.of(11, 59), LocalTime.of(12, 1), 1, 1, 2, "STOPPING", true, 983.0),
+                new TrainStation(train, ru, 4, LocalTime.of(12, 10), LocalTime.of(12, 20), 1, 1, 10, "STOPPING", true, 993.0),
+                new TrainStation(train, gdr, 5, LocalTime.of(13, 35), LocalTime.of(13, 37), 1, 1, 2, "STOPPING", true, 1077.0)
+        );
+
+        TrainStationRepository tsRepoMock = mock(TrainStationRepository.class);
+        when(tsRepoMock.findByTrainNumberWithStationsOrderBySequenceNumberAsc("22503")).thenReturn(stops);
+        StationRepository stRepoMock = mock(StationRepository.class);
+        when(stRepoMock.findByStationCode("MLPM")).thenReturn(Optional.of(mlpmCabin));
+
+        TrainDisruptionServiceImpl svcWithCabinSnap = new TrainDisruptionServiceImpl(
+                railRadarClient, trainRepository, recordRepository, tsRepoMock, stRepoMock
+        );
+
+        TrainExceptionDTO divertedEx = new TrainExceptionDTO(
+                "22503", "Dibrugarh Vivek SF Express", "Superfast", today,
+                "CAPE", "Kanniyakumari", "DBRG", "Dibrugarh",
+                "DIVERTED", "DIVERTED", "Train is Diverted between: MELPAKKAM(MLPM) to GUDUR JN(GDR)",
+                List.of(), today + "T05:00:00Z"
+        );
+        when(railRadarClient.getTrainExceptions(null)).thenReturn(List.of(divertedEx));
+
+        List<TrainExceptionDTO> result = svcWithCabinSnap.getExceptions("DIVERTED", today, true);
+        assertEquals(1, result.size());
+        assertEquals(List.of("Pakala Jn (PAK)", "Tirupati (TPTY)", "Renigunta Jn (RU)"), result.get(0).skippedStations());
     }
 }

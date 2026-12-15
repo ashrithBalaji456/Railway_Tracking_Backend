@@ -117,6 +117,10 @@ public class StationServiceImpl implements StationService {
 
     private final ConcurrentHashMap<String, Object> stationTrainsLocks = new ConcurrentHashMap<>();
 
+    private final ConcurrentHashMap<String, Long> missingStationLookupCooldownMs = new ConcurrentHashMap<>();
+
+    private static final long MISSING_STATION_COOLDOWN_MS = 24L * 60 * 60 * 1000L;
+
     private static final long DEPARTED_RETENTION_MINUTES = 20L;
 
     private static final long STOPPING_DWELL_RETENTION_MINUTES = 120L;
@@ -898,6 +902,12 @@ public class StationServiceImpl implements StationService {
 
                 .orElseGet(() -> {
 
+                    Long lastMiss = missingStationLookupCooldownMs.get(cleanCode);
+                    if (lastMiss != null && (System.currentTimeMillis() - lastMiss) < MISSING_STATION_COOLDOWN_MS) {
+                        return new StationDto(cleanCode, cleanCode, null, null, null, null, true, null, null, null, null,
+                                null, null);
+                    }
+
                     logger.info("Station {} not found locally. Searching externally.", cleanCode);
 
                     try {
@@ -913,6 +923,8 @@ public class StationServiceImpl implements StationService {
                                 .orElse(null);
 
                         if (foundDto != null) {
+
+                            missingStationLookupCooldownMs.remove(cleanCode);
 
                             Station station = new Station(
 
@@ -936,7 +948,11 @@ public class StationServiceImpl implements StationService {
 
                         }
 
+                        missingStationLookupCooldownMs.put(cleanCode, System.currentTimeMillis());
+
                     } catch (Exception e) {
+
+                        missingStationLookupCooldownMs.put(cleanCode, System.currentTimeMillis());
 
                         logger.warn("External lookup failed for station {}: {}", cleanCode, e.getMessage());
 
