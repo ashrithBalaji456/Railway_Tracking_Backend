@@ -30,6 +30,8 @@ import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import java.time.Instant;
+import java.time.LocalDate;
+import java.time.ZoneId;
 import java.time.temporal.ChronoUnit;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
@@ -153,7 +155,7 @@ public class TrainServiceImpl implements TrainService {
                     return List.of(mapToDto(exactMatch));
                 }
                 if (prefixMatches.size() <= 5) {
-                    return prefixMatches.stream().map(this::mapToDto).collect(Collectors.toList());
+                    return mapToDtos(prefixMatches);
                 }
 
                 List<Train> selected = new ArrayList<>();
@@ -174,22 +176,20 @@ public class TrainServiceImpl implements TrainService {
                         selected.add(t);
                     }
                 }
-                return selected.stream().map(this::mapToDto).collect(Collectors.toList());
+                return mapToDtos(selected);
             }
 
             List<Train> containsMatches = trainRepository.searchTrains(cleanQuery);
             if (!containsMatches.isEmpty()) {
-                return containsMatches.stream().limit(5).map(this::mapToDto).collect(Collectors.toList());
+                return mapToDtos(containsMatches.stream().limit(5).collect(Collectors.toList()));
             }
 
             // Fallback to external lookup for partial numbers instead of synthesizing fake trains
             try {
                 List<TrainDto> extMatches = railwayDataProvider.searchTrains(cleanQuery);
                 if (extMatches != null && !extMatches.isEmpty()) {
-                    for (TrainDto t : extMatches) {
-                        saveTrainIfMissing(t);
-                    }
-                    return extMatches.stream().limit(5).map(this::enrichDtoStations).collect(Collectors.toList());
+                    saveTrainsIfMissingBatch(extMatches);
+                    return enrichDtoStationsBatch(extMatches.stream().limit(5).collect(Collectors.toList()));
                 }
             } catch (Exception e) {
                 logger.debug("External numeric search for '{}' failed: {}", cleanQuery, e.getMessage());
@@ -198,22 +198,32 @@ public class TrainServiceImpl implements TrainService {
             return List.of();
         } else {
             // Train Name search: prioritize local DB, supplement from RailRadar if fewer than 5 matches
-            Map<String, TrainDto> merged = new LinkedHashMap<>();
+            List<Train> localCandidates = new ArrayList<>();
+            Set<String> seenLocalNums = new LinkedHashSet<>();
 
             List<Train> nameMatches = trainRepository.searchByTrainName(
                     cleanQuery,
                     org.springframework.data.domain.PageRequest.of(0, 15)
             );
             for (Train t : nameMatches) {
-                merged.putIfAbsent(t.getTrainNumber(), mapToDto(t));
+                if (seenLocalNums.add(t.getTrainNumber())) {
+                    localCandidates.add(t);
+                }
             }
 
-            if (merged.size() < 5) {
+            if (localCandidates.size() < 5) {
                 List<Train> localTrains = trainRepository.searchTrains(cleanQuery);
                 for (Train t : localTrains) {
-                    if (merged.size() >= 15) break;
-                    merged.putIfAbsent(t.getTrainNumber(), mapToDto(t));
+                    if (localCandidates.size() >= 15) break;
+                    if (seenLocalNums.add(t.getTrainNumber())) {
+                        localCandidates.add(t);
+                    }
                 }
+            }
+
+            Map<String, TrainDto> merged = new LinkedHashMap<>();
+            for (TrainDto dto : mapToDtos(localCandidates)) {
+                merged.putIfAbsent(dto.trainNumber(), dto);
             }
 
             if (merged.size() < 5) {
@@ -221,11 +231,23 @@ public class TrainServiceImpl implements TrainService {
                     logger.info("Supplementing train name search '{}' from external provider...", cleanQuery);
                     List<TrainDto> extMatches = railwayDataProvider.searchTrains(cleanQuery);
                     if (extMatches != null) {
+                        List<TrainDto> toAdd = new ArrayList<>();
+                        int projectedSize = merged.size();
                         for (TrainDto ext : extMatches) {
                             if (ext == null || ext.trainNumber() == null || ext.trainNumber().isBlank()) continue;
-                            saveTrainIfMissing(ext);
-                            merged.putIfAbsent(ext.trainNumber().trim(), enrichDtoStations(ext));
-                            if (merged.size() >= 15) break;
+                            toAdd.add(ext);
+                            String num = ext.trainNumber().trim();
+                            if (!merged.containsKey(num)) {
+                                projectedSize++;
+                                if (projectedSize >= 15) break;
+                            }
+                        }
+                        if (!toAdd.isEmpty()) {
+                            saveTrainsIfMissingBatch(toAdd);
+                            for (TrainDto enriched : enrichDtoStationsBatch(toAdd)) {
+                                merged.putIfAbsent(enriched.trainNumber().trim(), enriched);
+                                if (merged.size() >= 15) break;
+                            }
                         }
                     }
                 } catch (Exception e) {
@@ -238,19 +260,144 @@ public class TrainServiceImpl implements TrainService {
     }
 
     private TrainDto enrichDtoStations(TrainDto dto) {
+        return enrichDtoStations(dto, null);
+    }
+
+    private TrainDto enrichDtoStations(TrainDto dto, Map<String, String> preloadedStationNames) {
         return new TrainDto(
                 dto.trainNumber(),
                 dto.trainName(),
                 dto.trainType(),
                 dto.category(),
-                resolveStationName(dto.sourceStation()),
-                resolveStationName(dto.destinationStation()),
+                resolveStationName(dto.sourceStation(), preloadedStationNames),
+                resolveStationName(dto.destinationStation(), preloadedStationNames),
                 dto.distance(),
                 dto.duration(),
                 dto.runningDays(),
                 dto.active(),
                 dto.coachPosition()
         );
+    }
+
+    private List<TrainDto> enrichDtoStationsBatch(List<TrainDto> dtos) {
+        if (dtos == null || dtos.isEmpty()) return List.of();
+        List<String> tokens = new ArrayList<>(dtos.size() * 2);
+        for (TrainDto dto : dtos) {
+            if (dto != null) {
+                tokens.add(dto.sourceStation());
+                tokens.add(dto.destinationStation());
+            }
+        }
+        Map<String, String> preloaded = preloadStationDisplayNames(tokens);
+        List<TrainDto> result = new ArrayList<>(dtos.size());
+        for (TrainDto dto : dtos) {
+            if (dto != null) {
+                result.add(enrichDtoStations(dto, preloaded));
+            }
+        }
+        return result;
+    }
+
+    private void saveTrainsIfMissingBatch(List<TrainDto> externalTrains) {
+        if (externalTrains == null || externalTrains.isEmpty()) return;
+        try {
+            Map<String, TrainDto> uniqueExternal = new LinkedHashMap<>();
+            for (TrainDto dto : externalTrains) {
+                if (dto != null && dto.trainNumber() != null && !dto.trainNumber().isBlank()) {
+                    uniqueExternal.putIfAbsent(dto.trainNumber().trim(), dto);
+                }
+            }
+            if (uniqueExternal.isEmpty()) return;
+
+            Map<String, Train> existingByNum = new HashMap<>();
+            if (uniqueExternal.size() == 1) {
+                String onlyNum = uniqueExternal.keySet().iterator().next();
+                trainRepository.findByTrainNumber(onlyNum).ifPresent(t -> existingByNum.put(onlyNum, t));
+            } else {
+                for (Train t : trainRepository.findByTrainNumberIn(uniqueExternal.keySet())) {
+                    if (t != null && t.getTrainNumber() != null) {
+                        existingByNum.put(t.getTrainNumber().trim(), t);
+                    }
+                }
+            }
+
+            List<Train> toPersist = new ArrayList<>();
+            for (Map.Entry<String, TrainDto> entry : uniqueExternal.entrySet()) {
+                String num = entry.getKey();
+                TrainDto externalTrain = entry.getValue();
+                Train existing = existingByNum.get(num);
+                if (existing == null) {
+                    String name = externalTrain.trainName() != null ? externalTrain.trainName().trim() : "Express";
+                    String type = externalTrain.trainType() != null ? externalTrain.trainType().trim() : "Express";
+                    String cat = externalTrain.category() != null ? externalTrain.category() : determineCategory(name, type);
+                    toPersist.add(new Train(
+                            num,
+                            name,
+                            type,
+                            cat,
+                            externalTrain.sourceStation(),
+                            externalTrain.destinationStation(),
+                            externalTrain.distance(),
+                            externalTrain.duration(),
+                            externalTrain.runningDays() != null ? externalTrain.runningDays() : "Daily",
+                            externalTrain.coachPosition()
+                    ));
+                } else if (applyTrainAutoHeal(existing, externalTrain)) {
+                    toPersist.add(existing);
+                }
+            }
+
+            if (!toPersist.isEmpty()) {
+                trainRepository.saveAll(toPersist);
+                evictCatalogCache();
+                logger.info("Batch persisted {} external/healed trains", toPersist.size());
+            }
+        } catch (Exception e) {
+            logger.warn("Failed to batch save external trains: {}", e.getMessage());
+        }
+    }
+
+    private boolean applyTrainAutoHeal(Train train, TrainDto externalTrain) {
+        boolean changed = false;
+        if (externalTrain.trainName() != null && !externalTrain.trainName().isBlank()
+                && !externalTrain.trainName().trim().equalsIgnoreCase(train.getTrainName())) {
+            train.setTrainName(externalTrain.trainName().trim());
+            changed = true;
+        }
+        if (externalTrain.trainType() != null && !externalTrain.trainType().isBlank()
+                && !externalTrain.trainType().trim().equalsIgnoreCase(train.getTrainType())) {
+            train.setTrainType(externalTrain.trainType().trim());
+            train.setCategory(determineCategory(train.getTrainName(), train.getTrainType()));
+            changed = true;
+        }
+        if (externalTrain.coachPosition() != null && !externalTrain.coachPosition().equals(train.getCoachPosition())) {
+            train.setCoachPosition(externalTrain.coachPosition());
+            changed = true;
+        }
+        if (externalTrain.sourceStation() != null && !externalTrain.sourceStation().isBlank()
+                && !externalTrain.sourceStation().equalsIgnoreCase(train.getSourceStation())) {
+            train.setSourceStation(externalTrain.sourceStation());
+            changed = true;
+        }
+        if (externalTrain.destinationStation() != null && !externalTrain.destinationStation().isBlank()
+                && !externalTrain.destinationStation().equalsIgnoreCase(train.getDestinationStation())) {
+            train.setDestinationStation(externalTrain.destinationStation());
+            changed = true;
+        }
+        if (externalTrain.distance() != null && !externalTrain.distance().equals(train.getDistance())) {
+            train.setDistance(externalTrain.distance());
+            changed = true;
+        }
+        if (externalTrain.duration() != null && !externalTrain.duration().equals(train.getDuration())) {
+            train.setDuration(externalTrain.duration());
+            changed = true;
+        }
+        if (externalTrain.runningDays() != null && !externalTrain.runningDays().isBlank()
+                && !externalTrain.runningDays().equalsIgnoreCase(train.getRunningDays())) {
+            train.setRunningDays(externalTrain.runningDays());
+            changed = true;
+        }
+        return changed;
     }
 
     private void evictCatalogCache() {
@@ -266,86 +413,8 @@ public class TrainServiceImpl implements TrainService {
     }
 
     private void saveTrainIfMissing(TrainDto externalTrain) {
-        if (externalTrain == null || externalTrain.trainNumber() == null || externalTrain.trainNumber().isBlank()) return;
-        try {
-            var existingOpt = trainRepository.findByTrainNumber(externalTrain.trainNumber());
-            if (existingOpt.isEmpty()) {
-                String name = externalTrain.trainName() != null ? externalTrain.trainName().trim() : "Express";
-                String type = externalTrain.trainType() != null ? externalTrain.trainType().trim() : "Express";
-                String cat = externalTrain.category() != null ? externalTrain.category() : determineCategory(name, type);
-                Train train = new Train(
-                        externalTrain.trainNumber().trim(),
-                        name,
-                        type,
-                        cat,
-                        externalTrain.sourceStation(),
-                        externalTrain.destinationStation(),
-                        externalTrain.distance(),
-                        externalTrain.duration(),
-                        externalTrain.runningDays() != null ? externalTrain.runningDays() : "Daily",
-                        externalTrain.coachPosition()
-                );
-                trainRepository.save(train);
-                evictCatalogCache();
-                logger.info("Saved train {} ({}) locally with coachPosition", externalTrain.trainNumber(), name);
-            } else {
-                Train train = existingOpt.get();
-                boolean changed = false;
-
-                // Auto-sync train name and type with RailRadar to auto-heal stale/incorrect local data
-                if (externalTrain.trainName() != null && !externalTrain.trainName().isBlank()
-                        && !externalTrain.trainName().trim().equalsIgnoreCase(train.getTrainName())) {
-                    logger.info("Auto-updating train name for {}: '{}' -> '{}'",
-                            train.getTrainNumber(), train.getTrainName(), externalTrain.trainName().trim());
-                    train.setTrainName(externalTrain.trainName().trim());
-                    changed = true;
-                }
-                if (externalTrain.trainType() != null && !externalTrain.trainType().isBlank()
-                        && !externalTrain.trainType().trim().equalsIgnoreCase(train.getTrainType())) {
-                    train.setTrainType(externalTrain.trainType().trim());
-                    train.setCategory(determineCategory(train.getTrainName(), train.getTrainType()));
-                    changed = true;
-                }
-
-                if (externalTrain.coachPosition() != null && !externalTrain.coachPosition().equals(train.getCoachPosition())) {
-                    train.setCoachPosition(externalTrain.coachPosition());
-                    changed = true;
-                }
-                if (externalTrain.sourceStation() != null && !externalTrain.sourceStation().isBlank()
-                        && !externalTrain.sourceStation().equalsIgnoreCase(train.getSourceStation())) {
-                    logger.info("Auto-updating source station for train {}: '{}' -> '{}'",
-                            train.getTrainNumber(), train.getSourceStation(), externalTrain.sourceStation());
-                    train.setSourceStation(externalTrain.sourceStation());
-                    changed = true;
-                }
-                if (externalTrain.destinationStation() != null && !externalTrain.destinationStation().isBlank()
-                        && !externalTrain.destinationStation().equalsIgnoreCase(train.getDestinationStation())) {
-                    logger.info("Auto-updating destination station for train {}: '{}' -> '{}'",
-                            train.getTrainNumber(), train.getDestinationStation(), externalTrain.destinationStation());
-                    train.setDestinationStation(externalTrain.destinationStation());
-                    changed = true;
-                }
-                if (externalTrain.distance() != null && !externalTrain.distance().equals(train.getDistance())) {
-                    train.setDistance(externalTrain.distance());
-                    changed = true;
-                }
-                if (externalTrain.duration() != null && !externalTrain.duration().equals(train.getDuration())) {
-                    train.setDuration(externalTrain.duration());
-                    changed = true;
-                }
-                if (externalTrain.runningDays() != null && !externalTrain.runningDays().isBlank()
-                        && !externalTrain.runningDays().equalsIgnoreCase(train.getRunningDays())) {
-                    train.setRunningDays(externalTrain.runningDays());
-                    changed = true;
-                }
-                if (changed) {
-                    trainRepository.save(train);
-                    evictCatalogCache();
-                }
-            }
-        } catch (Exception e) {
-            logger.warn("Failed to auto-save train {}: {}", externalTrain.trainNumber(), e.getMessage());
-        }
+        if (externalTrain == null) return;
+        saveTrainsIfMissingBatch(List.of(externalTrain));
     }
 
     private void saveTrainIfMissing(TrainRouteDto routeDto) {
@@ -806,6 +875,7 @@ public class TrainServiceImpl implements TrainService {
         }
         status = enrichLiveStatusWithDisruptions(status, trainNumber, journeyDate.trim());
         saveTrainIfMissingFromLive(status);
+        crossWarmLiveCache(journeyDate.trim(), status);
         return status;
     }
 
@@ -816,7 +886,39 @@ public class TrainServiceImpl implements TrainService {
         TrainLiveStatusDto status = railwayDataProvider.getTrainLiveStatus(trainNumber);
         status = enrichLiveStatusWithDisruptions(status, trainNumber, null);
         saveTrainIfMissingFromLive(status);
+        crossWarmLiveCache(null, status);
         return status;
+    }
+
+    /**
+     * Shares a fresh upstream RailRadar live response between <train>_current and today's
+     * <train>_<startDate> cache entries via putIfAbsent so mobile alarms and schedulers avoid duplicate fetches
+     * without overwriting distinct multi-rake start dates.
+     */
+    private void crossWarmLiveCache(String requestedJourneyDate, TrainLiveStatusDto status) {
+        if (cacheManager == null || status == null || status.trainNumber() == null || status.trainNumber().isBlank()) {
+            return;
+        }
+        try {
+            Cache liveCache = cacheManager.getCache("train:live");
+            if (liveCache == null) {
+                return;
+            }
+            String trainNum = status.trainNumber().trim();
+            String startDate = status.startDate() != null ? status.startDate().trim() : "";
+            if (requestedJourneyDate == null) {
+                if (!startDate.isEmpty()) {
+                    liveCache.putIfAbsent(trainNum + "_" + startDate, status);
+                }
+            } else {
+                String todayIst = LocalDate.now(ZoneId.of("Asia/Kolkata")).toString();
+                if (!startDate.isEmpty() && todayIst.equals(startDate) && todayIst.equals(requestedJourneyDate)) {
+                    liveCache.putIfAbsent(trainNum + "_current", status);
+                }
+            }
+        } catch (RuntimeException e) {
+            logger.debug("Skipped live cache cross-warming for {}: {}", status.trainNumber(), e.getMessage());
+        }
     }
 
     TrainLiveStatusDto enrichLiveStatusWithDisruptions(
@@ -918,7 +1020,63 @@ public class TrainServiceImpl implements TrainService {
     private boolean hasRealCoordinates(Double latitude, Double longitude) {
         return latitude != null && longitude != null && (latitude != 0.0 || longitude != 0.0);
     }
+    private List<TrainDto> mapToDtos(List<Train> trains) {
+        if (trains == null || trains.isEmpty()) return List.of();
+        List<String> tokens = new ArrayList<>(trains.size() * 2);
+        for (Train t : trains) {
+            if (t != null) {
+                tokens.add(t.getSourceStation());
+                tokens.add(t.getDestinationStation());
+            }
+        }
+        Map<String, String> preloaded = preloadStationDisplayNames(tokens);
+        List<TrainDto> result = new ArrayList<>(trains.size());
+        for (Train t : trains) {
+            if (t != null) {
+                result.add(mapToDto(t, preloaded));
+            }
+        }
+        return result;
+    }
+
+    private Map<String, String> preloadStationDisplayNames(Collection<String> rawTokens) {
+        if (rawTokens == null || rawTokens.isEmpty()) return Map.of();
+        Set<String> codes = new LinkedHashSet<>();
+        for (String token : rawTokens) {
+            if (token != null) {
+                String clean = token.trim();
+                if (clean.matches("^[A-Za-z0-9]{1,6}$")) {
+                    codes.add(clean.toUpperCase());
+                }
+            }
+        }
+        if (codes.isEmpty()) return Map.of();
+
+        Map<String, String> map = new HashMap<>();
+        if (codes.size() == 1) {
+            String onlyCode = codes.iterator().next();
+            stationRepository.findByStationCode(onlyCode)
+                    .ifPresent(s -> map.put(onlyCode, formatStationDisplayName(s.getStationName(), s.getStationCode())));
+            return map;
+        }
+
+        List<Station> matched = stationRepository.findByStationCodeIn(codes);
+        if (matched != null) {
+            for (Station s : matched) {
+                if (s != null && s.getStationCode() != null) {
+                    String upper = s.getStationCode().trim().toUpperCase();
+                    map.put(upper, formatStationDisplayName(s.getStationName(), s.getStationCode()));
+                }
+            }
+        }
+        return map;
+    }
+
     private TrainDto mapToDto(Train train) {
+        return mapToDto(train, null);
+    }
+
+    private TrainDto mapToDto(Train train, Map<String, String> preloadedStationNames) {
         String effectiveRake = normalizeExplicitRakeType(train.getRakeType());
         if (effectiveRake == null) {
             effectiveRake = inferRakeType(null, train.getCoachPosition(), List.of(), train.getTrainName(), train.getTrainType());
@@ -928,8 +1086,8 @@ public class TrainServiceImpl implements TrainService {
                 train.getTrainName(),
                 train.getTrainType(),
                 train.getCategory(),
-                resolveStationName(train.getSourceStation()),
-                resolveStationName(train.getDestinationStation()),
+                resolveStationName(train.getSourceStation(), preloadedStationNames),
+                resolveStationName(train.getDestinationStation(), preloadedStationNames),
                 train.getDistance(),
                 train.getDuration(),
                 train.getRunningDays(),
@@ -940,13 +1098,21 @@ public class TrainServiceImpl implements TrainService {
     }
 
     private String resolveStationName(String codeOrName) {
+        return resolveStationName(codeOrName, null);
+    }
+
+    private String resolveStationName(String codeOrName, Map<String, String> preloadedStationNames) {
         if (codeOrName == null || codeOrName.isBlank()) {
             return codeOrName;
         }
         String clean = codeOrName.trim();
         // If it's a 1-6 letter station code like SC, R, COA, LPI, NDLS, MAS, BZA
         if (clean.matches("^[A-Za-z0-9]{1,6}$")) {
-            return stationRepository.findByStationCode(clean.toUpperCase())
+            String upper = clean.toUpperCase();
+            if (preloadedStationNames != null) {
+                return preloadedStationNames.getOrDefault(upper, clean);
+            }
+            return stationRepository.findByStationCode(upper)
                     .map(s -> formatStationDisplayName(s.getStationName(), s.getStationCode()))
                     .orElse(clean);
         }

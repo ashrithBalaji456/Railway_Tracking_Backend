@@ -3600,6 +3600,21 @@ Because RailRadar's public API has no pan-India bounding-box live stream, `Radar
   - Added a 24-hour `missingStationLookupCooldownMs` `ConcurrentHashMap` in `getStationDetails(stationCode)` so repeated lookups for unmapped tiny block cabins never re-query RailRadar `/lookup/stations` within 24 hours.
 - Verified by `TrainDisruptionServiceDbPersistenceTest` (`6/6` passing, including `testResolvesSkippedHaltsForDivertedSpanUsingLocalTrainStationsZeroApiCalls` and `testResolvesSkippedHaltsForOffRouteCabinUsingCoordinateJunctionSnap`).
 
+---
+
+## 33. N+1 DB Batching, Zero-Duplicate Scheduler Live Lookups & Cache Cross-Warming (`TrainDisruptionServiceImpl`, `AlertServiceImpl`, `Schedulers`, `TrainServiceImpl`, `StationServiceImpl`)
+
+- **N+1 Database Elimination (`TrainStationRepository`, `TrainDisruptionServiceImpl`, `TrainServiceImpl`, `StationServiceImpl`):**
+  - Added `TrainStationRepository.findByTrainNumberInWithStationsOrderBySequenceNumberAsc` (`JOIN FETCH ts.station JOIN FETCH ts.train`) and `TrainDisruptionServiceImpl.preloadDiversionBatch(...)` / `mapRecordsToDtos(...)` so diverted train lists preload all route halts (`train_stations`) and parenthesized cabin codes (`stationRepository.findByStationCodeIn`) in batch instead of querying per train/cabin.
+  - Updated `TrainServiceImpl` (`mapToDtos`, `preloadStationDisplayNames`, `enrichDtoStationsBatch`, `saveTrainsIfMissingBatch`, and `saveTrainIfMissing` delegation) to batch station display-name lookups and external train persistence via `findByStationCodeIn`, `findByTrainNumberIn`, and `saveAll`.
+  - Updated `StationServiceImpl.searchStations` fallback persistence to check existing codes with `findByStationCodeIn` and batch-insert with `saveAll`.
+- **Zero-Duplicate Alert/Reminder Live Fetches & `train:live` Cross-Warming (`AlertServiceImpl`, `TrainDelayAlertScheduler`, `TravelReminderScheduler`, `TrainServiceImpl`):**
+  - Eliminated the back-to-back double fetch in `TravelReminderScheduler` (`evaluateAndTriggerDynamicAlarm` now forwards its already-fetched `Optional<TrainLiveStatusDto>` to `sendDepartureReminder`) and added per-run in-memory deduplication maps across morning and 15-minute dynamic reminder jobs, `TrainDelayAlertScheduler.checkAndDispatchDelayAlerts()`, and `AlertServiceImpl.getActiveAlerts(...)`.
+  - All three now route through `@Autowired(required = false) TrainService.getTrainLiveStatus(trainNumber)` (preserving constructor backward compatibility for unit tests) so they share the 2-minute `train:live` cache (`sync = true`).
+  - Added `TrainServiceImpl.crossWarmLiveCache(...)` using `liveCache.putIfAbsent(...)` so `_current` safely warms `<trainNumber>_<startDate>`, and a today-IST query (`requestedJourneyDate` == `startDate` == today IST) safely warms `_current` without ever overwriting distinct multi-rake dates.
+- Verified by `QuotaAndBatchOptimizationTest` (`QuotaAndBatchOptimizationTest.java`).
+
+
 
 
 

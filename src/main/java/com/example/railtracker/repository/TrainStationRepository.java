@@ -14,6 +14,9 @@ public interface TrainStationRepository extends JpaRepository<TrainStation, Long
     @Query("SELECT ts FROM TrainStation ts JOIN FETCH ts.station WHERE ts.train.trainNumber = :trainNumber ORDER BY ts.sequenceNumber ASC")
     List<TrainStation> findByTrainNumberWithStationsOrderBySequenceNumberAsc(@Param("trainNumber") String trainNumber);
 
+    @Query("SELECT ts FROM TrainStation ts JOIN FETCH ts.station JOIN FETCH ts.train WHERE ts.train.trainNumber IN :trainNumbers ORDER BY ts.train.trainNumber ASC, ts.sequenceNumber ASC")
+    List<TrainStation> findByTrainNumberInWithStationsOrderBySequenceNumberAsc(@Param("trainNumbers") java.util.Collection<String> trainNumbers);
+
     boolean existsByTrainTrainNumber(String trainNumber);
 
     List<TrainStation> findByStationStationCode(String stationCode);

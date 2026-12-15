@@ -6,13 +6,18 @@ import com.example.railtracker.entity.Alert;
 import com.example.railtracker.repository.AlertRepository;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Duration;
 import java.time.LocalDateTime;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 
 @Service
 public class TrainDelayAlertScheduler {
@@ -22,14 +27,25 @@ public class TrainDelayAlertScheduler {
     private final AlertRepository alertRepository;
     private final RailwayDataProvider railwayDataProvider;
     private final BrevoEmailService brevoEmailService;
+    private final TrainService trainService;
 
     public TrainDelayAlertScheduler(
             AlertRepository alertRepository,
             RailwayDataProvider railwayDataProvider,
             BrevoEmailService brevoEmailService) {
+        this(alertRepository, railwayDataProvider, brevoEmailService, null);
+    }
+
+    @Autowired
+    public TrainDelayAlertScheduler(
+            AlertRepository alertRepository,
+            RailwayDataProvider railwayDataProvider,
+            BrevoEmailService brevoEmailService,
+            @Autowired(required = false) TrainService trainService) {
         this.alertRepository = alertRepository;
         this.railwayDataProvider = railwayDataProvider;
         this.brevoEmailService = brevoEmailService;
+        this.trainService = trainService;
     }
 
     /**
@@ -46,9 +62,12 @@ public class TrainDelayAlertScheduler {
 
         log.info("[TrainDelayAlertScheduler] Checking {} active delay alert subscriptions...", activeAlerts.size());
 
+        Map<String, TrainLiveStatusDto> runLiveStatusCache = new HashMap<>();
+        Set<String> failedTrains = new HashSet<>();
+
         for (Alert alert : activeAlerts) {
             try {
-                processSingleAlert(alert);
+                processSingleAlert(alert, runLiveStatusCache, failedTrains);
             } catch (Exception e) {
                 log.warn("[TrainDelayAlertScheduler] Failed evaluating alert ID {} for train {}: {}",
                         alert.getId(), alert.getTrainNumber(), e.getMessage());
@@ -56,12 +75,33 @@ public class TrainDelayAlertScheduler {
         }
     }
 
-    private void processSingleAlert(Alert alert) {
+    private void processSingleAlert(
+            Alert alert,
+            Map<String, TrainLiveStatusDto> runLiveStatusCache,
+            Set<String> failedTrains) {
         if (alert.getUser() == null || alert.getUser().getEmail() == null || alert.getUser().getEmail().isBlank()) {
             return;
         }
 
-        TrainLiveStatusDto liveStatus = railwayDataProvider.getTrainLiveStatus(alert.getTrainNumber());
+        String trainNum = alert.getTrainNumber() != null ? alert.getTrainNumber().trim() : "";
+        if (trainNum.isEmpty() || failedTrains.contains(trainNum)) {
+            return;
+        }
+
+        TrainLiveStatusDto liveStatus;
+        if (runLiveStatusCache.containsKey(trainNum)) {
+            liveStatus = runLiveStatusCache.get(trainNum);
+        } else {
+            try {
+                liveStatus = trainService != null
+                        ? trainService.getTrainLiveStatus(trainNum)
+                        : railwayDataProvider.getTrainLiveStatus(trainNum);
+                runLiveStatusCache.put(trainNum, liveStatus);
+            } catch (RuntimeException e) {
+                failedTrains.add(trainNum);
+                throw e;
+            }
+        }
         if (liveStatus == null) {
             return;
         }

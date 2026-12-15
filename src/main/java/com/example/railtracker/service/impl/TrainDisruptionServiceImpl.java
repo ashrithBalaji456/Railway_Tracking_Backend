@@ -180,6 +180,15 @@ public class TrainDisruptionServiceImpl implements TrainDisruptionService {
             }
         }
 
+        List<DiversionRequest> diversionRequests = new ArrayList<>();
+        for (TrainExceptionDTO dto : rawList) {
+            if (dto != null && dto.trainNumber() != null && !dto.trainNumber().isBlank()) {
+                extractDiversionRequest(dto.trainNumber().trim(), dto.primaryType(), dto.status(), dto.message(), dto.exceptions(), dto.skippedStations())
+                        .ifPresent(diversionRequests::add);
+            }
+        }
+        DiversionBatchCache diversionBatch = preloadDiversionBatch(diversionRequests);
+
         List<Train> trainsToInsert = new ArrayList<>();
         java.util.Set<String> pendingInsertNums = new java.util.HashSet<>();
         List<TrainExceptionDTO> enrichedList = new ArrayList<>(rawList.size());
@@ -225,7 +234,7 @@ public class TrainDisruptionServiceImpl implements TrainDisruptionService {
                             finalDays,
                             finalDist,
                             finalDur,
-                            resolveDivertedSkippedStations(normNum, dto.primaryType(), dto.status(), dto.message(), dto.exceptions(), dto.skippedStations())
+                            resolveDivertedSkippedStations(normNum, dto.primaryType(), dto.status(), dto.message(), dto.exceptions(), dto.skippedStations(), diversionBatch)
                     ));
                 } else {
                     String days = dto.runningDays() != null && !dto.runningDays().isBlank()
@@ -267,7 +276,7 @@ public class TrainDisruptionServiceImpl implements TrainDisruptionService {
                             days,
                             dto.distance(),
                             dto.duration(),
-                            resolveDivertedSkippedStations(normNum, dto.primaryType(), dto.status(), dto.message(), dto.exceptions(), dto.skippedStations())
+                            resolveDivertedSkippedStations(normNum, dto.primaryType(), dto.status(), dto.message(), dto.exceptions(), dto.skippedStations(), diversionBatch)
                     ));
                 }
             } catch (Exception e) {
@@ -413,10 +422,9 @@ public class TrainDisruptionServiceImpl implements TrainDisruptionService {
             if (!latest.isAfter(freshnessCutoff)) {
                 return List.of();
             }
-            return recordRepository.findByFetchedAtGreaterThanEqualOrderByPrimaryTypeAscTrainNumberAsc(latest.minusMinutes(5))
-                    .stream()
-                    .map(this::mapRecordToDto)
-                    .toList();
+            List<TrainDisruptionRecord> records = recordRepository
+                    .findByFetchedAtGreaterThanEqualOrderByPrimaryTypeAscTrainNumberAsc(latest.minusMinutes(5));
+            return mapRecordsToDtos(records);
         } catch (Exception e) {
             logger.warn("Failed to read fresh active disruption batch: {}", e.getMessage());
             return List.of();
@@ -428,11 +436,9 @@ public class TrainDisruptionServiceImpl implements TrainDisruptionService {
             try {
                 Optional<LocalDateTime> latestOpt = recordRepository.findLatestFetchedAt();
                 if (latestOpt.isPresent() && latestOpt.get() != null) {
-                    List<TrainExceptionDTO> rows = recordRepository
-                            .findByFetchedAtGreaterThanEqualOrderByPrimaryTypeAscTrainNumberAsc(latestOpt.get().minusMinutes(5))
-                            .stream()
-                            .map(this::mapRecordToDto)
-                            .toList();
+                    List<TrainExceptionDTO> rows = mapRecordsToDtos(
+                            recordRepository.findByFetchedAtGreaterThanEqualOrderByPrimaryTypeAscTrainNumberAsc(latestOpt.get().minusMinutes(5))
+                    );
                     if (!rows.isEmpty()) {
                         return rows;
                     }
@@ -447,14 +453,46 @@ public class TrainDisruptionServiceImpl implements TrainDisruptionService {
     private List<TrainExceptionDTO> loadFromDbByDate(String effectiveDate) {
         if (recordRepository == null) return List.of();
         try {
-            return recordRepository.findByEffectiveDateOrderByPrimaryTypeAscTrainNumberAsc(effectiveDate)
-                    .stream()
-                    .map(this::mapRecordToDto)
-                    .toList();
+            return mapRecordsToDtos(recordRepository.findByEffectiveDateOrderByPrimaryTypeAscTrainNumberAsc(effectiveDate));
         } catch (Exception e) {
             logger.warn("Failed to read stored disruptions for {}: {}", effectiveDate, e.getMessage());
             return List.of();
         }
+    }
+
+    private List<TrainExceptionDTO> mapRecordsToDtos(List<TrainDisruptionRecord> records) {
+        if (records == null || records.isEmpty()) {
+            return List.of();
+        }
+        List<List<TrainExceptionDTO.ExceptionDetail>> parsedDetails = new ArrayList<>(records.size());
+        List<List<String>> parsedSkipped = new ArrayList<>(records.size());
+        List<DiversionRequest> diversionRequests = new ArrayList<>();
+
+        for (TrainDisruptionRecord rec : records) {
+            List<TrainExceptionDTO.ExceptionDetail> details = List.of();
+            if (rec.getExceptionsJson() != null && !rec.getExceptionsJson().isBlank()) {
+                try {
+                    details = objectMapper.readValue(rec.getExceptionsJson(), new TypeReference<>() {});
+                } catch (Exception ignored) {}
+            }
+            List<String> skipped = null;
+            if (rec.getSkippedStationsJson() != null && !rec.getSkippedStationsJson().isBlank()) {
+                try {
+                    skipped = objectMapper.readValue(rec.getSkippedStationsJson(), new TypeReference<>() {});
+                } catch (Exception ignored) {}
+            }
+            parsedDetails.add(details);
+            parsedSkipped.add(skipped);
+            extractDiversionRequest(rec.getTrainNumber(), rec.getPrimaryType(), rec.getStatus(), rec.getMessage(), details, skipped)
+                    .ifPresent(diversionRequests::add);
+        }
+
+        DiversionBatchCache batchCache = preloadDiversionBatch(diversionRequests);
+        List<TrainExceptionDTO> result = new ArrayList<>(records.size());
+        for (int i = 0; i < records.size(); i++) {
+            result.add(mapRecordToDto(records.get(i), parsedDetails.get(i), parsedSkipped.get(i), batchCache));
+        }
+        return result;
     }
 
     private void persistExceptionsByDate(List<TrainExceptionDTO> items, String defaultDate) {
@@ -534,8 +572,16 @@ public class TrainDisruptionServiceImpl implements TrainDisruptionService {
                 skipped = objectMapper.readValue(rec.getSkippedStationsJson(), new TypeReference<>() {});
             } catch (Exception ignored) {}
         }
-        skipped = resolveDivertedSkippedStations(
-                rec.getTrainNumber(), rec.getPrimaryType(), rec.getStatus(), rec.getMessage(), details, skipped
+        return mapRecordToDto(rec, details, skipped, null);
+    }
+
+    private TrainExceptionDTO mapRecordToDto(
+            TrainDisruptionRecord rec,
+            List<TrainExceptionDTO.ExceptionDetail> details,
+            List<String> initialSkipped,
+            DiversionBatchCache batchCache) {
+        List<String> skipped = resolveDivertedSkippedStations(
+                rec.getTrainNumber(), rec.getPrimaryType(), rec.getStatus(), rec.getMessage(), details, initialSkipped, batchCache
         );
         return new TrainExceptionDTO(
                 rec.getTrainNumber(),
@@ -558,22 +604,25 @@ public class TrainDisruptionServiceImpl implements TrainDisruptionService {
         );
     }
 
-    /**
-     * Resolves skipped intermediate commercial halts for diverted trains with 0 extra API calls
-     * using locally stored train_stations sequence when upstream exceptions only provide boundary names.
-     */
-    private List<String> resolveDivertedSkippedStations(
+    private record DiversionRequest(String trainNumber, String fromToken, String toToken) {}
+
+    private record DiversionBatchCache(
+            boolean batchStopsLoaded,
+            Map<String, List<TrainStation>> stopsByTrain,
+            Map<String, Optional<double[]>> cabinCoordCache) {}
+
+    private Optional<DiversionRequest> extractDiversionRequest(
             String trainNumber,
             String primaryType,
             String status,
             String message,
             List<TrainExceptionDTO.ExceptionDetail> details,
             List<String> existingSkipped) {
-        if (existingSkipped != null && !existingSkipped.isEmpty()) {
-            return existingSkipped;
-        }
-        if (trainStationRepository == null || trainNumber == null || trainNumber.isBlank()) {
-            return null;
+        if ((existingSkipped != null && !existingSkipped.isEmpty())
+                || trainStationRepository == null
+                || trainNumber == null
+                || trainNumber.isBlank()) {
+            return Optional.empty();
         }
         StringBuilder combined = new StringBuilder();
         if (primaryType != null) combined.append(primaryType).append(' ');
@@ -587,32 +636,116 @@ public class TrainDisruptionServiceImpl implements TrainDisruptionService {
         }
         String text = combined.toString();
         if (!text.toUpperCase().contains("DIVERT")) {
-            return null;
+            return Optional.empty();
         }
-
         Matcher spanMatcher = DIVERSION_SPAN_PATTERN.matcher(text);
         if (!spanMatcher.find()) {
+            return Optional.empty();
+        }
+        return Optional.of(new DiversionRequest(trainNumber.trim(), spanMatcher.group(1), spanMatcher.group(2)));
+    }
+
+    private DiversionBatchCache preloadDiversionBatch(List<DiversionRequest> requests) {
+        if (requests == null || requests.isEmpty() || trainStationRepository == null) {
             return null;
         }
-        String fromToken = spanMatcher.group(1);
-        String toToken = spanMatcher.group(2);
+        Set<String> trainNums = new LinkedHashSet<>();
+        for (DiversionRequest req : requests) {
+            trainNums.add(req.trainNumber());
+        }
+        boolean batchStopsLoaded = false;
+        Map<String, List<TrainStation>> stopsByTrain = new HashMap<>();
+        if (trainNums.size() > 1) {
+            try {
+                List<TrainStation> batchStops = trainStationRepository
+                        .findByTrainNumberInWithStationsOrderBySequenceNumberAsc(trainNums);
+                if (batchStops != null) {
+                    for (TrainStation ts : batchStops) {
+                        if (ts != null && ts.getTrain() != null && ts.getTrain().getTrainNumber() != null) {
+                            stopsByTrain.computeIfAbsent(ts.getTrain().getTrainNumber().trim(), k -> new ArrayList<>())
+                                    .add(ts);
+                        }
+                    }
+                    batchStopsLoaded = true;
+                }
+            } catch (Exception e) {
+                logger.debug("Batch train_stations preload failed: {}", e.getMessage());
+            }
+        }
+
+        Map<String, Optional<double[]>> coordCache = new HashMap<>();
+        if (stationRepository != null) {
+            Set<String> parenCodes = new LinkedHashSet<>();
+            for (DiversionRequest req : requests) {
+                extractParenCode(req.fromToken()).ifPresent(parenCodes::add);
+                extractParenCode(req.toToken()).ifPresent(parenCodes::add);
+            }
+            if (parenCodes.size() > 1) {
+                try {
+                    List<Station> matched = stationRepository.findByStationCodeIn(parenCodes);
+                    if (matched != null) {
+                        for (Station s : matched) {
+                            if (s != null && s.getStationCode() != null
+                                    && s.getLatitude() != null && s.getLongitude() != null) {
+                                coordCache.put("CODE:" + s.getStationCode().trim().toUpperCase(),
+                                        Optional.of(new double[]{s.getLatitude(), s.getLongitude()}));
+                            }
+                        }
+                    }
+                } catch (Exception e) {
+                    logger.debug("Batch cabin station lookup failed: {}", e.getMessage());
+                }
+            }
+        }
+        return new DiversionBatchCache(batchStopsLoaded, stopsByTrain, coordCache);
+    }
+
+    private Optional<String> extractParenCode(String rawToken) {
+        if (rawToken == null || rawToken.isBlank()) return Optional.empty();
+        Matcher m = STATION_CODE_PARENS_PATTERN.matcher(rawToken.trim());
+        return m.find() ? Optional.of(m.group(1).trim().toUpperCase()) : Optional.empty();
+    }
+
+    /**
+     * Resolves skipped intermediate commercial halts for diverted trains with 0 extra API calls
+     * using locally stored train_stations sequence when upstream exceptions only provide boundary names.
+     */
+    private List<String> resolveDivertedSkippedStations(
+            String trainNumber,
+            String primaryType,
+            String status,
+            String message,
+            List<TrainExceptionDTO.ExceptionDetail> details,
+            List<String> existingSkipped,
+            DiversionBatchCache batchCache) {
+        Optional<DiversionRequest> reqOpt = extractDiversionRequest(
+                trainNumber, primaryType, status, message, details, existingSkipped);
+        if (reqOpt.isEmpty()) {
+            return existingSkipped != null && !existingSkipped.isEmpty() ? existingSkipped : null;
+        }
+        DiversionRequest req = reqOpt.get();
 
         List<TrainStation> stops;
-        try {
-            stops = trainStationRepository.findByTrainNumberWithStationsOrderBySequenceNumberAsc(trainNumber.trim());
-        } catch (Exception e) {
-            return null;
+        if (batchCache != null && batchCache.batchStopsLoaded()) {
+            stops = batchCache.stopsByTrain().getOrDefault(req.trainNumber(), List.of());
+        } else {
+            try {
+                stops = trainStationRepository.findByTrainNumberWithStationsOrderBySequenceNumberAsc(req.trainNumber());
+            } catch (Exception e) {
+                return null;
+            }
         }
         if (stops == null || stops.size() < 3) {
             return null;
         }
 
-        int fromIdx = findStationStopIndex(stops, fromToken);
-        int toIdx = findStationStopIndex(stops, toToken);
+        Map<String, Optional<double[]>> coordCache = batchCache != null ? batchCache.cabinCoordCache() : null;
+        int fromIdx = findStationStopIndex(stops, req.fromToken());
+        int toIdx = findStationStopIndex(stops, req.toToken());
         if (fromIdx < 0 && toIdx >= 1) {
-            fromIdx = snapOffRouteCabinToNearestHalt(stops, fromToken, 0, toIdx - 1);
+            fromIdx = snapOffRouteCabinToNearestHalt(stops, req.fromToken(), 0, toIdx - 1, coordCache);
         } else if (toIdx < 0 && fromIdx >= 0 && fromIdx < stops.size() - 1) {
-            toIdx = snapOffRouteCabinToNearestHalt(stops, toToken, fromIdx + 1, stops.size() - 1);
+            toIdx = snapOffRouteCabinToNearestHalt(stops, req.toToken(), fromIdx + 1, stops.size() - 1, coordCache);
         }
         if (fromIdx < 0 || toIdx < 0 || fromIdx == toIdx) {
             return null;
@@ -668,11 +801,16 @@ public class TrainDisruptionServiceImpl implements TrainDisruptionService {
         return -1;
     }
 
-    private int snapOffRouteCabinToNearestHalt(List<TrainStation> stops, String rawToken, int minIdx, int maxIdx) {
+    private int snapOffRouteCabinToNearestHalt(
+            List<TrainStation> stops,
+            String rawToken,
+            int minIdx,
+            int maxIdx,
+            Map<String, Optional<double[]>> coordCache) {
         if (stationRepository == null || rawToken == null || minIdx > maxIdx) {
             return -1;
         }
-        double[] cabinCoords = resolveTokenCoordinatesFromDb(rawToken);
+        double[] cabinCoords = resolveTokenCoordinatesFromDb(rawToken, coordCache);
         if (cabinCoords == null) {
             return -1;
         }
@@ -696,28 +834,46 @@ public class TrainDisruptionServiceImpl implements TrainDisruptionService {
         return bestIdx;
     }
 
-    private double[] resolveTokenCoordinatesFromDb(String rawToken) {
+    private double[] resolveTokenCoordinatesFromDb(String rawToken, Map<String, Optional<double[]>> coordCache) {
         String clean = rawToken.trim();
         Matcher codeMatcher = STATION_CODE_PARENS_PATTERN.matcher(clean);
         if (codeMatcher.find()) {
             String code = codeMatcher.group(1).trim().toUpperCase();
-            Optional<Station> byCode = stationRepository.findByStationCode(code);
-            if (byCode.isPresent() && byCode.get().getLatitude() != null && byCode.get().getLongitude() != null) {
-                return new double[]{byCode.get().getLatitude(), byCode.get().getLongitude()};
+            String cacheKey = "CODE:" + code;
+            if (coordCache != null && coordCache.containsKey(cacheKey)) {
+                Optional<double[]> cached = coordCache.get(cacheKey);
+                if (cached.isPresent()) {
+                    return cached.get();
+                }
+            } else {
+                Optional<Station> byCode = stationRepository.findByStationCode(code);
+                if (byCode.isPresent() && byCode.get().getLatitude() != null && byCode.get().getLongitude() != null) {
+                    double[] coords = new double[]{byCode.get().getLatitude(), byCode.get().getLongitude()};
+                    if (coordCache != null) coordCache.put(cacheKey, Optional.of(coords));
+                    return coords;
+                }
+                if (coordCache != null) coordCache.put(cacheKey, Optional.empty());
             }
         }
         String nameClean = clean.replaceAll("\\([^)]*\\)", "")
                 .replaceAll("(?i)\\b(?:cabin|cabbin)\\b", "cabin")
                 .trim();
         if (nameClean.length() >= 3) {
+            String nameKey = "NAME:" + nameClean.toUpperCase();
+            if (coordCache != null && coordCache.containsKey(nameKey)) {
+                return coordCache.get(nameKey).orElse(null);
+            }
             List<Station> matches = stationRepository.searchStations(nameClean);
             if (matches != null) {
                 for (Station s : matches) {
                     if (s.getLatitude() != null && s.getLongitude() != null) {
-                        return new double[]{s.getLatitude(), s.getLongitude()};
+                        double[] coords = new double[]{s.getLatitude(), s.getLongitude()};
+                        if (coordCache != null) coordCache.put(nameKey, Optional.of(coords));
+                        return coords;
                     }
                 }
             }
+            if (coordCache != null) coordCache.put(nameKey, Optional.empty());
         }
         return null;
     }

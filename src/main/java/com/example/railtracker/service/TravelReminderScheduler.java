@@ -7,6 +7,7 @@ import com.example.railtracker.entity.TravelReminder;
 import com.example.railtracker.repository.TravelReminderRepository;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -17,8 +18,11 @@ import java.time.LocalTime;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeFormatterBuilder;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.Optional;
 
 @Service
 public class TravelReminderScheduler {
@@ -28,14 +32,25 @@ public class TravelReminderScheduler {
     private final TravelReminderRepository reminderRepository;
     private final RailwayDataProvider railwayDataProvider;
     private final BrevoEmailService brevoEmailService;
+    private final TrainService trainService;
 
     public TravelReminderScheduler(
             TravelReminderRepository reminderRepository,
             RailwayDataProvider railwayDataProvider,
             BrevoEmailService brevoEmailService) {
+        this(reminderRepository, railwayDataProvider, brevoEmailService, null);
+    }
+
+    @Autowired
+    public TravelReminderScheduler(
+            TravelReminderRepository reminderRepository,
+            RailwayDataProvider railwayDataProvider,
+            BrevoEmailService brevoEmailService,
+            @Autowired(required = false) TrainService trainService) {
         this.reminderRepository = reminderRepository;
         this.railwayDataProvider = railwayDataProvider;
         this.brevoEmailService = brevoEmailService;
+        this.trainService = trainService;
     }
 
     /**
@@ -54,9 +69,11 @@ public class TravelReminderScheduler {
         log.info("[TravelReminderScheduler] Found {} travel reminders scheduled for today ({})",
                 todaysReminders.size(), today);
 
+        Map<String, Optional<TrainLiveStatusDto>> perRunCache = new HashMap<>();
         for (TravelReminder reminder : todaysReminders) {
             try {
-                sendDepartureReminder(reminder);
+                Optional<TrainLiveStatusDto> liveStatusOpt = fetchLiveStatusCached(reminder.getTrainNumber(), perRunCache);
+                sendDepartureReminder(reminder, liveStatusOpt);
             } catch (Exception e) {
                 log.warn("[TravelReminderScheduler] Failed dispatching reminder for PNR {}: {}",
                         reminder.getPnr(), e.getMessage());
@@ -80,12 +97,11 @@ public class TravelReminderScheduler {
         }
 
         LocalDateTime now = LocalDateTime.now(ZoneId.of("Asia/Kolkata"));
+        Map<String, Optional<TrainLiveStatusDto>> perRunCache = new HashMap<>();
 
         for (TravelReminder reminder : todaysReminders) {
             try {
-                if (shouldTriggerAlarmNow(reminder, now)) {
-                    sendDepartureReminder(reminder);
-                }
+                evaluateAndTriggerDynamicAlarm(reminder, now, perRunCache);
             } catch (Exception e) {
                 log.warn("[TravelReminderScheduler] Dynamic check error for PNR {}: {}",
                         reminder.getPnr(), e.getMessage());
@@ -93,31 +109,58 @@ public class TravelReminderScheduler {
         }
     }
 
-    private boolean shouldTriggerAlarmNow(TravelReminder reminder, LocalDateTime now) {
+    private Optional<TrainLiveStatusDto> fetchLiveStatusCached(
+            String trainNumber,
+            Map<String, Optional<TrainLiveStatusDto>> perRunCache) {
+        String key = trainNumber != null ? trainNumber.trim() : "";
+        if (key.isEmpty()) {
+            return Optional.empty();
+        }
+        if (perRunCache != null && perRunCache.containsKey(key)) {
+            return perRunCache.get(key);
+        }
+        Optional<TrainLiveStatusDto> resolved = Optional.empty();
+        try {
+            TrainLiveStatusDto dto = trainService != null
+                    ? trainService.getTrainLiveStatus(key)
+                    : railwayDataProvider.getTrainLiveStatus(key);
+            resolved = Optional.ofNullable(dto);
+        } catch (Exception ignored) {
+        }
+        if (perRunCache != null) {
+            perRunCache.put(key, resolved);
+        }
+        return resolved;
+    }
+
+    private void evaluateAndTriggerDynamicAlarm(
+            TravelReminder reminder,
+            LocalDateTime now,
+            Map<String, Optional<TrainLiveStatusDto>> perRunCache) {
         if (reminder.getDepartureTime() == null || reminder.getDepartureTime().isBlank()) {
             // No explicit departure time configured; will be handled by the 06:00 AM job
-            return false;
+            return;
         }
 
         LocalTime parsedTime = parseTimeSafe(reminder.getDepartureTime());
         if (parsedTime == null) {
-            return false;
+            return;
         }
 
         LocalDateTime scheduledDeparture = reminder.getTravelDate().atTime(parsedTime);
 
-        // Fetch live train delay if possible
+        // Fetch live train delay once per train per run (backed by 2-min train:live cache)
+        Optional<TrainLiveStatusDto> liveStatusOpt = fetchLiveStatusCached(reminder.getTrainNumber(), perRunCache);
         int delayMinutes = 0;
-        try {
-            TrainLiveStatusDto liveStatus = railwayDataProvider.getTrainLiveStatus(reminder.getTrainNumber());
-            if (liveStatus != null && liveStatus.delayMinutes() != null) {
+        if (liveStatusOpt.isPresent()) {
+            TrainLiveStatusDto liveStatus = liveStatusOpt.get();
+            if (liveStatus.delayMinutes() != null) {
                 delayMinutes = Math.max(0, liveStatus.delayMinutes());
                 String extractedPlatform = extractPlatformForStation(liveStatus, reminder.getBoardingStation());
                 if (extractedPlatform != null && !extractedPlatform.isBlank()) {
                     reminder.setPlatform(extractedPlatform);
                 }
             }
-        } catch (Exception ignored) {
         }
 
         LocalDateTime expectedDeparture = scheduledDeparture.plusMinutes(delayMinutes);
@@ -126,31 +169,34 @@ public class TravelReminderScheduler {
 
         // Trigger if current time has reached or passed alertTargetTime (with a 20-min
         // tolerance window)
-        return (now.isEqual(alertTargetTime) || now.isAfter(alertTargetTime.minusMinutes(5)))
+        boolean triggerNow = (now.isEqual(alertTargetTime) || now.isAfter(alertTargetTime.minusMinutes(5)))
                 && now.isBefore(expectedDeparture);
+        if (triggerNow) {
+            sendDepartureReminder(reminder, liveStatusOpt);
+        }
     }
 
-    private void sendDepartureReminder(TravelReminder reminder) {
+    private void sendDepartureReminder(TravelReminder reminder, Optional<TrainLiveStatusDto> preloadedLiveStatusOpt) {
         String liveLocation = "Live tracking available on RailTrack";
         Integer delay = 0;
         String platform = reminder.getPlatform() != null ? reminder.getPlatform() : "TBA";
 
-        try {
-            TrainLiveStatusDto liveStatus = railwayDataProvider.getTrainLiveStatus(reminder.getTrainNumber());
-            if (liveStatus != null) {
-                delay = liveStatus.delayMinutes() != null ? liveStatus.delayMinutes() : 0;
-                String extractedPlatform = extractPlatformForStation(liveStatus, reminder.getBoardingStation());
-                if (extractedPlatform != null && !extractedPlatform.isBlank()) {
-                    platform = extractedPlatform;
-                    reminder.setPlatform(platform);
-                }
-                if (liveStatus.currentStationName() != null) {
-                    liveLocation = "Currently at " + liveStatus.currentStationName();
-                } else if (liveStatus.lastLocationInfo() != null) {
-                    liveLocation = liveStatus.lastLocationInfo();
-                }
+        Optional<TrainLiveStatusDto> liveStatusOpt = preloadedLiveStatusOpt != null
+                ? preloadedLiveStatusOpt
+                : fetchLiveStatusCached(reminder.getTrainNumber(), null);
+        if (liveStatusOpt.isPresent()) {
+            TrainLiveStatusDto liveStatus = liveStatusOpt.get();
+            delay = liveStatus.delayMinutes() != null ? liveStatus.delayMinutes() : 0;
+            String extractedPlatform = extractPlatformForStation(liveStatus, reminder.getBoardingStation());
+            if (extractedPlatform != null && !extractedPlatform.isBlank()) {
+                platform = extractedPlatform;
+                reminder.setPlatform(platform);
             }
-        } catch (Exception ignored) {
+            if (liveStatus.currentStationName() != null) {
+                liveLocation = "Currently at " + liveStatus.currentStationName();
+            } else if (liveStatus.lastLocationInfo() != null) {
+                liveLocation = liveStatus.lastLocationInfo();
+            }
         }
 
         String scheduledTime = reminder.getDepartureTime() != null ? reminder.getDepartureTime() : "Morning";
@@ -204,19 +250,17 @@ public class TravelReminderScheduler {
         Integer delay = 0;
         String platform = "3";
 
-        try {
-            TrainLiveStatusDto liveStatus = railwayDataProvider.getTrainLiveStatus(request.trainNumber());
-            if (liveStatus != null) {
-                delay = liveStatus.delayMinutes() != null ? liveStatus.delayMinutes() : 0;
-                String extractedPlatform = extractPlatformForStation(liveStatus, request.boardingStation());
-                if (extractedPlatform != null && !extractedPlatform.isBlank()) {
-                    platform = extractedPlatform;
-                }
-                if (liveStatus.currentStationName() != null) {
-                    liveLocation = "Near " + liveStatus.currentStationName();
-                }
+        Optional<TrainLiveStatusDto> liveStatusOpt = fetchLiveStatusCached(request.trainNumber(), null);
+        if (liveStatusOpt.isPresent()) {
+            TrainLiveStatusDto liveStatus = liveStatusOpt.get();
+            delay = liveStatus.delayMinutes() != null ? liveStatus.delayMinutes() : 0;
+            String extractedPlatform = extractPlatformForStation(liveStatus, request.boardingStation());
+            if (extractedPlatform != null && !extractedPlatform.isBlank()) {
+                platform = extractedPlatform;
             }
-        } catch (Exception ignored) {
+            if (liveStatus.currentStationName() != null) {
+                liveLocation = "Near " + liveStatus.currentStationName();
+            }
         }
 
         String boardingStation = request.boardingStation() != null && !request.boardingStation().isBlank()

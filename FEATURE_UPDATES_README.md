@@ -1,6 +1,6 @@
 # 🚆 RailTrack India — Detailed Feature Updates & Product History
 
-> **Complete End-to-End Update Journal (Oct 05, 2026 – Dec 15, 2026)**  
+> **Complete End-to-End Update Journal (Oct 05, 2026 – Dec 16, 2026)**  
 > This document explains **every new feature, enhancement, and fix** built in **RailTrack India**, written strictly in **plain everyday English** with **detailed Before vs. After explanations** and **real-world passenger examples**.  
 > All dates and times use **12-hour (`AM`/`PM`) IST** clocks.
 
@@ -10,7 +10,7 @@
 
 | Milestone Range | What Changed for Passengers |
 | :--- | :--- |
-| **Dec 13 – Dec 15, 2026** | Diverted Skipped Stops & Off-Route Cabin Snapping, Smart Diversion Train-Icon Pin & Timeline Progression, Full-Screen Mobile Modals & Edge-to-Edge UI, Unified Back Gesture & Live Board Back-Return (0 Extra APIs), Strict `Xh Ym` Delay/Duration Formatting & Non-Green Delay Colors, Permission-free Metro Sim & Android 15/16 service hardening, Cross-board Cancel/Reschedule badges, Auto-shifting Rescheduled slots, Lock-screen Metro Wake Alarm & `0.5x` Sim, 3D LHB/ICF Coach Viewer & Seat Finder |
+| **Dec 13 – Dec 16, 2026** | Multi-User Clock-Aligned Sync & Live Cache Cross-Warming, Zero-Duplicate Scheduler/Alert Caching & DB N+1 Batching, Diverted Skipped Stops & Off-Route Cabin Snapping, Smart Diversion Train-Icon Pin & Timeline Progression, Full-Screen Mobile Modals & Edge-to-Edge UI, Unified Back Gesture & Live Board Back-Return (0 Extra APIs), Strict `Xh Ym` Delay/Duration Formatting & Non-Green Delay Colors, Permission-free Metro Sim & Android 15/16 service hardening, Cross-board Cancel/Reschedule badges, Auto-shifting Rescheduled slots, Lock-screen Metro Wake Alarm & `0.5x` Sim, 3D LHB/ICF Coach Viewer & Seat Finder |
 | **Dec 03 – Dec 11, 2026** | 18-City 854-Stop Metro Guide, Live Metro Companion, Regional Live Radar Map, Offline Satellite GPS Tracking, Partial-Cancellation Detection & 0-API Doze Alarms |
 | **Nov 17 – Nov 18, 2026** | 20 Himachal Heritage Rail Stories in 4K Photography, Seamless Email Deep Links & Story-Aware RailAI |
 | **Nov 10 – Nov 12, 2026** | Physical Station Milestone & Non-Stop Waypoint Alarms, Telemetry Dashboard, 10,768 Trains & 10,794 Stations Directory, 55 km Nearby Bypass Clusters |
@@ -21,6 +21,22 @@
 ---
 
 ## 🗓️ Detailed Chronological Updates (Newest First)
+
+---
+
+### 0b. Multi-User Shared RailRadar Quota Savings, Zero-Duplicate Schedulers & Faster Searches (Batch SQL)
+**Date & Time:** Dec 16, 2026 • 12:45 AM IST
+
+- **Before the Update:**
+  1. Two phones tracking the same train (with different cities or different lead times like 45 min vs 60 min before arrival) woke up on independent timers, frequently missing each other's 2-minute backend cache and triggering extra RailRadar requests.
+  2. Server-side PNR dynamic reminders fetched live status **twice** in a row when triggered, and Delay Alerts, Active Alerts list, and Reminders bypassed the shared 2-minute `train:live` cache (`_current` vs `_<date>` keys were isolated too).
+  3. Diverted-train disruption lists, train searches, and station search fallbacks queried/saved rows one by one in loops (`N+1` database queries), slowing down responses.
+- **After the Update:**
+  - **Clock-Aligned Shared Polling (`AdaptiveAlarmManager`, `AdaptiveSyncReceiver`, `AdaptiveTrackingService`):** Phones align background sync wake-ups for **both Landmark (`0m`) and Dynamic (`15m/30m/45m/60m` before) alarms** onto common wall-clock grid slots (`15m`, `10m`, `5m`, `2m`) with a `+5s..+25s` per-device spread (`+20s` backup offset in `AdaptiveTrackingService`), so multiple users on the same train naturally share the backend's 2-minute `train:live` cache without changing alarm trigger precision, `AlarmClock` ringing, or offline GPS safety.
+  - **Cache Cross-Warming & Zero-Duplicate Schedulers (`TrainServiceImpl`, `AlertServiceImpl`, `TrainDelayAlertScheduler`, `TravelReminderScheduler`):** All alert/reminder jobs route through `TrainService.getTrainLiveStatus`, deduplicate same-train rows per sweep, pass live status directly instead of double-fetching on trigger, and cross-warm `_current` and today's `_<startDate>` via `putIfAbsent`.
+  - **Single-Query PostgreSQL Batching (`TrainDisruptionServiceImpl`, `TrainStationRepository`, `TrainServiceImpl`, `StationServiceImpl`):** Diverted skipped stops, train station-name lookups, and external search fallbacks now run single `IN` batch queries and `saveAll` calls.
+- **Real-World Example:**
+  If two passengers on Train **16094** set mobile alarms 1 hour and 45 minutes before arrival (even for different cities), overlapping checks inside the aligned 2-minute cache trigger **0 extra RailRadar calls**, while any PNR reminders or delay alerts for that train share one fetch per sweep.
 
 ---
 

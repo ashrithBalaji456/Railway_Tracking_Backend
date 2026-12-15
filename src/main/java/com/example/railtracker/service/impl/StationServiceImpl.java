@@ -839,36 +839,48 @@ public class StationServiceImpl implements StationService {
         try {
 
             List<StationDto> externalStations = railwayDataProvider.searchStations(query);
-
-            for (StationDto dto : externalStations) {
-
-                if (stationRepository.findByStationCode(dto.stationCode()).isEmpty()) {
-
-                    Station station = new Station(
-
-                            dto.stationCode(),
-
-                            dto.stationName(),
-
-                            dto.city(),
-
-                            dto.state(),
-
-                            dto.latitude(),
-
-                            dto.longitude()
-
-                    );
-
-                    stationRepository.save(station);
-
-                    logger.debug("Saved station {} locally", dto.stationCode());
-
+            if (externalStations != null && !externalStations.isEmpty()) {
+                java.util.Set<String> codes = new java.util.LinkedHashSet<>();
+                for (StationDto dto : externalStations) {
+                    if (dto != null && dto.stationCode() != null && !dto.stationCode().isBlank()) {
+                        codes.add(dto.stationCode().trim());
+                    }
                 }
-
+                java.util.Set<String> existingCodes = new java.util.HashSet<>();
+                if (codes.size() == 1) {
+                    String onlyCode = codes.iterator().next();
+                    stationRepository.findByStationCode(onlyCode)
+                            .ifPresent(s -> existingCodes.add(s.getStationCode().trim().toUpperCase()));
+                } else if (!codes.isEmpty()) {
+                    for (Station s : stationRepository.findByStationCodeIn(codes)) {
+                        if (s != null && s.getStationCode() != null) {
+                            existingCodes.add(s.getStationCode().trim().toUpperCase());
+                        }
+                    }
+                }
+                java.util.List<Station> toSave = new java.util.ArrayList<>();
+                java.util.Set<String> pendingCodes = new java.util.HashSet<>();
+                for (StationDto dto : externalStations) {
+                    if (dto == null || dto.stationCode() == null || dto.stationCode().isBlank()) continue;
+                    String normCode = dto.stationCode().trim().toUpperCase();
+                    if (!existingCodes.contains(normCode) && pendingCodes.add(normCode)) {
+                        toSave.add(new Station(
+                                dto.stationCode(),
+                                dto.stationName(),
+                                dto.city(),
+                                dto.state(),
+                                dto.latitude(),
+                                dto.longitude()
+                        ));
+                    }
+                }
+                if (!toSave.isEmpty()) {
+                    stationRepository.saveAll(toSave);
+                    logger.debug("Batch saved {} new stations locally", toSave.size());
+                }
             }
 
-            return externalStations;
+            return externalStations != null ? externalStations : List.of();
 
         } catch (Exception e) {
 

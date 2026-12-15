@@ -11,12 +11,16 @@ import com.example.railtracker.exception.ResourceNotFoundException;
 import com.example.railtracker.repository.AlertRepository;
 import com.example.railtracker.repository.UserRepository;
 import com.example.railtracker.service.AlertService;
+import com.example.railtracker.service.TrainService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.security.core.userdetails.UsernameNotFoundException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.stream.Collectors;
 
@@ -29,16 +33,35 @@ public class AlertServiceImpl implements AlertService {
     private final UserRepository userRepository;
     private final RailwayDataProvider railwayDataProvider;
     private final com.example.railtracker.service.BrevoEmailService brevoEmailService;
+    private final TrainService trainService;
 
     public AlertServiceImpl(
             AlertRepository alertRepository,
             UserRepository userRepository,
             RailwayDataProvider railwayDataProvider,
             com.example.railtracker.service.BrevoEmailService brevoEmailService) {
+        this(alertRepository, userRepository, railwayDataProvider, brevoEmailService, null);
+    }
+
+    @Autowired
+    public AlertServiceImpl(
+            AlertRepository alertRepository,
+            UserRepository userRepository,
+            RailwayDataProvider railwayDataProvider,
+            com.example.railtracker.service.BrevoEmailService brevoEmailService,
+            @Autowired(required = false) TrainService trainService) {
         this.alertRepository = alertRepository;
         this.userRepository = userRepository;
         this.railwayDataProvider = railwayDataProvider;
         this.brevoEmailService = brevoEmailService;
+        this.trainService = trainService;
+    }
+
+    private TrainLiveStatusDto fetchLiveStatus(String trainNumber) {
+        if (trainService != null) {
+            return trainService.getTrainLiveStatus(trainNumber);
+        }
+        return railwayDataProvider.getTrainLiveStatus(trainNumber);
     }
 
     @Override
@@ -69,7 +92,7 @@ public class AlertServiceImpl implements AlertService {
         // Fetch current live metrics to provide immediate response feedback
         int currentDelay = 0;
         try {
-            TrainLiveStatusDto liveStatus = railwayDataProvider.getTrainLiveStatus(request.trainNumber());
+            TrainLiveStatusDto liveStatus = fetchLiveStatus(request.trainNumber());
             currentDelay = liveStatus.delayMinutes();
         } catch (Exception e) {
             logger.warn("Could not retrieve live delay for train {} during alert setup. Defaulting to 0.", request.trainNumber());
@@ -92,15 +115,26 @@ public class AlertServiceImpl implements AlertService {
     public List<AlertDto> getActiveAlerts(String username) {
         logger.debug("Retrieving active alerts for user '{}'", username);
         List<Alert> alerts = alertRepository.findByUserUsername(username);
+        Map<String, Optional<TrainLiveStatusDto>> liveStatusCache = new HashMap<>();
 
         return alerts.stream()
                 .map(alert -> {
                     int currentDelay = 0;
-                    try {
-                        TrainLiveStatusDto liveStatus = railwayDataProvider.getTrainLiveStatus(alert.getTrainNumber());
-                        currentDelay = liveStatus.delayMinutes();
-                    } catch (Exception e) {
-                        logger.warn("Could not retrieve live delay for train {} during list. Defaulting to 0.", alert.getTrainNumber());
+                    String trainKey = alert.getTrainNumber() != null ? alert.getTrainNumber().trim() : "";
+                    if (!trainKey.isEmpty()) {
+                        Optional<TrainLiveStatusDto> cached = liveStatusCache.get(trainKey);
+                        if (cached == null) {
+                            try {
+                                cached = Optional.ofNullable(fetchLiveStatus(trainKey));
+                            } catch (Exception e) {
+                                logger.warn("Could not retrieve live delay for train {} during list. Defaulting to 0.", alert.getTrainNumber());
+                                cached = Optional.empty();
+                            }
+                            liveStatusCache.put(trainKey, cached);
+                        }
+                        if (cached.isPresent() && cached.get().delayMinutes() != null) {
+                            currentDelay = cached.get().delayMinutes();
+                        }
                     }
                     boolean triggered = currentDelay >= alert.getThresholdMinutes();
                     return new AlertDto(
@@ -146,7 +180,7 @@ public class AlertServiceImpl implements AlertService {
 
         TrainLiveStatusDto liveStatus = null;
         try {
-            liveStatus = railwayDataProvider.getTrainLiveStatus(alert.getTrainNumber());
+            liveStatus = fetchLiveStatus(alert.getTrainNumber());
         } catch (Exception e) {
             logger.warn("Could not retrieve live status for train {}: {}", alert.getTrainNumber(), e.getMessage());
         }
