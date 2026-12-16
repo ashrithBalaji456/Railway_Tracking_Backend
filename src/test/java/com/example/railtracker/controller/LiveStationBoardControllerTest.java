@@ -202,6 +202,9 @@ class LiveStationBoardControllerTest {
         LiveStationBoardResponse.WindowInfo windowInfo = new LiveStationBoardResponse.WindowInfo("01:30", "05:30", 4);
 
         java.time.ZonedDateTime nowIst = java.time.ZonedDateTime.now(java.time.ZoneId.of("Asia/Kolkata"));
+        java.time.format.DateTimeFormatter hmFmt = java.time.format.DateTimeFormatter.ofPattern("HH:mm");
+        String schArr = nowIst.minusMinutes(2).format(hmFmt);
+        String schDep = nowIst.plusMinutes(8).format(hmFmt);
         String expDepIso = nowIst.plusMinutes(8).format(java.time.format.DateTimeFormatter.ISO_OFFSET_DATE_TIME);
 
         LiveStationBoardResponse.LiveStationBoardTrain train = new LiveStationBoardResponse.LiveStationBoardTrain(
@@ -209,7 +212,7 @@ class LiveStationBoardControllerTest {
                 new LiveStationBoardResponse.StationCodeName("CHZ", "Charlapalli"),
                 new LiveStationBoardResponse.StationCodeName("DBG", "Darbhanga"),
                 StationPassType.STOPPING,
-                "01:30", "01:40",
+                schArr, schDep,
                 null, expDepIso,
                 0, "2",
                 StationTrainLiveStatus.AT_STATION,

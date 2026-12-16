@@ -36,7 +36,7 @@ class JourneyControllerTest {
                 "mon,tue,wed", null
         );
 
-        when(journeyService.planJourney("BZA", "NDLS", null)).thenReturn(Arrays.asList(direct));
+        when(journeyService.planJourney("BZA", "NDLS", null, false)).thenReturn(Arrays.asList(direct));
 
         mockMvc.perform(get("/api/v1/journey/plan")
                 .param("source", "BZA")
@@ -46,6 +46,6 @@ class JourneyControllerTest {
                 .andExpect(jsonPath("$.data[0].direct").value(true))
                 .andExpect(jsonPath("$.data[0].firstTrainNumber").value("12760"));
 
-        verify(journeyService, times(1)).planJourney("BZA", "NDLS", null);
+        verify(journeyService, times(1)).planJourney("BZA", "NDLS", null, false);
     }
 }
