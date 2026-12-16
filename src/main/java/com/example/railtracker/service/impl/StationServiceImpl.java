@@ -135,7 +135,13 @@ public class StationServiceImpl implements StationService {
 
     private static final int MAX_LIVE_PROBES_PER_REFRESH = 4;
 
+    private static final int MAX_RESCHEDULED_LIVE_PROBES_PER_REFRESH = 2;
+
+    private static final long CLEARED_PAST_TRAIN_TTL_MS = 12L * 60L * 60L * 1000L;
+
     private final ConcurrentHashMap<String, ConcurrentHashMap<String, SnapshotTrainEntry>> stationSnapshotLedger = new ConcurrentHashMap<>();
+
+    private final ConcurrentHashMap<String, Long> clearedPastTrainsMs = new ConcurrentHashMap<>();
 
     private record SnapshotTrainEntry(
 
@@ -164,7 +170,9 @@ public class StationServiceImpl implements StationService {
 
             int priority,
 
-            long distanceMinutes
+            long distanceMinutes,
+
+            Integer reschedDelay
 
     ) {
     }
@@ -448,6 +456,123 @@ public class StationServiceImpl implements StationService {
 
         return new LiveTelemetryState(status, delay, actArr, actDep, expArr, expDep, platform);
 
+    }
+
+    private void executePastCandidateProbes(
+            List<PendingLiveProbe> probes,
+            int maxProbes,
+            String stationCode,
+            ZonedDateTime refStart,
+            ZonedDateTime refEnd,
+            DateTimeFormatter timeFmt,
+            Set<String> presentTrainKeys,
+            List<LiveStationBoardResponse.LiveStationBoardTrain> candidateTrains) {
+        if (probes == null || probes.isEmpty() || maxProbes <= 0 || trainService == null) {
+            return;
+        }
+        probes.sort(Comparator.comparingInt(PendingLiveProbe::priority)
+                .thenComparingLong(PendingLiveProbe::distanceMinutes));
+
+        int lookupsRemaining = maxProbes;
+        for (PendingLiveProbe probe : probes) {
+            if (lookupsRemaining <= 0) {
+                break;
+            }
+            if (presentTrainKeys.contains(probe.compKey()) || presentTrainKeys.contains(probe.jKey())) {
+                continue;
+            }
+            String normNum = probe.sbt().trainNumber().trim().toUpperCase();
+            TrainLiveStatusDto probedLive = null;
+            try {
+                probedLive = trainService.getTrainLiveStatus(normNum, probe.journeyStartDate());
+                lookupsRemaining--;
+                logger.info("Priority past-candidate lookup for train {} ({}) at {}: succeeded",
+                        normNum, probe.sbt().trainName(), stationCode);
+            } catch (Exception ex) {
+                logger.debug("Priority past-candidate lookup for train {} failed: {}", normNum, ex.getMessage());
+            }
+
+            LiveStationBoardResponse.LiveStationBoardTrain candTrain = tryBuildScheduledCandidate(
+                    probe.sbt(), probe.candDate(), probe.schedTime(), probe.journeyStartDate(),
+                    stationCode, probedLive, refStart, refEnd, timeFmt, probe.reschedDelay()
+            );
+
+            if (candTrain != null) {
+                String effectiveJDate = candTrain.journeyDate() != null ? candTrain.journeyDate()
+                        : probe.journeyStartDate();
+                String passageTimeStr = probe.schedTime().format(timeFmt);
+                String finalJKey = normNum + "_" + effectiveJDate;
+                String finalCompKey = finalJKey + "_" + passageTimeStr;
+                if (!presentTrainKeys.contains(finalCompKey) && !presentTrainKeys.contains(finalJKey)) {
+                    candidateTrains.add(candTrain);
+                    presentTrainKeys.add(finalCompKey);
+                    presentTrainKeys.add(finalJKey);
+                }
+            }
+            if ((candTrain == null || !shouldIncludeInLiveBoard(candTrain, refStart, refEnd))
+                    && isConfirmedClearedPastStop(probedLive, stationCode, refStart)) {
+                markPastTrainClearedForStation(stationCode, normNum, probe.journeyStartDate());
+            }
+        }
+    }
+
+    private boolean isConfirmedClearedPastStop(
+            TrainLiveStatusDto live,
+            String stationCode,
+            ZonedDateTime refStart) {
+        if (live == null) {
+            return false;
+        }
+        if (Boolean.TRUE.equals(live.isCancelled())) {
+            return true;
+        }
+        if (hasPassedDownstreamStation(live, stationCode)) {
+            return true;
+        }
+        if (live.stations() != null && stationCode != null) {
+            for (TrainLiveStatusDto.StationStatusDto st : live.stations()) {
+                if (st.stationCode() != null && st.stationCode().equalsIgnoreCase(stationCode)) {
+                    String actDep = st.actualDeparture();
+                    if (actDep != null && !actDep.isBlank()) {
+                        ZonedDateTime actualDepTime = parsePassageDateTime(actDep, refStart);
+                        long elapsedMins = Duration.between(actualDepTime, refStart).toMinutes();
+                        if (elapsedMins > DEPARTED_RETENTION_MINUTES) {
+                            return true;
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        return false;
+    }
+
+    private boolean isPastTrainClearedForStation(String stationCode, String trainNum, String journeyStartDate) {
+        if (stationCode == null || trainNum == null || journeyStartDate == null) {
+            return false;
+        }
+        String key = stationCode.trim().toUpperCase() + ":" + trainNum + "_" + journeyStartDate;
+        Long expiresAt = clearedPastTrainsMs.get(key);
+        if (expiresAt == null) {
+            return false;
+        }
+        if (System.currentTimeMillis() > expiresAt) {
+            clearedPastTrainsMs.remove(key, expiresAt);
+            return false;
+        }
+        return true;
+    }
+
+    private void markPastTrainClearedForStation(String stationCode, String trainNum, String journeyStartDate) {
+        if (stationCode == null || trainNum == null || journeyStartDate == null) {
+            return;
+        }
+        if (clearedPastTrainsMs.size() > 5000) {
+            long now = System.currentTimeMillis();
+            clearedPastTrainsMs.entrySet().removeIf(e -> e.getValue() < now);
+        }
+        String key = stationCode.trim().toUpperCase() + ":" + trainNum + "_" + journeyStartDate;
+        clearedPastTrainsMs.put(key, System.currentTimeMillis() + CLEARED_PAST_TRAIN_TTL_MS);
     }
 
     private LiveStationBoardResponse.LiveStationBoardTrain tryBuildScheduledCandidate(
@@ -1534,6 +1659,7 @@ public class StationServiceImpl implements StationService {
             LocalDate baseDate = refStart.toLocalDate();
 
             List<PendingLiveProbe> pendingProbes = new ArrayList<>();
+            List<PendingLiveProbe> rescheduledProbes = new ArrayList<>();
 
             for (StationBoardTrainDto sbt : scheduledTrains) {
 
@@ -1610,34 +1736,45 @@ public class StationServiceImpl implements StationService {
                     TrainLiveStatusDto cachedLive = getCachedTrainLiveStatus(normNum, expectedJourneyDate, stationCode,
                             candDate, schedTime);
 
+                    DisruptionLookupHelper.ResolvedDisruption dis = null;
                     Integer reschedDelay = null;
                     if (!liveDisruptionIdx.isEmpty() && disruptionLookupHelper != null) {
-                        DisruptionLookupHelper.ResolvedDisruption dis =
-                                disruptionLookupHelper.resolve(liveDisruptionIdx, normNum, expectedJourneyDate, true);
+                        dis = disruptionLookupHelper.resolve(liveDisruptionIdx, normNum, expectedJourneyDate, true);
                         reschedDelay = DisruptionLookupHelper.resolveRescheduledDelayMinutes(dis, schedTime);
                     }
 
-                    boolean isPastCandidate = candPassage.isBefore(refStart.minusMinutes(2));
-                    boolean isReschedStillInsideWindow = false;
-                    if (reschedDelay != null && reschedDelay > 0) {
-                        ZonedDateTime reschedPassage = candPassage.plusMinutes(reschedDelay);
-                        isReschedStillInsideWindow = !reschedPassage.isBefore(refStart.minusMinutes(2))
-                                && !reschedPassage.isAfter(refEnd);
-                    }
+                    boolean hasActiveReschedule = reschedDelay != null && reschedDelay > 0;
+                    ZonedDateTime effectivePassage = hasActiveReschedule
+                            ? candPassage.plusMinutes(reschedDelay)
+                            : candPassage;
+                    boolean isPastEffective = effectivePassage.isBefore(refStart.minusMinutes(2));
+                    boolean isReschedStillInsideWindow = hasActiveReschedule
+                            && !effectivePassage.isBefore(refStart.minusMinutes(2))
+                            && !effectivePassage.isAfter(refEnd);
 
-                    if (cachedLive == null && isPastCandidate && !isReschedStillInsideWindow) {
+                    if (cachedLive == null && isPastEffective && !isReschedStillInsideWindow) {
 
-                        long minsInPast = Duration.between(candPassage, refStart).toMinutes();
+                        boolean knownFullCancel = dis != null && "CANCELLED".equalsIgnoreCase(dis.status());
+                        if (!knownFullCancel && !isPastTrainClearedForStation(stationCode, normNum, expectedJourneyDate)) {
 
-                        if (minsInPast >= 0 && minsInPast <= 12L * 60L) {
+                            long minsInPast = Duration.between(effectivePassage, refStart).toMinutes();
 
-                            pendingProbes.add(new PendingLiveProbe(
+                            if (minsInPast >= 0 && minsInPast <= 12L * 60L) {
 
-                                    sbt, candDate, schedTime, candPassage,
+                                if (hasActiveReschedule) {
+                                    rescheduledProbes.add(new PendingLiveProbe(
+                                            sbt, candDate, schedTime, candPassage,
+                                            expectedJourneyDate, compKey, jKey, 0, minsInPast, reschedDelay
+                                    ));
+                                } else {
+                                    int stopPriority = Boolean.TRUE.equals(sbt.isHalt()) ? 1 : 2;
+                                    pendingProbes.add(new PendingLiveProbe(
+                                            sbt, candDate, schedTime, candPassage,
+                                            expectedJourneyDate, compKey, jKey, stopPriority, minsInPast, null
+                                    ));
+                                }
 
-                                    expectedJourneyDate, compKey, jKey, 2, minsInPast
-
-                            ));
+                            }
 
                         }
 
@@ -1678,75 +1815,20 @@ public class StationServiceImpl implements StationService {
 
             }
 
-            // Pass 2: Execute prioritized live probes closest to current time (prevents
-            // morning-train starvation)
+            // Pass 2A: Probe actively RESCHEDULED past trains with dedicated slots (never starves normal trains)
+            if (trainService != null && !rescheduledProbes.isEmpty()) {
+                executePastCandidateProbes(
+                        rescheduledProbes, MAX_RESCHEDULED_LIVE_PROBES_PER_REFRESH, stationCode,
+                        refStart, refEnd, timeFmt, presentTrainKeys, candidateTrains
+                );
+            }
 
+            // Pass 2B: Execute prioritized normal/delayed live probes (stopping first, closest first)
             if (liveLookupsRemaining > 0 && trainService != null && !pendingProbes.isEmpty()) {
-
-                pendingProbes.sort(Comparator.comparingLong(PendingLiveProbe::distanceMinutes));
-
-                for (PendingLiveProbe probe : pendingProbes) {
-
-                    if (liveLookupsRemaining <= 0)
-                        break;
-
-                    if (presentTrainKeys.contains(probe.compKey()) || presentTrainKeys.contains(probe.jKey()))
-                        continue;
-
-                    String normNum = probe.sbt().trainNumber().trim().toUpperCase();
-
-                    TrainLiveStatusDto probedLive = null;
-
-                    try {
-
-                        probedLive = trainService.getTrainLiveStatus(normNum, probe.journeyStartDate());
-
-                        liveLookupsRemaining--;
-
-                        logger.info("Priority past-candidate lookup for train {} ({}) at {}: succeeded",
-
-                                normNum, probe.sbt().trainName(), stationCode);
-
-                    } catch (Exception ex) {
-
-                        logger.debug("Priority past-candidate lookup for train {} failed: {}", normNum,
-                                ex.getMessage());
-
-                    }
-
-                    LiveStationBoardResponse.LiveStationBoardTrain candTrain = tryBuildScheduledCandidate(
-
-                            probe.sbt(), probe.candDate(), probe.schedTime(), probe.journeyStartDate(),
-
-                            stationCode, probedLive, refStart, refEnd, timeFmt
-
-                    );
-
-                    if (candTrain != null) {
-
-                        String effectiveJDate = candTrain.journeyDate() != null ? candTrain.journeyDate()
-                                : probe.journeyStartDate();
-
-                        String passageTimeStr = probe.schedTime().format(timeFmt);
-
-                        String finalJKey = normNum + "_" + effectiveJDate;
-
-                        String finalCompKey = finalJKey + "_" + passageTimeStr;
-
-                        if (!presentTrainKeys.contains(finalCompKey) && !presentTrainKeys.contains(finalJKey)) {
-
-                            candidateTrains.add(candTrain);
-
-                            presentTrainKeys.add(finalCompKey);
-
-                            presentTrainKeys.add(finalJKey);
-
-                        }
-
-                    }
-
-                }
-
+                executePastCandidateProbes(
+                        pendingProbes, liveLookupsRemaining, stationCode,
+                        refStart, refEnd, timeFmt, presentTrainKeys, candidateTrains
+                );
             }
 
         }

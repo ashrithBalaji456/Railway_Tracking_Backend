@@ -31,7 +31,11 @@ public class DisruptionLookupHelper {
             Pattern.CASE_INSENSITIVE
     );
     private static final Pattern RESCHEDULE_BY_COLON_PATTERN = Pattern.compile(
-            "(?:reschedul\\w*)\\s*by\\s+(\\d{1,2}):(\\d{2})\\s*(?:hrs?|hours?)?",
+            "(?:(?:reschedul\\w*)\\s*by\\s+(\\d{1,2}):(\\d{2})\\s*(?:hrs?|hours?)?|(\\d{1,2}):(\\d{2})\\s*(?:hrs?|hours?)\\.?\\s*late\\b)",
+            Pattern.CASE_INSENSITIVE
+    );
+    private static final Pattern RESCHEDULE_HM_LATE_PATTERN = Pattern.compile(
+            "(\\d{1,2})\\s*(?:hrs?|hours?)\\.?\\s*(?:(?:and\\s*)?(\\d{1,2})\\s*(?:mins?|minutes?)\\.?)?\\s*late\\b",
             Pattern.CASE_INSENSITIVE
     );
     private static final Pattern RESCHEDULE_BY_MIN_PATTERN = Pattern.compile(
@@ -197,8 +201,10 @@ public class DisruptionLookupHelper {
         }
         Matcher mColon = RESCHEDULE_BY_COLON_PATTERN.matcher(message);
         if (mColon.find()) {
-            int hrs = Integer.parseInt(mColon.group(1));
-            int mins = Integer.parseInt(mColon.group(2));
+            String hrsStr = mColon.group(1) != null ? mColon.group(1) : mColon.group(3);
+            String minsStr = mColon.group(2) != null ? mColon.group(2) : mColon.group(4);
+            int hrs = Integer.parseInt(hrsStr);
+            int mins = Integer.parseInt(minsStr);
             int total = hrs * 60 + mins;
             if (total > 0 && total <= 2160) return total;
         }
@@ -206,6 +212,13 @@ public class DisruptionLookupHelper {
         if (mHm.find()) {
             int hrs = Integer.parseInt(mHm.group(1));
             int mins = mHm.group(2) != null ? Integer.parseInt(mHm.group(2)) : 0;
+            int total = hrs * 60 + mins;
+            if (total > 0 && total <= 2160) return total;
+        }
+        Matcher mHmLate = RESCHEDULE_HM_LATE_PATTERN.matcher(message);
+        if (mHmLate.find()) {
+            int hrs = Integer.parseInt(mHmLate.group(1));
+            int mins = mHmLate.group(2) != null ? Integer.parseInt(mHmLate.group(2)) : 0;
             int total = hrs * 60 + mins;
             if (total > 0 && total <= 2160) return total;
         }

@@ -3614,6 +3614,19 @@ Because RailRadar's public API has no pan-India bounding-box live stream, `Radar
   - Added `TrainServiceImpl.crossWarmLiveCache(...)` using `liveCache.putIfAbsent(...)` so `_current` safely warms `<trainNumber>_<startDate>`, and a today-IST query (`requestedJourneyDate` == `startDate` == today IST) safely warms `_current` without ever overwriting distinct multi-rake dates.
 - Verified by `QuotaAndBatchOptimizationTest` (`QuotaAndBatchOptimizationTest.java`).
 
+---
+
+## 34. Rescheduled & Deeply Delayed Past-Train Live Board Recovery (`DisruptionLookupHelper`, `StationServiceImpl`)
+
+- **Extended Reschedule Delay Regexes (`DisruptionLookupHelper.java`):**
+  - Updated `RESCHEDULE_BY_COLON_PATTERN` and added `RESCHEDULE_HM_LATE_PATTERN` inside `parseRescheduledDelayMinutes(...)` so Indian Railways advisories formatted as `(07:00 hrs. late)` or `(X hrs. Y mins. late)` parse accurately alongside `"rescheduled by ..."` and `"to HH:MM"` patterns.
+- **Isolated Rescheduled vs. Normal/Delayed Probe Queues (`StationServiceImpl.java`):**
+  - Extended `PendingLiveProbe` with `Integer reschedDelay` and split Pass 2 inside `getLiveStationBoardDetails(...)` via a shared `executePastCandidateProbes(...)` helper:
+    - **Pass 2A (`rescheduledProbes`, cap `MAX_RESCHEDULED_LIVE_PROBES_PER_REFRESH = 2`):** Queues past trains with `reschedDelay > 0` measured from `effectivePassage = candPassage.plusMinutes(reschedDelay)` (`<= 12h`), passing `probe.reschedDelay()` into `tryBuildScheduledCandidate(...)` so afternoon and evening recoveries still qualify without taking probe slots away from normal/ordinary delayed trains.
+    - **Pass 2B (`pendingProbes`, cap `MAX_LIVE_PROBES_PER_REFRESH = 4`):** Prioritizes stopping trains (`priority = 1` when `Boolean.TRUE.equals(sbt.isHalt())`) ahead of pass-through trains (`priority = 2`), skips known `"CANCELLED"` trains before probing, and records confirmed-cleared departures (`isConfirmedClearedPastStop` = cancelled, `hasPassedDownstreamStation`, or `DEPARTED > DEPARTED_RETENTION_MINUTES` when filtered out) into `clearedPastTrainsMs` (`CLEARED_PAST_TRAIN_TTL_MS = 12h`) so already-departed trains stop re-consuming probe slots and allow deeply delayed non-rescheduled trains to be recovered.
+- Verified by `StationServiceRegressionAndQuotaTest` (`test14_RescheduledPastTrainGetsDedicatedProbeWithoutStarvingNormalTrains` and `test15_StoppingPriorityAndClearedCacheRecoverDeeplyDelayedNonRescheduledTrainOnSubsequentRefresh`).
+
+
 
 
 

@@ -10,7 +10,7 @@
 
 | Milestone Range | What Changed for Passengers |
 | :--- | :--- |
-| **Dec 13 – Dec 16, 2026** | Multi-User Clock-Aligned Sync & Live Cache Cross-Warming, Zero-Duplicate Scheduler/Alert Caching & DB N+1 Batching, Diverted Skipped Stops & Off-Route Cabin Snapping, Smart Diversion Train-Icon Pin & Timeline Progression, Full-Screen Mobile Modals & Edge-to-Edge UI, Unified Back Gesture & Live Board Back-Return (0 Extra APIs), Strict `Xh Ym` Delay/Duration Formatting & Non-Green Delay Colors, Permission-free Metro Sim & Android 15/16 service hardening, Cross-board Cancel/Reschedule badges, Auto-shifting Rescheduled slots, Lock-screen Metro Wake Alarm & `0.5x` Sim, 3D LHB/ICF Coach Viewer & Seat Finder |
+| **Dec 13 – Dec 16, 2026** | Rescheduled `(HH:MM hrs. late)` Live Board Recovery & Deeply Delayed Non-Rescheduled Train Rescue, Multi-User Clock-Aligned Sync & Live Cache Cross-Warming, Zero-Duplicate Scheduler/Alert Caching & DB N+1 Batching, Diverted Skipped Stops & Off-Route Cabin Snapping, Smart Diversion Train-Icon Pin & Timeline Progression, Full-Screen Mobile Modals & Edge-to-Edge UI, Unified Back Gesture & Live Board Back-Return (0 Extra APIs), Strict `Xh Ym` Delay/Duration Formatting & Non-Green Delay Colors, Permission-free Metro Sim & Android 15/16 service hardening, Cross-board Cancel/Reschedule badges, Auto-shifting Rescheduled slots, Lock-screen Metro Wake Alarm & `0.5x` Sim, 3D LHB/ICF Coach Viewer & Seat Finder |
 | **Dec 03 – Dec 11, 2026** | 18-City 854-Stop Metro Guide, Live Metro Companion, Regional Live Radar Map, Offline Satellite GPS Tracking, Partial-Cancellation Detection & 0-API Doze Alarms |
 | **Nov 17 – Nov 18, 2026** | 20 Himachal Heritage Rail Stories in 4K Photography, Seamless Email Deep Links & Story-Aware RailAI |
 | **Nov 10 – Nov 12, 2026** | Physical Station Milestone & Non-Stop Waypoint Alarms, Telemetry Dashboard, 10,768 Trains & 10,794 Stations Directory, 55 km Nearby Bypass Clusters |
@@ -21,6 +21,21 @@
 ---
 
 ## 🗓️ Detailed Chronological Updates (Newest First)
+
+---
+
+### 0c. Live Board Recovery for Heavily Rescheduled `(HH:MM hrs. late)` & Deeply Delayed Trains
+**Date & Time:** Dec 16, 2026 • 11:45 AM IST
+
+- **Before the Update:**
+  1. Official Indian Railways notices worded like `CHARLAPALLI(CHZ) at 04:35 (07:00 hrs. late)` did not match earlier `"rescheduled by ..."` regex rules, so the reschedule delay was not extracted on Live Board scans.
+  2. When RailRadar's live station endpoint omitted `04xxx` special trains or `6–12+ hour` delayed trains, the past-train fallback (`PendingLiveProbe`) sorted strictly by original scheduled time (burying a train originally due at `01:00 AM` that was rescheduled `+7h` to `08:00 AM`), let non-stopping pass-through trains and already-cancelled trains compete for the `4` probe slots, and kept re-probing normal trains that had already departed hours earlier — starving both rescheduled and deeply delayed non-rescheduled trains.
+- **After the Update:**
+  - **Extended Reschedule Notice Parsing (`DisruptionLookupHelper`):** Now extracts `(HH:MM hrs. late)` and `(X hrs. Y mins. late)` advisories in addition to `"rescheduled by ..."` formats.
+  - **Dedicated Isolated Rescheduled Probes (`StationServiceImpl` Pass 2A):** Past `RESCHEDULED` trains (`reschedDelay > 0`) measure their `12h` recovery window from their effective rescheduled passage time (`candPassage + reschedDelay`, working across morning, afternoon, and evening) in a dedicated `rescheduledProbes` queue (`MAX_RESCHEDULED_LIVE_PROBES_PER_REFRESH = 2`), leaving the **`4` slots** for normal and ordinary delayed trains completely untouched.
+  - **Stopping Priority & Cleared-Departure Memory (`StationServiceImpl` Pass 2B):** Stopping trains (`priority = 1`) rank ahead of non-stopping pass-through trains (`priority = 2`), full `CANCELLED` trains skip probing, and once any probe confirms a train already departed beyond retention (`DEPARTED > 20m` or passed downstream stations), `clearedPastTrainsMs` prevents re-burning probe slots on subsequent refreshes — automatically freeing probes for deeply delayed (`5–12h` late) non-rescheduled trains behind them.
+- **Real-World Example:**
+  At **Manchiryal (`MCI`)** at **11:25 AM IST**, **Train `04122` (Charlapalli – Prayagraj Amrit Bharat Express)** — originally due at `01:00 AM`, officially rescheduled `+7h 00m` (`08:00 AM`), and delayed further to arrive at `11:20 AM` (`10h 20m` late) — plus deeply delayed stopping trains like **Train `12521`** (`09:15 AM` → `11:38 AM`) are now recovered cleanly on the Live Board without crowding out normal trains.
 
 ---
 

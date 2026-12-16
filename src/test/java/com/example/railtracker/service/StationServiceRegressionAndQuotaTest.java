@@ -20,7 +20,11 @@ import com.example.railtracker.dto.StationPassType;
 
 import com.example.railtracker.dto.StationTrainLiveStatus;
 
+import com.example.railtracker.dto.TrainExceptionDTO;
+
 import com.example.railtracker.dto.TrainLiveStatusDto;
+
+import org.springframework.test.util.ReflectionTestUtils;
 
 import com.example.railtracker.entity.Station;
 
@@ -1078,6 +1082,226 @@ class StationServiceRegressionAndQuotaTest {
         assertTrue(train.expectedArrival().contains(expectedTime.format(timeFmt)) || train.expectedDeparture().contains(expectedTime.format(timeFmt)),
 
                 "Expected passage time in response must be mathematically consistent with scheduled + 38m delay: " + expectedTime.format(timeFmt));
+
+    }
+
+    @Test
+
+    void test14_RescheduledPastTrainGetsDedicatedProbeWithoutStarvingNormalTrains() {
+
+        ZonedDateTime nowIst = ZonedDateTime.now(ZoneId.of("Asia/Kolkata"));
+
+        // Ensure all offsets stay well clear of midnight rollover issues by using explicit ZonedDateTime anchors
+
+        ZonedDateTime reschedOrig = nowIst.minusHours(10);
+
+        String reschedJDate = reschedOrig.toLocalDate().toString();
+
+        TrainDisruptionService disruptionService = mock(TrainDisruptionService.class);
+
+        when(disruptionService.getExceptions("ALL", null, false)).thenReturn(List.of(
+
+                new TrainExceptionDTO(
+
+                        "04122", "Charlapalli - Prayagraj Amrit Bharat Express", "Amrit Bharat", reschedJDate,
+
+                        "CHZ", "Charlapalli", "PRYJ", "Prayagraj Jn",
+
+                        "RESCHEDULED", "RESCHEDULED",
+
+                        "Train is Rescheduled, Now it will start from Train Source: CHARLAPALLI(CHZ) at 04:35 (07:00 hrs. late)",
+
+                        List.of(), null
+
+                )
+
+        ));
+
+        ReflectionTestUtils.setField(stationServiceImpl, "disruptionLookupHelper", new DisruptionLookupHelper(disruptionService));
+
+        List<StationBoardTrainDto> schedule = new ArrayList<>();
+
+        for (int h = 1; h <= 5; h++) {
+
+            ZonedDateTime dt = nowIst.minusHours(h);
+
+            schedule.add(createScheduled("1200" + h, "Normal Past " + h, dt.toLocalTime(), dt.toLocalTime().plusMinutes(2), 1));
+
+        }
+
+        schedule.add(createScheduled("04122", "Charlapalli - Prayagraj", reschedOrig.toLocalTime(), reschedOrig.toLocalTime().plusMinutes(2), 1));
+
+        when(railwayDataProvider.getLiveStationBoardDetails(eq("KZJ"), anyInt())).thenReturn(null);
+
+        when(railwayDataProvider.getStationBoard("KZJ", true)).thenReturn(schedule);
+
+        // Normal trains 12001..12004 departed recently; 04122 just arrived 5 mins ago
+
+        String recentArrIso = nowIst.minusMinutes(5).format(DateTimeFormatter.ISO_OFFSET_DATE_TIME);
+
+        String futureDepIso = nowIst.plusMinutes(5).format(DateTimeFormatter.ISO_OFFSET_DATE_TIME);
+
+        TrainLiveStatusDto.StationStatusDto atStationStop = new TrainLiveStatusDto.StationStatusDto(
+
+                "KZJ", "Kazipet Jn", 10,
+
+                reschedOrig.toLocalTime().toString(), reschedOrig.toLocalTime().plusMinutes(2).toString(),
+
+                recentArrIso, null,
+
+                595, "at-station", true, "1",
+
+                recentArrIso, futureDepIso, false
+
+        );
+
+        TrainLiveStatusDto live04122 = new TrainLiveStatusDto(
+
+                "04122", "Charlapalli - Prayagraj", "AT_STATION", "KZJ", "Kazipet Jn", "BPQ", "Balharshah",
+
+                595, 17.9, 79.5, 0.0, 0.0, 0.4, "At KZJ",
+
+                LocalDateTime.now(), List.of(atStationStop), false, false, true, "Rescheduled", List.of(), reschedJDate
+
+        );
+
+        when(trainService.getTrainLiveStatus("04122", reschedJDate)).thenReturn(live04122);
+
+        LiveStationBoardResponse response = stationServiceImpl.getLiveStationBoardDetails("KZJ", 4, true);
+
+        assertNotNull(response);
+
+        assertTrue(response.trains().stream().anyMatch(t -> "04122".equals(t.trainNumber())),
+
+                "Rescheduled past train 04122 must still be probed and recovered even when 5 normal past trains fill Pass 2B");
+
+        // All 4 normal probes still ran untouched for 12001..12004
+
+        verify(trainService, times(1)).getTrainLiveStatus(eq("12001"), anyString());
+
+        verify(trainService, times(1)).getTrainLiveStatus(eq("12004"), anyString());
+
+        verify(trainService, times(1)).getTrainLiveStatus("04122", reschedJDate);
+
+    }
+
+    @Test
+
+    void test15_StoppingPriorityAndClearedCacheRecoverDeeplyDelayedNonRescheduledTrainOnSubsequentRefresh() {
+
+        ZonedDateTime nowIst = ZonedDateTime.now(ZoneId.of("Asia/Kolkata"));
+
+        List<StationBoardTrainDto> schedule = new ArrayList<>();
+
+        // 2 closer non-stopping PASS_THROUGH trains (should NOT starve stopping trains)
+
+        ZonedDateTime pass1 = nowIst.minusMinutes(25);
+
+        ZonedDateTime pass2 = nowIst.minusMinutes(35);
+
+        schedule.add(createScheduled("12991", "Pass Thru 1", pass1.toLocalTime(), pass1.toLocalTime(), 1, "DAILY", false));
+
+        schedule.add(createScheduled("12992", "Pass Thru 2", pass2.toLocalTime(), pass2.toLocalTime(), 1, "DAILY", false));
+
+        // 4 closer stopping trains from 1h..4h ago that already departed > 40m ago
+
+        String oldDepIso = nowIst.minusMinutes(50).format(DateTimeFormatter.ISO_OFFSET_DATE_TIME);
+
+        String oldArrIso = nowIst.minusMinutes(55).format(DateTimeFormatter.ISO_OFFSET_DATE_TIME);
+
+        for (int h = 1; h <= 4; h++) {
+
+            ZonedDateTime dt = nowIst.minusHours(h);
+
+            String num = "1210" + h;
+
+            String jDate = dt.toLocalDate().toString();
+
+            schedule.add(createScheduled(num, "Departed Stopping " + h, dt.toLocalTime(), dt.toLocalTime().plusMinutes(2), 1));
+
+            TrainLiveStatusDto.StationStatusDto departedStop = new TrainLiveStatusDto.StationStatusDto(
+
+                    "KZJ", "Kazipet Jn", 5, dt.toLocalTime().toString(), dt.toLocalTime().plusMinutes(2).toString(),
+
+                    oldArrIso, oldDepIso, 30, "departed", true, "1", oldArrIso, oldDepIso, false
+
+            );
+
+            TrainLiveStatusDto departedLive = new TrainLiveStatusDto(
+
+                    num, "Departed Stopping " + h, "RUNNING", "BPQ", "Balharshah", "WL", "Warangal",
+
+                    30, 18.5, 79.4, 80.0, 0.0, 0.7, "Departed",
+
+                    LocalDateTime.now(), List.of(departedStop), false, false, false, null, List.of(), jDate
+
+            );
+
+            when(trainService.getTrainLiveStatus(num, jDate)).thenReturn(departedLive);
+
+        }
+
+        // Deeply delayed (5h30m late) non-rescheduled stopping train scheduled 5h ago, still UPCOMING (+30m from now)
+
+        ZonedDateTime delayedSched = nowIst.minusHours(5);
+
+        String delayedJDate = delayedSched.toLocalDate().toString();
+
+        schedule.add(createScheduled("12521", "Rapti Sagar Delayed", delayedSched.toLocalTime(), delayedSched.toLocalTime().plusMinutes(2), 1));
+
+        String expArrIso = nowIst.plusMinutes(30).format(DateTimeFormatter.ISO_OFFSET_DATE_TIME);
+
+        String expDepIso = nowIst.plusMinutes(32).format(DateTimeFormatter.ISO_OFFSET_DATE_TIME);
+
+        TrainLiveStatusDto.StationStatusDto upcomingDelayedStop = new TrainLiveStatusDto.StationStatusDto(
+
+                "KZJ", "Kazipet Jn", 12,
+
+                delayedSched.toLocalTime().toString(), delayedSched.toLocalTime().plusMinutes(2).toString(),
+
+                null, null, 330, "upcoming", true, "2", expArrIso, expDepIso, true
+
+        );
+
+        TrainLiveStatusDto delayedLive = new TrainLiveStatusDto(
+
+                "12521", "Rapti Sagar Delayed", "RUNNING", "BPQ", "Balharshah", "KZJ", "Kazipet Jn",
+
+                330, 18.8, 79.4, 70.0, 180.0, 0.5, "En route",
+
+                LocalDateTime.now(), List.of(upcomingDelayedStop), false, false, false, null, List.of(), delayedJDate
+
+        );
+
+        when(trainService.getTrainLiveStatus("12521", delayedJDate)).thenReturn(delayedLive);
+
+        when(railwayDataProvider.getLiveStationBoardDetails(eq("KZJ"), anyInt())).thenReturn(null);
+
+        when(railwayDataProvider.getStationBoard("KZJ", true)).thenReturn(schedule);
+
+        // Refresh #1: Stopping priority probes 12101..12104 (pass-through 12991/12992 do not starve them),
+
+        // confirms 12101..12104 already departed > 20m ago, and caches them as cleared.
+
+        LiveStationBoardResponse first = stationServiceImpl.getLiveStationBoardDetails("KZJ", 4, true);
+
+        assertFalse(first.trains().stream().anyMatch(t -> "12521".equals(t.trainNumber())));
+
+        verify(trainService, never()).getTrainLiveStatus(eq("12991"), anyString());
+
+        verify(trainService, never()).getTrainLiveStatus(eq("12992"), anyString());
+
+        // Refresh #2: Cleared trains 12101..12104 are skipped without re-probing, freeing probes for 12521!
+
+        LiveStationBoardResponse second = stationServiceImpl.getLiveStationBoardDetails("KZJ", 4, true);
+
+        assertTrue(second.trains().stream().anyMatch(t -> "12521".equals(t.trainNumber())),
+
+                "Once already-departed normal trains are marked cleared, deeply delayed non-rescheduled train 12521 must be probed and shown");
+
+        verify(trainService, times(1)).getTrainLiveStatus(eq("12101"), anyString());
+
+        verify(trainService, times(1)).getTrainLiveStatus("12521", delayedJDate);
 
     }
 
