@@ -21,7 +21,12 @@ import org.springframework.cache.annotation.Cacheable;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.time.DayOfWeek;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.time.LocalTime;
+import java.time.ZoneId;
+import java.time.format.TextStyle;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Collectors;
@@ -30,10 +35,14 @@ import java.util.stream.Collectors;
 public class JourneyServiceImpl implements JourneyService {
 
     private static final Logger logger = LoggerFactory.getLogger(JourneyServiceImpl.class);
+    private static final ZoneId IST_ZONE = ZoneId.of("Asia/Kolkata");
     private final TrainStationRepository trainStationRepository;
     private final RailwayDataProvider railwayDataProvider;
     private final StationRepository stationRepository;
     private final TrainRepository trainRepository;
+    private volatile List<Station> cachedHubStations;
+    private volatile long hubStationsCachedAtMs;
+    private static final long HUB_STATIONS_TTL_MS = 30 * 60 * 1000L;
 
     private static class CacheEntry<T> {
         final T data;
@@ -220,15 +229,11 @@ public class JourneyServiceImpl implements JourneyService {
         List<JourneyOptionDto> options = new ArrayList<>();
         Set<String> seenTrainKeys = new HashSet<>();
 
-        String selectedDay = null;
-        if (date != null && !date.isBlank()) {
-            try {
-                java.time.LocalDate d = java.time.LocalDate.parse(date);
-                selectedDay = d.getDayOfWeek().getDisplayName(java.time.format.TextStyle.SHORT, java.util.Locale.ENGLISH).toLowerCase();
-            } catch (Exception e) {
-                logger.warn("Failed to parse date '{}': {}", date, e.getMessage());
-            }
-        }
+        LocalDate todayIst = LocalDate.now(IST_ZONE);
+        LocalDate parsedDate = parseDateSafe(date);
+        boolean explicitDateRequested = parsedDate != null;
+        LocalDate refBoardingDate = explicitDateRequested ? parsedDate : todayIst;
+        String selectedDay = refBoardingDate.getDayOfWeek().getDisplayName(TextStyle.SHORT, Locale.ENGLISH).toLowerCase();
 
         // =========================================================================
         // 1. Check Local DB for Direct and Single-Transfer Trains
@@ -240,14 +245,14 @@ public class JourneyServiceImpl implements JourneyService {
             // Direct Trains from local DB
             for (TrainStation sHalt : sourceHalts) {
                 for (TrainStation dHalt : destHalts) {
-                    if (sHalt.getTrain().getId().equals(dHalt.getTrain().getId()) 
+                    if (sHalt.getTrain().getId().equals(dHalt.getTrain().getId())
                             && sHalt.getSequenceNumber() < dHalt.getSequenceNumber()) {
-                        
-                        if (selectedDay != null && sHalt.getTrain().getRunningDays() != null) {
-                            String runningDays = sHalt.getTrain().getRunningDays().toLowerCase();
-                            if (!runningDays.contains(selectedDay)) {
-                                continue;
-                            }
+
+                        String trainRunDays = sHalt.getTrain().getRunningDays();
+                        int depDay1 = resolveEffectiveDay(sHalt.getDepartureDay(), sHalt.getArrivalDay());
+                        LocalDate originDate1 = resolveOriginDateForBoarding(trainRunDays, refBoardingDate, depDay1, explicitDateRequested);
+                        if (explicitDateRequested && originDate1 == null) {
+                            continue;
                         }
 
                         int duration = calculateDuration(
@@ -274,11 +279,14 @@ public class JourneyServiceImpl implements JourneyService {
                                 null, null, null, null, null, null,
                                 0, null,
                                 duration,
-                                sHalt.getTrain().getRunningDays(),
+                                trainRunDays,
                                 null,
                                 dist,
                                 null,
-                                dist
+                                dist,
+                                null, null, null, null, null, null,
+                                originDate1 != null ? originDate1.toString() : null,
+                                null
                         ));
                     }
                 }
@@ -292,11 +300,11 @@ public class JourneyServiceImpl implements JourneyService {
                         continue;
                     }
 
-                    if (selectedDay != null && sHalt.getTrain().getRunningDays() != null) {
-                        String runningDays = sHalt.getTrain().getRunningDays().toLowerCase();
-                        if (!runningDays.contains(selectedDay)) {
-                            continue;
-                        }
+                    String train1RunDays = sHalt.getTrain().getRunningDays();
+                    int depDay1 = resolveEffectiveDay(sHalt.getDepartureDay(), sHalt.getArrivalDay());
+                    LocalDate originDate1 = resolveOriginDateForBoarding(train1RunDays, refBoardingDate, depDay1, explicitDateRequested);
+                    if (explicitDateRequested && originDate1 == null) {
+                        continue;
                     }
 
                     String trainANum = sHalt.getTrain().getTrainNumber();
@@ -334,6 +342,15 @@ public class JourneyServiceImpl implements JourneyService {
                                             dHalt.getArrivalTime(), dHalt.getArrivalDay()
                                     );
 
+                                    LocalDate effectiveBoarding1 = originDate1 != null ? originDate1.plusDays(depDay1 - 1L) : refBoardingDate;
+                                    LocalDate transferDepDate = computeTransferDepartureDate(effectiveBoarding1, sHalt.getDepartureTime(), firstLeg, layover);
+                                    int depDay2 = resolveEffectiveDay(hB.getDepartureDay(), hB.getArrivalDay());
+                                    LocalDate originDate2 = resolveOriginDateForBoarding(
+                                            hB.getTrain().getRunningDays(), transferDepDate, depDay2, explicitDateRequested);
+                                    if (explicitDateRequested && originDate2 == null) {
+                                        continue;
+                                    }
+
                                     int totalDuration = firstLeg + layover + secondLeg;
 
                                     double dist1 = Math.abs((hA.getDistance() != null ? hA.getDistance() : 0.0) - (sHalt.getDistance() != null ? sHalt.getDistance() : 0.0));
@@ -370,11 +387,14 @@ public class JourneyServiceImpl implements JourneyService {
                                             layover,
                                             warning,
                                             totalDuration,
-                                            sHalt.getTrain().getRunningDays(),
+                                            train1RunDays,
                                             hB.getTrain().getRunningDays(),
                                             dist1,
                                             dist2,
-                                            totalDist
+                                            totalDist,
+                                            null, null, null, null, null, null,
+                                            originDate1 != null ? originDate1.toString() : null,
+                                            originDate2 != null ? originDate2.toString() : null
                                     ));
                                 }
                             }
@@ -420,6 +440,11 @@ public class JourneyServiceImpl implements JourneyService {
         List<String> dstHubs = nearby ? getNearbyStations(dst, 35.0, true) : List.of(dst);
 
         Map<String, ScoredOption> trainDeduplicationMap = new HashMap<>();
+        Set<String> hubCodesToPreload = new LinkedHashSet<>();
+        hubCodesToPreload.addAll(srcHubs);
+        hubCodesToPreload.addAll(dstHubs);
+        Map<String, Station> stationByCode = preloadStationsByCode(hubCodesToPreload);
+        List<TrainBetweenStationsDto> externalTrainsToSave = new ArrayList<>();
 
         for (String sCode : srcHubs) {
             for (String dCode : dstHubs) {
@@ -443,14 +468,14 @@ public class JourneyServiceImpl implements JourneyService {
                 }
 
                 if (directList != null && !directList.isEmpty()) {
-                    String fromName = resolveStationName(sCode);
-                    String toName = resolveStationName(dCode);
-                    double distFromUserSrc = getDistanceBetween(src, sCode);
-                    double distToUserDst = getDistanceBetween(dst, dCode);
+                    String fromName = resolveStationName(sCode, stationByCode);
+                    String toName = resolveStationName(dCode, stationByCode);
+                    double distFromUserSrc = getDistanceBetween(src, sCode, stationByCode);
+                    double distToUserDst = getDistanceBetween(dst, dCode, stationByCode);
 
                     for (TrainBetweenStationsDto t : directList) {
                         if (t.trainNumber() == null) continue;
-                        saveTrainIfMissing(t);
+                        externalTrainsToSave.add(t);
 
                         // Score: exact user origin gets +100; closer distance gets higher score
                         double score = (sCode.equalsIgnoreCase(src) ? 100.0 : Math.max(0.0, 50.0 - distFromUserSrc))
@@ -484,6 +509,7 @@ public class JourneyServiceImpl implements JourneyService {
                 }
             }
         }
+        saveTrainsIfMissingBatch(externalTrainsToSave);
 
         // Add deduplicated direct trains to options
         for (ScoredOption so : trainDeduplicationMap.values()) {
@@ -531,13 +557,15 @@ public class JourneyServiceImpl implements JourneyService {
                 }
             }
         }
-        return enrichJourneyOptionsWithDbRakeTypes(options, date, originDayOffsetByTrain);
+        return enrichJourneyOptionsWithDbRakeTypes(options, date, originDayOffsetByTrain, refBoardingDate, explicitDateRequested);
     }
 
     private List<JourneyOptionDto> enrichJourneyOptionsWithDbRakeTypes(
             List<JourneyOptionDto> options,
             String travelDate,
-            Map<String, Integer> originDayOffsetByTrain) {
+            Map<String, Integer> originDayOffsetByTrain,
+            LocalDate refBoardingDate,
+            boolean explicitDateRequested) {
         if (options == null || options.isEmpty()) {
             return options;
         }
@@ -583,16 +611,37 @@ public class JourneyServiceImpl implements JourneyService {
                 String r1 = t1 != null ? rakeByNum.get(t1) : null;
                 String r2 = t2 != null ? rakeByNum.get(t2) : null;
 
+                Integer offset1 = (t1 != null && originDayOffsetByTrain != null) ? originDayOffsetByTrain.get(t1) : null;
+                String resolvedJDate1 = opt.firstTrainJourneyDate();
+                if ((resolvedJDate1 == null || resolvedJDate1.isBlank()) && refBoardingDate != null) {
+                    int effDay1 = (offset1 != null && offset1 > 0) ? offset1 : 1;
+                    LocalDate od1 = resolveOriginDateForBoarding(opt.firstTrainRunDays(), refBoardingDate, effDay1, explicitDateRequested);
+                    if (od1 != null) {
+                        resolvedJDate1 = od1.toString();
+                    }
+                }
+                String resolvedJDate2 = opt.secondTrainJourneyDate();
+                if ((resolvedJDate2 == null || resolvedJDate2.isBlank()) && !opt.direct() && t2 != null && refBoardingDate != null) {
+                    int approxFirstLeg = estimateFirstLegMinutes(opt);
+                    LocalDate transferDepDate = computeTransferDepartureDate(
+                            refBoardingDate, opt.originDepartureTime(), approxFirstLeg, opt.layoverMinutes() != null ? opt.layoverMinutes() : 0);
+                    LocalDate od2 = resolveOriginDateForBoarding(opt.secondTrainRunDays(), transferDepDate, 1, explicitDateRequested);
+                    if (od2 != null) {
+                        resolvedJDate2 = od2.toString();
+                    }
+                }
+
                 DisruptionLookupHelper.ResolvedDisruption dis1 = null;
                 if (t1 != null && !disIdx.isEmpty() && disruptionLookupHelper != null) {
-                    Integer offset1 = originDayOffsetByTrain != null ? originDayOffsetByTrain.get(t1) : null;
-                    String expectedOrigin1 = DisruptionLookupHelper.computeOriginDate(resolvedTravelDate, offset1);
+                    String expectedOrigin1 = resolvedJDate1 != null ? resolvedJDate1
+                            : DisruptionLookupHelper.computeOriginDate(resolvedTravelDate, offset1);
                     dis1 = disruptionLookupHelper.resolve(disIdx, t1, expectedOrigin1, allowTodayFallback);
                 }
                 DisruptionLookupHelper.ResolvedDisruption dis2 = null;
                 if (t2 != null && !disIdx.isEmpty() && disruptionLookupHelper != null) {
                     Integer offset2 = originDayOffsetByTrain != null ? originDayOffsetByTrain.get(t2) : null;
-                    String expectedOrigin2 = DisruptionLookupHelper.computeOriginDate(resolvedTravelDate, offset2);
+                    String expectedOrigin2 = resolvedJDate2 != null ? resolvedJDate2
+                            : DisruptionLookupHelper.computeOriginDate(resolvedTravelDate, offset2);
                     dis2 = disruptionLookupHelper.resolve(disIdx, t2, expectedOrigin2, allowTodayFallback);
                 }
 
@@ -612,7 +661,9 @@ public class JourneyServiceImpl implements JourneyService {
                         && Objects.equals(d1Status, opt.firstTrainDisruptionStatus())
                         && Objects.equals(d1Msg, opt.firstTrainDisruptionMessage())
                         && Objects.equals(d2Status, opt.secondTrainDisruptionStatus())
-                        && Objects.equals(d2Msg, opt.secondTrainDisruptionMessage())) {
+                        && Objects.equals(d2Msg, opt.secondTrainDisruptionMessage())
+                        && Objects.equals(resolvedJDate1, opt.firstTrainJourneyDate())
+                        && Objects.equals(resolvedJDate2, opt.secondTrainJourneyDate())) {
                     return opt;
                 }
 
@@ -625,7 +676,8 @@ public class JourneyServiceImpl implements JourneyService {
                         opt.layoverMinutes(), opt.layoverWarning(), opt.totalDurationMinutes(),
                         opt.firstTrainRunDays(), opt.secondTrainRunDays(),
                         opt.firstLegDistanceKm(), opt.secondLegDistanceKm(), opt.totalDistanceKm(),
-                        finalR1, finalR2, d1Status, d1Msg, d2Status, d2Msg
+                        finalR1, finalR2, d1Status, d1Msg, d2Status, d2Msg,
+                        resolvedJDate1, resolvedJDate2
                 );
             }).collect(Collectors.toList());
         } catch (Exception e) {
@@ -799,12 +851,137 @@ public class JourneyServiceImpl implements JourneyService {
         return list;
     }
 
+    private LocalDate parseDateSafe(String date) {
+        if (date == null || date.isBlank()) return null;
+        try {
+            return LocalDate.parse(date.trim().substring(0, 10));
+        } catch (Exception e) {
+            logger.warn("Failed to parse date '{}': {}", date, e.getMessage());
+            return null;
+        }
+    }
+
+    private int resolveEffectiveDay(Integer departureDay, Integer arrivalDay) {
+        if (departureDay != null && departureDay > 0) return departureDay;
+        if (arrivalDay != null && arrivalDay > 0) return arrivalDay;
+        return 1;
+    }
+
+    /**
+     * Resolves a train's origin start date corresponding to boarding on {@code boardingDate} at day {@code effectiveDayAtBoarding}.
+     * When {@code strictMatch} is true, returns null if the train does not start on that weekday.
+     * When {@code strictMatch} is false ("All Dates" mode), prefers today's active rake if running today,
+     * else falls back to the most recent prior run within 6 days so live tracking always picks an active/recent rake.
+     */
+    private LocalDate resolveOriginDateForBoarding(
+            String runningDays,
+            LocalDate boardingDate,
+            int effectiveDayAtBoarding,
+            boolean strictMatch) {
+        if (boardingDate == null) return null;
+        int offset = Math.max(0, effectiveDayAtBoarding - 1);
+        LocalDate exactOrigin = boardingDate.minusDays(offset);
+        if (matchesRunningDays(runningDays, exactOrigin)) {
+            return exactOrigin;
+        }
+        if (strictMatch) {
+            return null;
+        }
+        for (int back = 1; back <= 6; back++) {
+            LocalDate earlier = exactOrigin.minusDays(back);
+            if (matchesRunningDays(runningDays, earlier)) {
+                return earlier;
+            }
+        }
+        return exactOrigin;
+    }
+
+    private boolean matchesRunningDays(String runningDays, LocalDate originDate) {
+        if (runningDays == null || runningDays.isBlank() || originDate == null) {
+            return true;
+        }
+        String norm = runningDays.trim().toLowerCase();
+        if (norm.contains("daily") || norm.contains("all")) {
+            return true;
+        }
+        DayOfWeek dow = originDate.getDayOfWeek();
+        String shortDay = dow.getDisplayName(TextStyle.SHORT, Locale.ENGLISH).toLowerCase();
+        if (norm.contains(shortDay)) {
+            return true;
+        }
+        String isoDigit = String.valueOf(dow.getValue());
+        return norm.matches(".*\\b" + isoDigit + "\\b.*");
+    }
+
+    private LocalDate computeTransferDepartureDate(
+            LocalDate boardingDate,
+            LocalTime originDepTime,
+            int firstLegMins,
+            int layoverMins) {
+        if (boardingDate == null) return LocalDate.now(IST_ZONE);
+        LocalTime startClock = originDepTime != null ? originDepTime : LocalTime.NOON;
+        return LocalDateTime.of(boardingDate, startClock)
+                .plusMinutes(Math.max(0, firstLegMins) + Math.max(0, layoverMins))
+                .toLocalDate();
+    }
+
+    private int estimateFirstLegMinutes(JourneyOptionDto opt) {
+        if (opt.originDepartureTime() != null && opt.transferArrivalTime() != null) {
+            int start = opt.originDepartureTime().toSecondOfDay() / 60;
+            int end = opt.transferArrivalTime().toSecondOfDay() / 60;
+            int diff = end - start;
+            if (diff < 0) diff += 1440;
+            if (opt.firstLegDistanceKm() != null && opt.firstLegDistanceKm() > 0) {
+                while ((diff == 0 || (opt.firstLegDistanceKm() / (diff / 60.0)) > 130.0) && diff < 14400) {
+                    diff += 1440;
+                }
+            }
+            return diff;
+        }
+        return opt.totalDurationMinutes() != null ? opt.totalDurationMinutes() / 2 : 120;
+    }
+
+    private Map<String, Station> preloadStationsByCode(Collection<String> rawCodes) {
+        if (rawCodes == null || rawCodes.isEmpty() || stationRepository == null) {
+            return Map.of();
+        }
+        Set<String> codes = new LinkedHashSet<>();
+        for (String c : rawCodes) {
+            if (c != null && !c.isBlank()) {
+                codes.add(c.trim().toUpperCase());
+            }
+        }
+        if (codes.isEmpty()) return Map.of();
+        Map<String, Station> map = new HashMap<>(codes.size() * 2);
+        try {
+            List<Station> found = stationRepository.findByStationCodeIn(codes);
+            if (found != null) {
+                for (Station s : found) {
+                    if (s != null && s.getStationCode() != null) {
+                        map.put(s.getStationCode().trim().toUpperCase(), s);
+                    }
+                }
+            }
+        } catch (Exception e) {
+            logger.debug("Batch station preload failed: {}", e.getMessage());
+        }
+        return map;
+    }
+
     private String resolveStationName(String code) {
+        return resolveStationName(code, null);
+    }
+
+    private String resolveStationName(String code, Map<String, Station> preloadedStations) {
         if (code == null) return "";
-        return stationRepository.findByStationCode(code)
-                .map(s -> s.getStationName())
+        String upper = code.trim().toUpperCase();
+        Optional<Station> opt = (preloadedStations != null && preloadedStations.containsKey(upper))
+                ? Optional.of(preloadedStations.get(upper))
+                : stationRepository.findByStationCode(upper);
+        return opt
+                .map(Station::getStationName)
                 .orElseGet(() -> {
-                    switch (code.toUpperCase()) {
+                    switch (upper) {
                         case "MCI": return "Mancherial";
                         case "KZJ": return "Kazipet Jn";
                         case "CGL": return "Chengalpattu Jn";
@@ -827,15 +1004,32 @@ public class JourneyServiceImpl implements JourneyService {
                 });
     }
 
-    private void saveTrainIfMissing(TrainBetweenStationsDto t) {
-        if (t == null || t.trainNumber() == null || t.trainNumber().isBlank()) return;
+    private void saveTrainsIfMissingBatch(List<TrainBetweenStationsDto> externalTrains) {
+        if (externalTrains == null || externalTrains.isEmpty() || trainRepository == null) return;
         try {
-            String num = t.trainNumber().trim();
-            if (!trainRepository.existsByTrainNumber(num)) {
+            Map<String, TrainBetweenStationsDto> byNum = new LinkedHashMap<>();
+            for (TrainBetweenStationsDto t : externalTrains) {
+                if (t != null && t.trainNumber() != null && !t.trainNumber().isBlank()) {
+                    byNum.putIfAbsent(t.trainNumber().trim(), t);
+                }
+            }
+            if (byNum.isEmpty()) return;
+
+            Set<String> existingNums = new HashSet<>();
+            for (Train existing : trainRepository.findByTrainNumberIn(byNum.keySet())) {
+                if (existing != null && existing.getTrainNumber() != null) {
+                    existingNums.add(existing.getTrainNumber().trim());
+                }
+            }
+            List<Train> toSave = new ArrayList<>();
+            for (Map.Entry<String, TrainBetweenStationsDto> entry : byNum.entrySet()) {
+                String num = entry.getKey();
+                if (existingNums.contains(num)) continue;
+                TrainBetweenStationsDto t = entry.getValue();
                 String name = t.trainName() != null ? t.trainName().trim() : "Express";
                 String type = t.trainType() != null ? t.trainType().trim() : "Express";
-                String cat = determineCategory(name, type);
-                Train train = new Train(
+                String cat = TrainCategoryHelper.determineCategory(num, name, type);
+                toSave.add(new Train(
                         num,
                         name,
                         type,
@@ -845,29 +1039,15 @@ public class JourneyServiceImpl implements JourneyService {
                         null,
                         t.durationMinutes(),
                         t.runningDays() != null ? t.runningDays() : "Daily"
-                );
-                trainRepository.save(train);
-                logger.info("Auto-populated new train {} ({}) into database from journey search", num, name);
+                ));
+            }
+            if (!toSave.isEmpty()) {
+                trainRepository.saveAll(toSave);
+                logger.info("Batch auto-populated {} external journey trains into database", toSave.size());
             }
         } catch (Exception e) {
-            logger.warn("Failed to auto-populate train {}: {}", t.trainNumber(), e.getMessage());
+            logger.warn("Batch auto-populate failed during journey search: {}", e.getMessage());
         }
-    }
-
-    private String determineCategory(String trainName, String trainType) {
-        String text = ((trainName != null ? trainName : "") + " " + (trainType != null ? trainType : "")).toUpperCase();
-        if (text.contains("VANDE BHARAT")) return "VANDE_BHARAT";
-        if (text.contains("RAJDHANI")) return "RAJDHANI";
-        if (text.contains("SHATABDI")) return "SHATABDI";
-        if (text.contains("DURONTO")) return "DURONTO";
-        if (text.contains("GARIB RATH")) return "GARIB_RATH";
-        if (text.contains("HUMSAFAR")) return "HUMSAFAR";
-        if (text.contains("TEJAS")) return "TEJAS";
-        if (text.contains("SUPERFAST") || text.contains("SF")) return "SUPERFAST";
-        if (text.contains("PASSENGER")) return "PASSENGER";
-        if (text.contains("MEMU") || text.contains("DEMU") || text.contains("EMU")) return "SUBURBAN";
-        if (text.contains("MAIL")) return "MAIL";
-        return "EXPRESS";
     }
 
     private int calculateDuration(LocalTime startTime, int startDay, LocalTime endTime, int endDay) {
@@ -893,14 +1073,44 @@ public class JourneyServiceImpl implements JourneyService {
         return 6371.0 * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
     }
 
-    private double getDistanceBetween(String code1, String code2) {
+    private double getDistanceBetween(String code1, String code2, Map<String, Station> preloadedStations) {
         if (code1 == null || code2 == null || code1.equalsIgnoreCase(code2)) return 0.0;
-        Optional<Station> s1 = stationRepository.findByStationCode(code1.trim().toUpperCase());
-        Optional<Station> s2 = stationRepository.findByStationCode(code2.trim().toUpperCase());
+        String c1 = code1.trim().toUpperCase();
+        String c2 = code2.trim().toUpperCase();
+        Optional<Station> s1 = (preloadedStations != null && preloadedStations.containsKey(c1))
+                ? Optional.of(preloadedStations.get(c1))
+                : stationRepository.findByStationCode(c1);
+        Optional<Station> s2 = (preloadedStations != null && preloadedStations.containsKey(c2))
+                ? Optional.of(preloadedStations.get(c2))
+                : stationRepository.findByStationCode(c2);
         if (s1.isPresent() && s2.isPresent() && s1.get().getLatitude() != null && s2.get().getLatitude() != null) {
             return haversineKm(s1.get().getLatitude(), s1.get().getLongitude(), s2.get().getLatitude(), s2.get().getLongitude());
         }
         return 25.0;
+    }
+
+    private List<Station> getCommercialHubStationsCached() {
+        long now = System.currentTimeMillis();
+        List<Station> cached = this.cachedHubStations;
+        if (cached != null && !cached.isEmpty() && (now - hubStationsCachedAtMs) < HUB_STATIONS_TTL_MS) {
+            return cached;
+        }
+        List<Station> all = stationRepository.findAll();
+        if (all == null || all.isEmpty()) {
+            return List.of();
+        }
+        Set<String> allowedCategories = Set.of("NSG1", "NSG2", "NSG3", "NSG4");
+        List<Station> filtered = new ArrayList<>();
+        for (Station s : all) {
+            if (s == null || s.getLatitude() == null || s.getLongitude() == null) continue;
+            String normalizedCat = s.getNewCategory() != null ? s.getNewCategory().trim().toUpperCase().replace("-", "") : "";
+            if (allowedCategories.contains(normalizedCat)) {
+                filtered.add(s);
+            }
+        }
+        this.cachedHubStations = List.copyOf(filtered);
+        this.hubStationsCachedAtMs = now;
+        return this.cachedHubStations;
     }
 
     private int getCategoryWeight(String category) {
@@ -943,19 +1153,12 @@ public class JourneyServiceImpl implements JourneyService {
         double lat1 = origin.getLatitude();
         double lon1 = origin.getLongitude();
 
-        List<Station> all = stationRepository.findAll();
+        List<Station> hubStations = getCommercialHubStationsCached();
         List<StationDist> nearby = new ArrayList<>();
 
-        // Strict category filter: Only NSG1-NSG4 commercial stations are eligible as major corridor hubs.
-        // Wayside halts, small flag stations (NSG5/NSG6/SG/HG), and suburban MMTS stations like Moula Ali (MLY),
-        // Ghatkesar (GT), and Charlapalli (CHZ) are strictly excluded to avoid fruitless queries and API quota exhaustion.
-        Set<String> allowedCategories = Set.of("NSG1", "NSG2", "NSG3", "NSG4");
-
-        for (Station s : all) {
-            if (s.getLatitude() == null || s.getLongitude() == null) continue;
+        for (Station s : hubStations) {
             if (s.getStationCode().equalsIgnoreCase(upper)) continue;
             String normalizedCat = s.getNewCategory() != null ? s.getNewCategory().trim().toUpperCase().replace("-", "") : "";
-            if (!allowedCategories.contains(normalizedCat)) continue;
             if (Math.abs(s.getLatitude() - lat1) > 0.65 || Math.abs(s.getLongitude() - lon1) > 0.65) continue;
             double dist = haversineKm(lat1, lon1, s.getLatitude(), s.getLongitude());
             if (dist <= radiusKm) {

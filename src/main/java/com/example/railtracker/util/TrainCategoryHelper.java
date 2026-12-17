@@ -73,7 +73,8 @@ public final class TrainCategoryHelper {
         String combined = ((trainName != null ? trainName : "") + " " + (trainType != null ? trainType : ""))
                 .trim().toUpperCase();
         if (combined.isEmpty()) return null;
-        if (combined.contains("VANDE BHARAT") || combined.contains("NAMO BHARAT")) {
+        if (combined.contains("VANDE BHARAT") || combined.contains("NAMO BHARAT")
+                || combined.matches(".*\\b(?:MEMU|DEMU|EMU)\\b.*")) {
             return "TRAINSET";
         }
         if (combined.contains("RAJDHANI") || combined.contains("SHATABDI") || combined.contains("DURONTO")
@@ -89,7 +90,10 @@ public final class TrainCategoryHelper {
         String up = raw.trim().toUpperCase();
         if (up.contains("LHB")) return "LHB";
         if (up.contains("ICF")) return "ICF";
-        if (up.contains("TRAINSET") || up.contains("VANDE")) return "TRAINSET";
+        if (up.contains("TRAINSET") || up.contains("VANDE") || up.contains("MEMU")
+                || up.contains("DEMU") || up.contains("EMU")) {
+            return "TRAINSET";
+        }
         return null;
     }
 

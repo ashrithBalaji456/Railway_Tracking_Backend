@@ -21,6 +21,9 @@ import java.time.ZoneId;
 import java.time.ZonedDateTime;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.io.InputStream;
+import java.util.zip.GZIPInputStream;
+import java.util.zip.InflaterInputStream;
 import java.util.List;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -81,21 +84,58 @@ public class RailRadarClient {
     }
 
     private JsonNode executeGet(String path) {
+        java.net.http.HttpRequest request = java.net.http.HttpRequest.newBuilder()
+                .uri(java.net.URI.create(baseUrl + path))
+                .timeout(java.time.Duration.ofSeconds(10))
+                .header("Authorization", "Bearer " + apiKey)
+                .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+                .header("Accept", "application/json")
+                .header("Accept-Encoding", "gzip, deflate")
+                .GET()
+                .build();
+        return sendJsonRequest(request);
+    }
+
+    public JsonNode executePost(String path, Object body) {
         try {
+            String jsonPayload = this.objectMapper.writeValueAsString(body);
             java.net.http.HttpRequest request = java.net.http.HttpRequest.newBuilder()
                     .uri(java.net.URI.create(baseUrl + path))
                     .timeout(java.time.Duration.ofSeconds(10))
                     .header("Authorization", "Bearer " + apiKey)
                     .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+                    .header("Content-Type", "application/json")
                     .header("Accept", "application/json")
-                    .GET()
+                    .header("Accept-Encoding", "gzip, deflate")
+                    .POST(java.net.http.HttpRequest.BodyPublishers.ofString(jsonPayload))
                     .build();
-            java.net.http.HttpResponse<String> response = httpClient.send(request, java.net.http.HttpResponse.BodyHandlers.ofString());
+            return sendJsonRequest(request);
+        } catch (ApiException | ResourceNotFoundException | BadRequestException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new ApiException("External railway client error", e);
+        }
+    }
+
+    private JsonNode sendJsonRequest(java.net.http.HttpRequest request) {
+        try {
+            java.net.http.HttpResponse<InputStream> response = httpClient.send(
+                    request, java.net.http.HttpResponse.BodyHandlers.ofInputStream());
             int statusCode = response.statusCode();
-            
+
             if (statusCode == 200) {
-                return this.objectMapper.readTree(response.body());
-            } else if (statusCode == 404) {
+                try (InputStream decoded = decodeBodyStream(response)) {
+                    return this.objectMapper.readTree(decoded);
+                }
+            }
+            // Drain/close stream cleanly on error responses
+            try (InputStream errStream = response.body()) {
+                if (errStream != null) {
+                    errStream.readAllBytes();
+                }
+            } catch (Exception ignored) {}
+
+            if (statusCode == 404) {
                 throw new ResourceNotFoundException("Resource not found on external server");
             } else if (statusCode == 400) {
                 throw new BadRequestException("Bad request sent to external server");
@@ -113,39 +153,16 @@ public class RailRadarClient {
         }
     }
 
-    public JsonNode executePost(String path, Object body) {
-        try {
-            String jsonPayload = this.objectMapper.writeValueAsString(body);
-            java.net.http.HttpRequest request = java.net.http.HttpRequest.newBuilder()
-                    .uri(java.net.URI.create(baseUrl + path))
-                    .timeout(java.time.Duration.ofSeconds(10))
-                    .header("Authorization", "Bearer " + apiKey)
-                    .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
-                    .header("Content-Type", "application/json")
-                    .header("Accept", "application/json")
-                    .POST(java.net.http.HttpRequest.BodyPublishers.ofString(jsonPayload))
-                    .build();
-            java.net.http.HttpResponse<String> response = httpClient.send(request, java.net.http.HttpResponse.BodyHandlers.ofString());
-            int statusCode = response.statusCode();
-
-            if (statusCode == 200) {
-                return this.objectMapper.readTree(response.body());
-            } else if (statusCode == 404) {
-                throw new ResourceNotFoundException("Resource not found on external server");
-            } else if (statusCode == 400) {
-                throw new BadRequestException("Bad request sent to external server");
-            } else if (statusCode == 429) {
-                throw new ApiException("Live railway data is temporarily rate-limited. Please try again later.");
-            } else if (statusCode >= 500) {
-                throw new ApiException("External railway provider is temporarily unavailable.");
-            } else {
-                throw new ApiException("External railway client error: Status " + statusCode);
-            }
-        } catch (ApiException | ResourceNotFoundException | BadRequestException e) {
-            throw e;
-        } catch (Exception e) {
-            throw new ApiException("External railway client error", e);
+    private InputStream decodeBodyStream(java.net.http.HttpResponse<InputStream> response) throws java.io.IOException {
+        InputStream raw = response.body();
+        String encoding = response.headers().firstValue("Content-Encoding").orElse("").toLowerCase();
+        if (encoding.contains("gzip")) {
+            return new GZIPInputStream(raw);
         }
+        if (encoding.contains("deflate")) {
+            return new InflaterInputStream(raw);
+        }
+        return raw;
     }
 
     public List<RailRadarStation> searchStations(String query) {
@@ -584,7 +601,7 @@ public class RailRadarClient {
             path += "?includeIntermediate=true";
         }
         JsonNode responseNode = executeGet(path);
-        logger.info("Java SE HttpClient raw station board response for '{}' (includeIntermediate={}): {}", stationCode, includeIntermediate, responseNode);
+        logger.debug("Java SE HttpClient raw station board response for '{}' (includeIntermediate={}): {}", stationCode, includeIntermediate, responseNode);
         return mapStationBoardResponse(responseNode, stationCode);
     }
 
@@ -596,7 +613,7 @@ public class RailRadarClient {
     public LiveStationBoardResponse getLiveStationBoardDetails(String stationCode, int hours) {
         String path = "/stations/" + stationCode + "/live?hours=" + hours + "&includeIntermediate=true";
         JsonNode responseNode = executeGet(path);
-        logger.info("RailRadar live station board response for '{}' (hours={}): {}", stationCode, hours, responseNode);
+        logger.debug("RailRadar live station board response for '{}' (hours={}): {}", stationCode, hours, responseNode);
         return mapLiveStationBoard(responseNode, hours, stationCode);
     }
 

@@ -3626,6 +3626,34 @@ Because RailRadar's public API has no pan-India bounding-box live stream, `Radar
     - **Pass 2B (`pendingProbes`, cap `MAX_LIVE_PROBES_PER_REFRESH = 4`):** Prioritizes stopping trains (`priority = 1` when `Boolean.TRUE.equals(sbt.isHalt())`) ahead of pass-through trains (`priority = 2`), skips known `"CANCELLED"` trains before probing, and records confirmed-cleared departures (`isConfirmedClearedPastStop` = cancelled, `hasPassedDownstreamStation`, or `DEPARTED > DEPARTED_RETENTION_MINUTES` when filtered out) into `clearedPastTrainsMs` (`CLEARED_PAST_TRAIN_TTL_MS = 12h`) so already-departed trains stop re-consuming probe slots and allow deeply delayed non-rescheduled trains to be recovered.
 - Verified by `StationServiceRegressionAndQuotaTest` (`test14_RescheduledPastTrainGetsDedicatedProbeWithoutStarvingNormalTrains` and `test15_StoppingPriorityAndClearedCacheRecoverDeeplyDelayedNonRescheduledTrainOnSubsequentRefresh`).
 
+---
+
+## 35. Multi-Day Origin Journey-Date Propagation, `MEMU`/`EMU`/`DEMU` `TRAINSET` Classification & Batch Query Elimination (`TrainCategoryHelper`, `JourneyOptionDto`, `JourneyServiceImpl`)
+
+- **`MEMU` / `DEMU` / `EMU` Classification as `TRAINSET` (`TrainCategoryHelper.java`):**
+  - Updated `inferGuaranteedBoardRakeType(...)` and `normalizeSavedRakeType(...)` so trains matching `VANDE BHARAT`, `NAMO BHARAT`, or word-boundary `.*\\b(?:MEMU|DEMU|EMU)\\b.*` resolve deterministically to `"TRAINSET"` (preserving `LHB` and `ICF` priority rules) with zero external API calls.
+- **Multi-Day Origin Date Propagation (`JourneyOptionDto.java`, `JourneyServiceImpl.java`):**
+  - Extended `JourneyOptionDto` with trailing optional `firstTrainJourneyDate` and `secondTrainJourneyDate` fields (retaining the existing 29-arg constructor delegating `null, null` for full backward compatibility).
+  - Inside `JourneyServiceImpl.planJourney(...)`:
+    - `resolveOriginDateForBoarding(boardingDate, departureDay)` computes `originDate = boardingDate.minusDays(departureDay - 1)` so trains that started yesterday or earlier pass `runningDays` validation against their true **origin** weekday when searched for today's boarding date.
+    - `computeTransferDepartureDate(...)` accounts for multi-day Leg 1 arrival rollover plus layover duration to determine Leg 2's exact boarding and origin `secondTrainJourneyDate`.
+    - `enrichJourneyOptionsWithDbRakeTypes(...)` backfills `firstTrainJourneyDate` / `secondTrainJourneyDate` consistently even on cached or externally fetched journey options.
+- **Zero-N+1 SQL & O(1) Lookup Structures (`JourneyServiceImpl.java`):**
+  - Replaced per-train `saveTrainIfMissing(...)` inside search loops with batch `saveTrainsIfMissingBatch(...)` (`trainRepository.findByTrainNumberIn` + `saveAll`).
+  - Added `preloadStationsByCode(...)` (`stationRepository.findByStationCodeIn`) and a 30-minute in-memory commercial hub cache (`getCommercialHubStationsCached()`, `HUB_STATIONS_TTL_MS = 30 * 60 * 1000L`) so multi-hop searches avoid repeated `stationRepository.findAll()` or per-hub DB queries.
+- Verified by `BoardAndJourneyDisruptionEnrichmentTest` (`memuEmuDemuResolveToTrainsetZeroApiCalls` and `multiDayTrainsStartedYesterdayOrDayBeforeAppearOnTodayBoardingSearchAndCarryExactOriginJourneyDate`).
+
+---
+
+## 36. Gzip Wire Compression, Upstream Decoding & Log Overhead Reduction (`application.yml`, `RailRadarClient`)
+
+- **Backend Response Gzip Compression (`application.yml`):**
+  - Enabled `server.compression.enabled: true` (`min-response-size: 1024`) for `application/json` and web assets so large train route payloads (`/api/v1/trains/{num}/route`) and Live Station Boards transfer 5×–8× smaller over mobile cellular links without changing API JSON payloads.
+  - Raised `logging.level.com.example.railtracker` from `DEBUG` to `INFO` to cut repetitive debug log I/O under production load.
+- **Upstream Gzip/Deflate Decoding & Raw Log Demotion (`RailRadarClient.java`):**
+  - Extracted shared `sendJsonRequest(...)` + `decodeBodyStream(...)` helpers for both `executeGet(...)` and `executePost(...)`, advertising `Accept-Encoding: gzip, deflate` and transparently wrapping `GZIPInputStream` / `InflaterInputStream` when present.
+  - Demoted `getStationBoard(...)` and `getLiveStationBoardDetails(...)` full raw JSON tree dumps from `logger.info` to `logger.debug`.
+
 
 
 

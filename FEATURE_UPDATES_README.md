@@ -1,6 +1,6 @@
 # 🚆 RailTrack India — Detailed Feature Updates & Product History
 
-> **Complete End-to-End Update Journal (Oct 05, 2026 – Dec 16, 2026)**  
+> **Complete End-to-End Update Journal (Oct 05, 2026 – Dec 18, 2026)**  
 > This document explains **every new feature, enhancement, and fix** built in **RailTrack India**, written strictly in **plain everyday English** with **detailed Before vs. After explanations** and **real-world passenger examples**.  
 > All dates and times use **12-hour (`AM`/`PM`) IST** clocks.
 
@@ -10,7 +10,7 @@
 
 | Milestone Range | What Changed for Passengers |
 | :--- | :--- |
-| **Dec 13 – Dec 16, 2026** | Rescheduled `(HH:MM hrs. late)` Live Board Recovery & Deeply Delayed Non-Rescheduled Train Rescue, Multi-User Clock-Aligned Sync & Live Cache Cross-Warming, Zero-Duplicate Scheduler/Alert Caching & DB N+1 Batching, Diverted Skipped Stops & Off-Route Cabin Snapping, Smart Diversion Train-Icon Pin & Timeline Progression, Full-Screen Mobile Modals & Edge-to-Edge UI, Unified Back Gesture & Live Board Back-Return (0 Extra APIs), Strict `Xh Ym` Delay/Duration Formatting & Non-Green Delay Colors, Permission-free Metro Sim & Android 15/16 service hardening, Cross-board Cancel/Reschedule badges, Auto-shifting Rescheduled slots, Lock-screen Metro Wake Alarm & `0.5x` Sim, 3D LHB/ICF Coach Viewer & Seat Finder |
+| **Dec 13 – Dec 18, 2026** | Redesigned Stopping/Passing Live Board Cards, `MEMU`/`EMU`/`DEMU` `TRAINSET` Classification & Multi-Day Origin Date Tracking, Rescheduled `(HH:MM hrs. late)` Live Board Recovery & Deeply Delayed Non-Rescheduled Train Rescue, Multi-User Clock-Aligned Sync & Live Cache Cross-Warming, Zero-Duplicate Scheduler/Alert Caching & DB N+1 Batching, Diverted Skipped Stops & Off-Route Cabin Snapping, Smart Diversion Train-Icon Pin & Timeline Progression, Full-Screen Mobile Modals & Edge-to-Edge UI, Unified Back Gesture & Live Board Back-Return (0 Extra APIs), Strict `Xh Ym` Delay/Duration Formatting & Non-Green Delay Colors, Permission-free Metro Sim & Android 15/16 service hardening, Cross-board Cancel/Reschedule badges, Auto-shifting Rescheduled slots, Lock-screen Metro Wake Alarm & `0.5x` Sim, 3D LHB/ICF Coach Viewer & Seat Finder |
 | **Dec 03 – Dec 11, 2026** | 18-City 854-Stop Metro Guide, Live Metro Companion, Regional Live Radar Map, Offline Satellite GPS Tracking, Partial-Cancellation Detection & 0-API Doze Alarms |
 | **Nov 17 – Nov 18, 2026** | 20 Himachal Heritage Rail Stories in 4K Photography, Seamless Email Deep Links & Story-Aware RailAI |
 | **Nov 10 – Nov 12, 2026** | Physical Station Milestone & Non-Stop Waypoint Alarms, Telemetry Dashboard, 10,768 Trains & 10,794 Stations Directory, 55 km Nearby Bypass Clusters |
@@ -21,6 +21,30 @@
 ---
 
 ## 🗓️ Detailed Chronological Updates (Newest First)
+
+---
+
+### 0d. Redesigned Live Board Cards, MEMU/EMU/DEMU `TRAINSET` Tagging & Exact Multi-Day Origin Tracking
+**Date & Time:** Dec 18, 2026 • 12:45 AM IST
+
+- **Before the Update:**
+  1. Live Station Board cards stacked duplicate passage/departure lines (`Expected Passage` + `Actual Dep` showing the exact same time), used distracting bright green/blue circle dots next to `STOPS HERE` / `PASSES THROUGH`, included a redundant `Track Live` button on every card, and displayed `MEMU`/`DEMU`/`EMU` rakes ambiguously rather than standardized `TRAINSET` + structured category pills (`SUPERFAST`, `MAIL/EXPRESS`, `VANDE BHARAT`, `ORDINARY`, etc.).
+  2. Searching **Trains Between Stations** or **Trip Planner** could check `runningDays` only against today's weekday—missing multi-day trains that started yesterday or two days earlier and still board today—and tapping through to Live Tracking from Live Board, Between-Stations, or Trip Planner didn't carry each rake's exact origin start date (`firstTrainJourneyDate` / `secondTrainJourneyDate`), while `planJourney` ran per-train and per-hub SQL queries during enrichment.
+- **After the Update:**
+  - **Calm, High-Signal Live Board Cards (`StationExplorer.tsx`, `RakeTypeBadge.tsx`):**
+    - Distinct visual hierarchy for Stopping vs. Passing trains without green/blue emojis (`Halts Here`, `Passes Through`, `Halted (Non-Stop)`), `12-hour AM/PM` timings, single primary Actual-or-Expected time per field (zero duplicate `Expected Passage` + `Actual Dep` text), structured `LHB`/`ICF`/`TRAINSET` badges (`MEMU`, `DEMU`, `EMU` all render as orange `TRAINSET`) alongside formatted train classes and disruption badges/notes (`CANCELLED`, `DIVERTED`, `RESCHEDULED`, `PARTIALLY CANCELLED`).
+    - Removed per-card `Track Live` button; tapping anywhere on the card tracks that exact live run (with a subtle chevron affordance), while the inline `Check Live` refresh button preserves `e.stopPropagation()`.
+  - **Smart Diverted Junction & Pass-Through Grouping (`TrainDetails.tsx`):**
+    - Off-route stations along a diverted corridor stay expanded in the main timeline **only** when RailRadar marks an explicit halt (`isHalt === true`, badged `Diverted Stop`) or the station is a major terminal/junction (`NSG1`–`NSG3` in `allStationsMeta.json` or `Jn`/`Junction`/`Terminal`/`Central`/`Cantt`, badged `Diverted Junction` + `Passes Through`). Smaller intermediate pass-through stations collapse cleanly into a unified `Show N non-stopping stations` (`Diverted Corridor`) block instead of fragmenting or posing as stops.
+  - **Faster Data Retrieval, Compressed Transfer & Smoother Rendering:**
+    - Enabled backend HTTP Gzip compression (`server.compression.enabled: true`), upstream `Accept-Encoding: gzip, deflate` decoding in `RailRadarClient`, trimmed giant raw JSON `INFO` log dumps to `DEBUG`/`INFO` levels, split the 4.14 MB monolithic bundle into lazy-loaded routes + dedicated Vite vendor chunks (`App.tsx`, `vite.config.ts`), parallelized `favorites` + `alerts` checks, and moved `TrainDetails` station lookups + timeline assembly to O(1) `useMemo` `Map`/`Set` structures.
+  - **Multi-Day Origin Date Propagation (`JourneyServiceImpl`, `JourneyOptionDto`, `TrainsBetweenStations.tsx`, `JourneyPlanner.tsx`):**
+    - `planJourney(...)` validates each candidate against its shifted origin weekday (`boardingDate - (departureDay - 1)`) via `resolveOriginDateForBoarding(...)` and attaches exact `firstTrainJourneyDate` / `secondTrainJourneyDate` (with connecting arrival-day arithmetic via `computeTransferDepartureDate(...)`).
+    - Between-Stations, Trip Planner (Leg 1 & Leg 2), and Live Board (`handleOpenLiveTrainFromBoard`) pass `?journeyDate=<originDate>&station=<code>` so trains that started yesterday or earlier still show up and track their true running instance (`Started <date>` chip displayed when origin precedes boarding date).
+  - **Zero-N+1 Fast Lookup Structures (`JourneyServiceImpl`):**
+    - Eliminated N+1 DB calls using batch `saveTrainsIfMissingBatch(...)` (`findByTrainNumberIn` + `saveAll`), `preloadStationsByCode(...)` (`findByStationCodeIn`), and a 30-minute cached `getCommercialHubStationsCached()` store (`HUB_STATIONS_TTL_MS = 30m`).
+- **Real-World Example:**
+  On **Manchiryal (`MCI`) Live Board** or when planning a trip today on a multi-day express that started yesterday, **Train `17033` (Singareni MEMU)** clearly shows an orange **`TRAINSET`** badge beside its `12h AM/PM` timing with zero duplicated lines, `CANCELLED`/`DIVERTED`/`RESCHEDULED` notices appear cleanly inline when active, and tapping the card opens the exact yesterday-started rake immediately with no extra DB latency.
 
 ---
 

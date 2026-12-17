@@ -3,6 +3,9 @@ package com.example.railtracker.service;
 import com.example.railtracker.client.RailwayDataProvider;
 import com.example.railtracker.dto.*;
 import com.example.railtracker.dto.SuburbanDtos.SuburbanTrainsResponseDto;
+import com.example.railtracker.entity.Station;
+import com.example.railtracker.entity.Train;
+import com.example.railtracker.entity.TrainStation;
 import com.example.railtracker.repository.StationRepository;
 import com.example.railtracker.repository.TrainRepository;
 import com.example.railtracker.repository.TrainStationRepository;
@@ -228,5 +231,48 @@ class BoardAndJourneyDisruptionEnrichmentTest {
         assertEquals("TRAINSET", res.trains().get(0).rakeType());
         assertEquals("LHB", res.trains().get(1).rakeType());
         assertNull(res.trains().get(2).rakeType(), "Unverified regular SF train should stay null until coach layout is fetched");
+    }
+
+    @Test
+    void memuEmuDemuResolveToTrainsetZeroApiCalls() {
+        assertEquals("TRAINSET", com.example.railtracker.util.TrainCategoryHelper.inferGuaranteedBoardRakeType("Singareni MEMU Express", "MEMU"));
+        assertEquals("TRAINSET", com.example.railtracker.util.TrainCategoryHelper.inferGuaranteedBoardRakeType("MMTS EMU Local", "Suburban"));
+        assertEquals("TRAINSET", com.example.railtracker.util.TrainCategoryHelper.inferGuaranteedBoardRakeType("Kacheguda DEMU Passenger", "DEMU"));
+    }
+
+    @Test
+    void multiDayTrainsStartedYesterdayOrDayBeforeAppearOnTodayBoardingSearchAndCarryExactOriginJourneyDate() {
+        // Train 12722 runs only WED from origin, reaches MCI on Day 3 (FRIDAY 2026-12-18)
+        Train train = new Train("12722", "Dakshin SF Express", "Superfast", "SUPERFAST", "NZM", "HYB", 1670, 1740, "Wed");
+        train.setId(42L);
+        Station mci = new Station(); mci.setStationCode("MCI"); mci.setStationName("Manchiryal");
+        Station hyb = new Station(); hyb.setStationCode("HYB"); hyb.setStationName("Hyderabad");
+
+        TrainStation sHalt = new TrainStation(train, mci, 20, LocalTime.of(0, 15), LocalTime.of(0, 17), 3, 3, 2, "STOPPING", true, 1400.0);
+        TrainStation dHalt = new TrainStation(train, hyb, 25, LocalTime.of(5, 0), null, 3, 3, 0, "STOPPING", true, 1670.0);
+
+        TrainStationRepository tsRepo = Mockito.mock(TrainStationRepository.class);
+        StationRepository stRepo = Mockito.mock(StationRepository.class);
+        TrainRepository trainRepo = Mockito.mock(TrainRepository.class);
+        RailwayDataProvider provider = Mockito.mock(RailwayDataProvider.class);
+
+        when(tsRepo.findByStationCodeWithDetails("MCI")).thenReturn(List.of(sHalt));
+        when(tsRepo.findByStationCodeWithDetails("HYB")).thenReturn(List.of(dHalt));
+        when(tsRepo.findByTrainNumberWithStationsOrderBySequenceNumberAsc("12722")).thenReturn(List.of(sHalt, dHalt));
+        when(stRepo.findAll()).thenReturn(List.of());
+        when(stRepo.findByStationCodeIn(anyCollection())).thenReturn(List.of(mci, hyb));
+        when(trainRepo.findByTrainNumberIn(anyCollection())).thenReturn(List.of(train));
+        when(provider.planMultiStopJourneys(anyList(), any(), anyInt())).thenReturn(List.of());
+        when(provider.getTrainsBetweenStations(anyString(), anyString(), any())).thenReturn(List.of());
+
+        JourneyServiceImpl service = new JourneyServiceImpl(tsRepo, provider, stRepo, trainRepo);
+        // Searching for Friday 2026-12-18: train originated on Wednesday 2026-12-16!
+        List<JourneyOptionDto> options = service.planJourney("MCI", "HYB", "2026-12-18", false);
+
+        assertFalse(options.isEmpty(), "Wednesday-originating train passing MCI on Day 3 must appear on Friday search");
+        JourneyOptionDto opt = options.get(0);
+        assertEquals("12722", opt.firstTrainNumber());
+        assertEquals("2026-12-16", opt.firstTrainJourneyDate(),
+                "Tracking date must reflect Wednesday 2026-12-16 origin start date, NOT Friday boarding date");
     }
 }
