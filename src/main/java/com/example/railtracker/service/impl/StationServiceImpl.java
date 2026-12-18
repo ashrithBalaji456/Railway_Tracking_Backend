@@ -712,7 +712,7 @@ public class StationServiceImpl implements StationService {
 
             ZonedDateTime arrDt = ZonedDateTime.of(candDate, sbt.scheduledArrival(), IST_ZONE);
 
-            if (delay != null && delay > 0)
+            if (delay != null && delay != 0)
                 arrDt = arrDt.plusMinutes(delay);
 
             expArr = arrDt.format(DateTimeFormatter.ISO_OFFSET_DATE_TIME);
@@ -725,7 +725,7 @@ public class StationServiceImpl implements StationService {
 
             ZonedDateTime depDt = ZonedDateTime.of(candDate, sbt.scheduledDeparture(), IST_ZONE);
 
-            if (delay != null && delay > 0)
+            if (delay != null && delay != 0)
                 depDt = depDt.plusMinutes(delay);
 
             expDep = depDt.format(DateTimeFormatter.ISO_OFFSET_DATE_TIME);
@@ -2054,7 +2054,7 @@ public class StationServiceImpl implements StationService {
 
                             expArr = actArr;
 
-                        } else if (delay != null && delay > 0 && sArrTime != null) {
+                        } else if (delay != null && delay != 0 && sArrTime != null) {
 
                             expArr = formatDelayedIso(sArrTime, delay, finalWindowStart);
 
@@ -2073,7 +2073,7 @@ public class StationServiceImpl implements StationService {
 
                             expDep = actDep;
 
-                        } else if (delay != null && delay > 0 && sDepTime != null) {
+                        } else if (delay != null && delay != 0 && sDepTime != null) {
 
                             expDep = formatDelayedIso(sDepTime, delay, finalWindowStart);
 
