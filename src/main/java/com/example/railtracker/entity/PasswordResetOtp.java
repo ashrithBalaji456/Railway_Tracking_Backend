@@ -2,12 +2,15 @@ package com.example.railtracker.entity;
 
 import jakarta.persistence.*;
 import java.time.LocalDateTime;
+import java.time.ZoneId;
 
 @Entity
 @Table(name = "password_reset_otps", indexes = {
     @Index(name = "idx_otp_email", columnList = "email")
 })
 public class PasswordResetOtp {
+
+    private static final ZoneId IST_ZONE = ZoneId.of("Asia/Kolkata");
 
     @Id
     @GeneratedValue(strategy = GenerationType.IDENTITY)
@@ -25,8 +28,11 @@ public class PasswordResetOtp {
     @Column(nullable = false)
     private Boolean used = false;
 
+    @Column(name = "attempts", nullable = false, columnDefinition = "integer default 0")
+    private Integer attempts = 0;
+
     @Column(name = "created_at", nullable = false)
-    private LocalDateTime createdAt = LocalDateTime.now();
+    private LocalDateTime createdAt = LocalDateTime.now(IST_ZONE);
 
     public PasswordResetOtp() {}
 
@@ -35,7 +41,8 @@ public class PasswordResetOtp {
         this.otp = otp;
         this.expiryTime = expiryTime;
         this.used = false;
-        this.createdAt = LocalDateTime.now();
+        this.attempts = 0;
+        this.createdAt = LocalDateTime.now(IST_ZONE);
     }
 
     public Long getId() {
@@ -76,6 +83,14 @@ public class PasswordResetOtp {
 
     public void setUsed(Boolean used) {
         this.used = used;
+    }
+
+    public Integer getAttempts() {
+        return attempts != null ? attempts : 0;
+    }
+
+    public void setAttempts(Integer attempts) {
+        this.attempts = attempts;
     }
 
     public LocalDateTime getCreatedAt() {

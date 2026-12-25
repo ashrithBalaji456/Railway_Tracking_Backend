@@ -18,13 +18,33 @@ import java.util.Date;
 public class JwtTokenProvider {
 
     private static final Logger logger = LoggerFactory.getLogger(JwtTokenProvider.class);
+    private static final String DEFAULT_DEV_SECRET = "d2FudC10by10cmFjay10cmFpbnMtc2VjdXJlLWtleS0yNTYtYml0LXZhbHVlLXRvLWJlLXJlcGxhY2VkLWluLXByb2R1Y3Rpb24=";
 
     private final SecretKey key;
     private final long jwtExpirationInMs;
 
     public JwtTokenProvider(
             @Value("${app.jwt.secret}") String jwtSecret,
-            @Value("${app.jwt.expiration-ms}") long jwtExpirationInMs) {
+            @Value("${app.jwt.expiration-ms}") long jwtExpirationInMs,
+            org.springframework.core.env.Environment environment) {
+        if (jwtSecret == null || jwtSecret.isBlank()) {
+            throw new IllegalStateException("JWT secret (app.jwt.secret / JWT_SECRET) must not be blank.");
+        }
+        boolean isProd = false;
+        if (environment != null) {
+            for (String profile : environment.getActiveProfiles()) {
+                if ("prod".equalsIgnoreCase(profile) || "production".equalsIgnoreCase(profile)) {
+                    isProd = true;
+                    break;
+                }
+            }
+        }
+        if (DEFAULT_DEV_SECRET.equals(jwtSecret.trim())) {
+            if (isProd) {
+                throw new IllegalStateException("Default development JWT_SECRET is forbidden in production. Set a unique Base64-encoded 256-bit JWT_SECRET environment variable.");
+            }
+            logger.warn("Using default development JWT_SECRET. Override JWT_SECRET before deploying to production.");
+        }
         this.key = Keys.hmacShaKeyFor(Decoders.BASE64.decode(jwtSecret));
         this.jwtExpirationInMs = jwtExpirationInMs;
     }

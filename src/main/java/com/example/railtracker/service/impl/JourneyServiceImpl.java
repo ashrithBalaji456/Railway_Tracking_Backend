@@ -196,6 +196,10 @@ public class JourneyServiceImpl implements JourneyService {
     private final Map<String, CacheEntry<List<TrainBetweenStationsDto>>> directTrainsCache = new ConcurrentHashMap<>();
     private final Map<String, CacheEntry<List<JourneyOptionDto>>> journeysPlanCache = new ConcurrentHashMap<>();
     private static final long CACHE_TTL_MS = 5 * 60 * 1000L; // 5 minutes cache TTL
+    private static final int MAX_LOCAL_CACHE_ENTRIES = 500;
+    private static final com.fasterxml.jackson.databind.ObjectMapper OVERLAY_KEY_MAPPER =
+            new com.fasterxml.jackson.databind.ObjectMapper()
+                    .configure(com.fasterxml.jackson.databind.SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS, true);
 
     @Autowired(required = false)
     private DisruptionLookupHelper disruptionLookupHelper;
@@ -415,7 +419,7 @@ public class JourneyServiceImpl implements JourneyService {
                 // Exactly 1 call to /v1/journeys/plan per route
                 multiStopOptions = railwayDataProvider.planMultiStopJourneys(List.of(src, dst), date, 1);
                 if (multiStopOptions != null) {
-                    journeysPlanCache.put(planCacheKey, new CacheEntry<>(multiStopOptions));
+                    putBoundedCache(journeysPlanCache, planCacheKey, multiStopOptions);
                 }
             } catch (Exception e) {
                 logger.warn("External RailRadar /v1/journeys/plan query between '{}' and '{}' failed: {}", src, dst, e.getMessage());
@@ -457,7 +461,7 @@ public class JourneyServiceImpl implements JourneyService {
                     try {
                         directList = railwayDataProvider.getTrainsBetweenStations(sCode, dCode, date);
                         if (directList != null) {
-                            directTrainsCache.put(directCacheKey, new CacheEntry<>(directList));
+                            putBoundedCache(directTrainsCache, directCacheKey, directList);
                         }
                     } catch (Exception e) {
                         logger.warn("External direct train query between '{}' and '{}' failed: {}", sCode, dCode, e.getMessage());
@@ -616,7 +620,7 @@ public class JourneyServiceImpl implements JourneyService {
             if (normTravelDate == null) {
                 normTravelDate = todayIst;
             }
-            boolean allowTodayFallback = normTravelDate != null && normTravelDate.equals(todayIst);
+            boolean allowTodayFallback = false;
 
             final String resolvedTravelDate = normTravelDate;
             return options.stream().map(opt -> {
@@ -649,14 +653,16 @@ public class JourneyServiceImpl implements JourneyService {
                 if (t1 != null && !disIdx.isEmpty() && disruptionLookupHelper != null) {
                     String expectedOrigin1 = resolvedJDate1 != null ? resolvedJDate1
                             : DisruptionLookupHelper.computeOriginDate(resolvedTravelDate, offset1);
-                    dis1 = disruptionLookupHelper.resolve(disIdx, t1, expectedOrigin1, allowTodayFallback);
+                    dis1 = disruptionLookupHelper.resolve(disIdx, t1, expectedOrigin1, expectedOrigin1 == null && allowTodayFallback);
                 }
                 DisruptionLookupHelper.ResolvedDisruption dis2 = null;
                 if (t2 != null && !disIdx.isEmpty() && disruptionLookupHelper != null) {
-                    Integer offset2 = originDayOffsetByTrain != null ? originDayOffsetByTrain.get(t2) : null;
-                    String expectedOrigin2 = resolvedJDate2 != null ? resolvedJDate2
-                            : DisruptionLookupHelper.computeOriginDate(resolvedTravelDate, offset2);
-                    dis2 = disruptionLookupHelper.resolve(disIdx, t2, expectedOrigin2, allowTodayFallback);
+                    String expectedOrigin2 = resolvedJDate2;
+                    if (expectedOrigin2 == null || expectedOrigin2.isBlank()) {
+                        Integer offset2 = originDayOffsetByTrain != null ? originDayOffsetByTrain.get(t2) : null;
+                        expectedOrigin2 = DisruptionLookupHelper.computeOriginDate(resolvedTravelDate, offset2);
+                    }
+                    dis2 = disruptionLookupHelper.resolve(disIdx, t2, expectedOrigin2, false);
                 }
 
                 String finalR1 = r1 != null ? r1
@@ -890,7 +896,11 @@ public class JourneyServiceImpl implements JourneyService {
     private LocalDate parseDateSafe(String date) {
         if (date == null || date.isBlank()) return null;
         try {
-            return LocalDate.parse(date.trim().substring(0, 10));
+            String trimmed = date.trim();
+            if (trimmed.length() >= 10 && trimmed.charAt(4) == '-' && trimmed.charAt(7) == '-') {
+                return LocalDate.parse(trimmed.substring(0, 10));
+            }
+            return LocalDate.parse(trimmed);
         } catch (Exception e) {
             logger.warn("Failed to parse date '{}': {}", date, e.getMessage());
             return null;
@@ -941,6 +951,10 @@ public class JourneyServiceImpl implements JourneyService {
             return true;
         }
         DayOfWeek dow = originDate.getDayOfWeek();
+        // Support 7-character Mon..Sun bitmask format (e.g. "1010101")
+        if (norm.matches("[01]{7}")) {
+            return norm.charAt(dow.getValue() - 1) == '1';
+        }
         String shortDay = dow.getDisplayName(TextStyle.SHORT, Locale.ENGLISH).toLowerCase();
         if (norm.contains(shortDay)) {
             return true;
@@ -1214,8 +1228,27 @@ public class JourneyServiceImpl implements JourneyService {
         return res;
     }
 
+    private <T> void putBoundedCache(Map<String, CacheEntry<T>> cache, String key, T value) {
+        if (cache.size() >= MAX_LOCAL_CACHE_ENTRIES) {
+            cache.entrySet().removeIf(e -> e.getValue().isExpired(CACHE_TTL_MS));
+            if (cache.size() >= MAX_LOCAL_CACHE_ENTRIES) {
+                cache.clear();
+            }
+        }
+        cache.put(key, new CacheEntry<>(value));
+    }
+
+    public static String overlayCacheKey(Object requestBody) {
+        if (requestBody == null) return "null";
+        try {
+            return OVERLAY_KEY_MAPPER.writeValueAsString(requestBody);
+        } catch (Exception e) {
+            return String.valueOf(requestBody);
+        }
+    }
+
     @Override
-    @Cacheable(value = "journey:overlay", key = "#requestBody.hashCode()")
+    @Cacheable(value = "journey:overlay", key = "T(com.example.railtracker.service.impl.JourneyServiceImpl).overlayCacheKey(#requestBody)")
     public JourneyOverlayDTO getJourneyOverlay(Object requestBody) {
         logger.debug("Retrieving journey delay overlay");
         return railwayDataProvider.getJourneyOverlay(requestBody);

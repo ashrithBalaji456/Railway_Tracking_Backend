@@ -101,8 +101,23 @@
         <dependency>
             <groupId>com.h2database</groupId>
             <artifactId>h2</artifactId>
+            <scope>test</scope>
         </dependency>
     </dependencies>
+
+    <profiles>
+        <!-- Optional local-dev runtime H2 fallback when PostgreSQL is not running: mvn spring-boot:run -Pdev-h2 -->
+        <profile>
+            <id>dev-h2</id>
+            <dependencies>
+                <dependency>
+                    <groupId>com.h2database</groupId>
+                    <artifactId>h2</artifactId>
+                    <scope>runtime</scope>
+                </dependency>
+            </dependencies>
+        </profile>
+    </profiles>
 
     <build>
         <plugins>

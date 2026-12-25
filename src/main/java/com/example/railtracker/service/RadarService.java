@@ -28,6 +28,7 @@ public class RadarService {
     private static final long HUB_CACHE_TTL_MS = 5 * 60 * 1000L; // 5 minutes
     private static final long ERROR_COOLDOWN_MS = 60 * 1000L;   // 1 minute backoff on upstream error
     private static final int MAX_VISIBLE_HUBS = 24;
+    private static final int MAX_HUB_CACHE_ENTRIES = 120;
 
     private final StationRepository stationRepository;
     private final StationService stationService;
@@ -48,6 +49,19 @@ public class RadarService {
     public RadarService(StationRepository stationRepository, StationService stationService) {
         this.stationRepository = stationRepository;
         this.stationService = stationService;
+    }
+
+    private void putBoundedHubCache(String code, CachedHubBoard board) {
+        if (hubCache.size() >= MAX_HUB_CACHE_ENTRIES) {
+            hubCache.entrySet().removeIf(e -> e.getValue().isExpired());
+            if (hubCache.size() >= MAX_HUB_CACHE_ENTRIES) {
+                hubCache.entrySet().stream()
+                        .min(Comparator.comparingLong(e -> e.getValue().fetchedAtMs))
+                        .map(Map.Entry::getKey)
+                        .ifPresent(hubCache::remove);
+            }
+        }
+        hubCache.put(code, board);
     }
 
     public RadarResponseDto getViewportRadar(
@@ -121,14 +135,14 @@ public class RadarService {
                     safeList = buildScheduledSectorFallback(focalCode);
                 }
                 cachedFocal = new CachedHubBoard(safeList, fetchedAt, false);
-                hubCache.put(focalCode, cachedFocal);
+                putBoundedHubCache(focalCode, cachedFocal);
             } catch (Exception e) {
                 logger.warn("[LiveRadar] Upstream live board failed for {}: {}. Falling back to cached/scheduled corridor trains.", focalCode, e.getMessage());
                 List<StationBoardTrainDto> fallbackTrains = (previousEntry != null && !previousEntry.trains.isEmpty())
                         ? previousEntry.trains
                         : buildScheduledSectorFallback(focalCode);
                 cachedFocal = new CachedHubBoard(fallbackTrains, fetchedAt, true);
-                hubCache.put(focalCode, cachedFocal);
+                putBoundedHubCache(focalCode, cachedFocal);
             }
         } else {
             fetchedAt = cachedFocal.fetchedAtMs;

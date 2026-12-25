@@ -153,6 +153,11 @@ public class StationServiceImpl implements StationService {
         return t;
     });
 
+    @jakarta.annotation.PreDestroy
+    public void shutdownExecutors() {
+        liveProbeExecutor.shutdownNow();
+    }
+
     private final ConcurrentHashMap<String, ConcurrentHashMap<String, SnapshotTrainEntry>> stationSnapshotLedger = new ConcurrentHashMap<>();
 
     private final ConcurrentHashMap<String, Long> clearedPastTrainsMs = new ConcurrentHashMap<>();
@@ -2389,7 +2394,7 @@ public class StationServiceImpl implements StationService {
 
                                                     long minutesOld = java.time.Duration
                                                             .between(currDto.lastUpdatedAt(),
-                                                                    java.time.LocalDateTime.now())
+                                                                    java.time.LocalDateTime.now(IST_ZONE))
                                                             .toMinutes();
 
                                                     if (minutesOld <= 45 && minutesOld >= -5) {
@@ -2466,7 +2471,7 @@ public class StationServiceImpl implements StationService {
 
         if (dto.lastUpdatedAt() != null) {
 
-            long minutesOld = java.time.Duration.between(dto.lastUpdatedAt(), java.time.LocalDateTime.now())
+            long minutesOld = java.time.Duration.between(dto.lastUpdatedAt(), java.time.LocalDateTime.now(IST_ZONE))
                     .toMinutes();
 
             if (minutesOld > 15 || minutesOld < -5) {

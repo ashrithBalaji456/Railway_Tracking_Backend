@@ -165,11 +165,10 @@ class RailRadarDataProviderTest {
     }
 
     @Test
-    void testDelayProviderFallbackAvoidsDuplicateGradePrefix() {
+    void testDelayProviderFailureThrowsUnavailableInsteadOfFabricatingStats() {
         when(client.getTrainDelayReport("04149")).thenThrow(new RuntimeException("Upstream timeout"));
-        TrainDelayReportDTO report = provider.getTrainDelayReport("04149");
-        assertNotNull(report.punctualityGrade());
-        assertFalse(report.punctualityGrade().startsWith("GRADE "));
+        assertThrows(com.example.railtracker.exception.ResourceNotFoundException.class,
+                () -> provider.getTrainDelayReport("04149"));
     }
 }
 

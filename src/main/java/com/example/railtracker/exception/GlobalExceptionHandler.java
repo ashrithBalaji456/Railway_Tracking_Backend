@@ -79,7 +79,7 @@ public class GlobalExceptionHandler {
         logger.error("API Exception [Trace ID: {}]: {}", traceId, ex.getMessage(), ex);
         return ResponseEntity
                 .status(HttpStatus.INTERNAL_SERVER_ERROR)
-                .body(ApiResponse.error("Internal server error: " + ex.getMessage(), traceId));
+                .body(ApiResponse.error("Internal server error. Please contact administrator with Trace ID.", traceId));
     }
 
     @ExceptionHandler(Exception.class)

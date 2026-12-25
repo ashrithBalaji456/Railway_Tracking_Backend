@@ -128,10 +128,10 @@ public class RailRadarClient {
                     return this.objectMapper.readTree(decoded);
                 }
             }
-            // Drain/close stream cleanly on error responses
+            // Drain/close bounded error bytes cleanly (avoid unbounded allocations)
             try (InputStream errStream = response.body()) {
                 if (errStream != null) {
-                    errStream.readAllBytes();
+                    errStream.readNBytes(8192);
                 }
             } catch (Exception ignored) {}
 
@@ -398,10 +398,10 @@ public class RailRadarClient {
     }
 
     public RailRadarTrain getTrainDetails(String trainNumber, String journeyDate) {
-        String path = "/trains/" + trainNumber;
+        String path = "/trains/" + encode(trainNumber);
         if (journeyDate != null && !journeyDate.isBlank()) {
             String normalizedDate = normalizeDateParam(journeyDate);
-            path += "?date=" + normalizedDate + "&journeyDate=" + normalizedDate;
+            path += "?date=" + encode(normalizedDate) + "&journeyDate=" + encode(normalizedDate);
         }
         logger.info("RailRadar train details request: GET {}", path);
         JsonNode responseNode = executeGet(path);
@@ -417,10 +417,10 @@ public class RailRadarClient {
     }
 
     public RailRadarTrainRoute getTrainRoute(String trainNumber, String journeyDate) {
-        String path = "/trains/" + trainNumber + "/route?format=geojson&stops=true";
+        String path = "/trains/" + encode(trainNumber) + "/route?format=geojson&stops=true";
         if (journeyDate != null && !journeyDate.isBlank()) {
             String normalizedDate = normalizeDateParam(journeyDate);
-            path += "&journeyDate=" + normalizedDate;
+            path += "&journeyDate=" + encode(normalizedDate);
         }
         logger.info("RailRadar route request: GET {}", path);
         JsonNode responseNode = executeGet(path);
@@ -455,10 +455,10 @@ public class RailRadarClient {
     }
 
     public RailRadarTrainLiveStatus getTrainLiveStatus(String trainNumber, String journeyDate) {
-        String path = "/trains/" + trainNumber + "/live";
+        String path = "/trains/" + encode(trainNumber) + "/live";
         if (journeyDate != null && !journeyDate.isBlank()) {
             String normalizedDate = normalizeDateParam(journeyDate);
-            path += "?date=" + normalizedDate;
+            path += "?date=" + encode(normalizedDate);
         }
         logger.info("RailRadar live status request: GET {}", path);
         JsonNode responseNode = executeGet(path);
@@ -596,7 +596,7 @@ public class RailRadarClient {
     }
 
     public List<RailRadarStationBoardTrain> getStationBoard(String stationCode, boolean includeIntermediate) {
-        String path = "/stations/" + stationCode + "/trains";
+        String path = "/stations/" + encode(stationCode) + "/trains";
         if (includeIntermediate) {
             path += "?includeIntermediate=true";
         }
@@ -606,12 +606,13 @@ public class RailRadarClient {
     }
 
     public List<RailRadarStationBoardTrain> getStationLiveBoard(String stationCode, int hoursAhead) {
-        JsonNode responseNode = executeGet("/stations/" + stationCode + "/live?includeIntermediate=true");
+        int clampedHours = Math.max(1, Math.min(24, hoursAhead));
+        JsonNode responseNode = executeGet("/stations/" + encode(stationCode) + "/live?hours=" + clampedHours + "&includeIntermediate=true");
         return mapStationBoardResponse(responseNode, stationCode);
     }
 
     public LiveStationBoardResponse getLiveStationBoardDetails(String stationCode, int hours) {
-        String path = "/stations/" + stationCode + "/live?hours=" + hours + "&includeIntermediate=true";
+        String path = "/stations/" + encode(stationCode) + "/live?hours=" + hours + "&includeIntermediate=true";
         JsonNode responseNode = executeGet(path);
         logger.debug("RailRadar live station board response for '{}' (hours={}): {}", stationCode, hours, responseNode);
         return mapLiveStationBoard(responseNode, hours, stationCode);
@@ -714,8 +715,11 @@ public class RailRadarClient {
 
                 String journeyDate = text(live, "startDate", "start_date", "journeyDate", "journey_date");
                 if (journeyDate == null || journeyDate.isBlank()) {
-                    Integer day = firstInteger(stop, "day", "arrivalDay", "dayOffset");
-                    int dayOffset = (day != null && day > 1) ? day - 1 : 0;
+                    Integer rawDay = firstInteger(stop, "day", "arrivalDay");
+                    Integer rawOffset = integer(stop, "dayOffset");
+                    int dayOffset = rawOffset != null && rawOffset >= 0
+                            ? rawOffset
+                            : ((rawDay != null && rawDay > 1) ? rawDay - 1 : 0);
                     LocalDate today = LocalDate.now(ZoneId.of("Asia/Kolkata"));
                     journeyDate = today.minusDays(dayOffset).toString();
                 }
@@ -826,7 +830,7 @@ public class RailRadarClient {
         );
     }
     public List<RailRadarTrainBetweenStations> getTrainsBetweenStations(String fromStationCode, String toStationCode, String date) {
-        String path = "/trains/between/" + fromStationCode + "/" + toStationCode;
+        String path = "/trains/between/" + encode(fromStationCode) + "/" + encode(toStationCode);
         if (date != null && !date.isBlank()) {
             path += "?date=" + encode(date);
         }
@@ -875,14 +879,8 @@ public class RailRadarClient {
     public List<TrainExceptionDTO> getTrainExceptions(String type) {
         String path = "/trains/exceptions";
         logger.info("RailRadar exceptions request: GET {}", path);
-        try {
-            JsonNode responseNode = executeGet(path);
-            return mapTrainExceptionsResponse(responseNode);
-        } catch (BadRequestException e) {
-            logger.warn("RailRadar returned 400 for path {}, attempting clean /trains/exceptions fallback: {}", path, e.getMessage());
-            JsonNode fallbackNode = executeGet("/trains/exceptions");
-            return mapTrainExceptionsResponse(fallbackNode);
-        }
+        JsonNode responseNode = executeGet(path);
+        return mapTrainExceptionsResponse(responseNode);
     }
 
     private List<TrainExceptionDTO> mapTrainExceptionsResponse(JsonNode responseNode) {
@@ -1057,7 +1055,7 @@ public class RailRadarClient {
     }
 
     public TrainDelayReportDTO getTrainDelayReport(String trainNumber) {
-        String path = "/trains/" + trainNumber + "/delay";
+        String path = "/trains/" + encode(trainNumber) + "/delay";
         logger.info("RailRadar train delay request: GET {}", path);
         JsonNode responseNode = executeGet(path);
         return parseTrainDelayReport(trainNumber, responseNode);
@@ -1268,7 +1266,7 @@ public class RailRadarClient {
     }
 
     public TrainFareDTO getTrainFare(String trainNumber, String source, String destination) {
-        String path = "/trains/" + trainNumber + "/fare";
+        String path = "/trains/" + encode(trainNumber) + "/fare";
         if (source != null && !source.isBlank() && destination != null && !destination.isBlank()) {
             path += "?source=" + encode(source) + "&destination=" + encode(destination);
         }
@@ -1294,13 +1292,9 @@ public class RailRadarClient {
             }
         }
         Integer distVal = firstInteger(data, "distance", "distanceKm", "distance_km");
-        int dist = (distVal != null && distVal > 0) ? distVal : 350;
+        int dist = (distVal != null && distVal > 0) ? distVal : 0;
         if (fares.isEmpty()) {
-            fares.add(new TrainFareDTO.ClassFare("2S", "Second Sitting", Math.max(45, (int)(dist * 0.22) + 30), Math.max(55, (int)(dist * 0.22) + 45)));
-            fares.add(new TrainFareDTO.ClassFare("SL", "Sleeper Class", Math.max(140, (int)(dist * 0.42) + 80), Math.max(165, (int)(dist * 0.42) + 105)));
-            fares.add(new TrainFareDTO.ClassFare("3A", "AC 3 Tier", Math.max(450, (int)(dist * 1.15) + 200), Math.max(500, (int)(dist * 1.15) + 260)));
-            fares.add(new TrainFareDTO.ClassFare("2A", "AC 2 Tier", Math.max(680, (int)(dist * 1.65) + 320), Math.max(750, (int)(dist * 1.65) + 400)));
-            fares.add(new TrainFareDTO.ClassFare("1A", "AC First Class", Math.max(1150, (int)(dist * 2.80) + 500), Math.max(1280, (int)(dist * 2.80) + 650)));
+            return null;
         }
         return new TrainFareDTO(
             text(data, "trainNumber", "number") != null ? text(data, "trainNumber", "number") : trainNumber,
@@ -1613,6 +1607,12 @@ public class RailRadarClient {
         if (timeStr == null || timeStr.isBlank()) return null;
         try {
             String clean = timeStr.trim();
+            if (clean.contains("T")) {
+                clean = clean.substring(clean.indexOf('T') + 1);
+            }
+            if (clean.matches("^\\d:\\d{2}.*")) {
+                clean = "0" + clean;
+            }
             if (clean.length() >= 5) {
                 return LocalTime.parse(clean.substring(0, 5));
             }
@@ -1730,8 +1730,9 @@ public class RailRadarClient {
                 String stopCode = sInfo != null && sInfo.code() != null ? sInfo.code() : text(stop, "stationCode", "code");
 
                 if (stopCode != null && (stopCancelled || stopSkipped || (stopStatus != null && (stopStatus.toLowerCase().contains("cancel") || stopStatus.toLowerCase().contains("skip"))))) {
-                    if (!skippedStations.contains(stopCode)) {
-                        skippedStations.add(stopCode);
+                    String normSkipCode = stopCode.trim().toUpperCase();
+                    if (!normSkipCode.isEmpty() && !skippedStations.contains(normSkipCode)) {
+                        skippedStations.add(normSkipCode);
                     }
                 }
 
@@ -1800,7 +1801,7 @@ public class RailRadarClient {
         }
 
         // Validate currentCode against cancelled/skipped stations
-        if (currentCode != null && skippedStations.contains(currentCode)) {
+        if (currentCode != null && skippedStations.contains(currentCode.trim().toUpperCase())) {
             currentCode = null;
             currentStop = null;
         }
@@ -1814,7 +1815,7 @@ public class RailRadarClient {
                     String sName = sInfo != null && sInfo.name() != null ? sInfo.name() : text(stop, "stationName", "name");
                     String sCode = sInfo != null && sInfo.code() != null ? sInfo.code() : text(stop, "stationCode", "code");
                     if (sName != null && (sName.equalsIgnoreCase(cName) || cName.toLowerCase().contains(sName.toLowerCase()) || sName.toLowerCase().contains(cName.toLowerCase()))) {
-                        if (sCode != null && !skippedStations.contains(sCode)) {
+                        if (sCode != null && !skippedStations.contains(sCode.trim().toUpperCase())) {
                             currentCode = sCode;
                             currentStop = stop;
                             break;
@@ -1830,7 +1831,7 @@ public class RailRadarClient {
                 RailRadarStationInfo sInfo = stationInfo(stop);
                 String sCode = sInfo != null && sInfo.code() != null ? sInfo.code() : text(stop, "stationCode", "code");
                 String sStatus = text(stop, "status");
-                boolean isSkipped = sCode != null && skippedStations.contains(sCode);
+                boolean isSkipped = sCode != null && skippedStations.contains(sCode.trim().toUpperCase());
                 boolean isStopCancelled = sStatus != null && (sStatus.toLowerCase().contains("cancel") || sStatus.toLowerCase().contains("skip"));
                 if (sCode != null && !isSkipped && !isStopCancelled) {
                     currentCode = sCode;
@@ -1868,7 +1869,7 @@ public class RailRadarClient {
                 String sCode = sInfo != null && sInfo.code() != null ? sInfo.code() : text(stop, "stationCode", "code");
                 String sName = sInfo != null && sInfo.name() != null ? sInfo.name() : text(stop, "stationName", "name");
                 String sStatus = text(stop, "status");
-                boolean isSkipped = sCode != null && skippedStations.contains(sCode);
+                boolean isSkipped = sCode != null && skippedStations.contains(sCode.trim().toUpperCase());
                 boolean isStopCancelled = sStatus != null && (sStatus.toLowerCase().contains("cancel") || sStatus.toLowerCase().contains("skip"));
                 if (!isSkipped && !isStopCancelled && sCode != null && !sCode.isBlank()) {
                     activeStopCount++;
@@ -1894,7 +1895,6 @@ public class RailRadarClient {
         boolean isShortTerminated = rawLastCode != null && lastActiveCode != null && !rawLastCode.equalsIgnoreCase(lastActiveCode);
 
         boolean reached = isLastStop ||
-                          (progress != null && progress >= 0.999) ||
                           (runStatus != null && (runStatus.toLowerCase().contains("reached") || runStatus.toLowerCase().contains("completed")));
         if (reached) {
             nextCode = "-";
@@ -1904,8 +1904,8 @@ public class RailRadarClient {
             runStatus = "reached";
         } else {
             // Next halt must NEVER be a cancelled or skipped station!
-            boolean nextIsSkipped = (nextCode != null && skippedStations.contains(nextCode)) ||
-                                    (nextName != null && skippedStations.contains(nextName));
+            boolean nextIsSkipped = (nextCode != null && skippedStations.contains(nextCode.trim().toUpperCase())) ||
+                                    (nextName != null && skippedStations.contains(nextName.trim().toUpperCase()));
             if (nextIsSkipped || nextCode == null || nextCode.isBlank() || "-".equals(nextCode) || "0".equals(nextCode) || "0".equals(nextName)) {
                 if (route != null && route.isArray()) {
                     int searchSeq = currentSequence != null ? currentSequence : 0;
@@ -1917,7 +1917,7 @@ public class RailRadarClient {
                             String sName = sInfo != null && sInfo.name() != null ? sInfo.name() : text(stop, "stationName", "name");
                             boolean isHalt = Boolean.TRUE.equals(bool(stop, "isHalt"));
                             String sStatus = text(stop, "status");
-                            boolean isSkipped = sCode != null && skippedStations.contains(sCode);
+                            boolean isSkipped = sCode != null && skippedStations.contains(sCode.trim().toUpperCase());
                             boolean isStopCancelled = sStatus != null && (sStatus.toLowerCase().contains("cancel") || sStatus.toLowerCase().contains("skip"));
                             if (isHalt && !isSkipped && !isStopCancelled) {
                                 nextCode = sCode;
@@ -1947,7 +1947,10 @@ public class RailRadarClient {
         String disruptionMessage = text(dataNode, "disruptionMessage", "disruption_message", "statusNote", "notice");
         if (runStatus != null) {
             String lower = runStatus.toLowerCase();
-            if (lower.contains("cancel") && !lower.contains("partially")) isCancelled = true;
+            boolean isPartialRun = lower.contains("partial") || lower.contains("short terminat")
+                    || lower.contains("short-terminat") || lower.contains("short originat")
+                    || lower.contains("short-originat");
+            if (lower.contains("cancel") && !isPartialRun) isCancelled = true;
             if (lower.contains("divert")) isDiverted = true;
             if (lower.contains("reschedul")) isRescheduled = true;
         }
@@ -1995,7 +1998,7 @@ public class RailRadarClient {
             for (RailRadarLiveStationStatus st : stations) {
                 String sc = st.station() != null ? st.station().code() : null;
                 String stStat = st.status() != null ? st.status().toLowerCase() : "";
-                boolean stSkipped = (sc != null && skippedStations.contains(sc))
+                boolean stSkipped = (sc != null && skippedStations.contains(sc.trim().toUpperCase()))
                         || stStat.contains("cancel")
                         || stStat.contains("skip");
                 if (firstActiveStop == null && !stSkipped) {
@@ -2160,28 +2163,31 @@ public class RailRadarClient {
         try {
             String datePart = startDate.trim().length() >= 10 ? startDate.trim().substring(0, 10) : startDate.trim();
             LocalDate rakeDate = LocalDate.parse(datePart);
-            String depTimeRaw = (firstStop.expectedDeparture() != null && !firstStop.expectedDeparture().isBlank())
-                    ? firstStop.expectedDeparture()
-                    : (firstStop.scheduledDeparture() != null && !firstStop.scheduledDeparture().isBlank()
-                        ? firstStop.scheduledDeparture()
-                        : firstStop.scheduledArrival());
+            String expRaw = firstStop.expectedDeparture();
+            String schRaw = firstStop.scheduledDeparture() != null && !firstStop.scheduledDeparture().isBlank()
+                    ? firstStop.scheduledDeparture()
+                    : firstStop.scheduledArrival();
+            String depTimeRaw = (expRaw != null && !expRaw.isBlank()) ? expRaw : schRaw;
             if (depTimeRaw == null || depTimeRaw.isBlank()) {
                 return false;
             }
-            String cleanTime = depTimeRaw.trim();
-            if (cleanTime.contains("T")) {
-                int tIdx = cleanTime.indexOf('T');
-                cleanTime = cleanTime.substring(tIdx + 1);
-            }
-            if (cleanTime.matches("^\\d:\\d{2}.*")) {
-                cleanTime = "0" + cleanTime;
-            }
-            if (cleanTime.length() >= 5) {
-                cleanTime = cleanTime.substring(0, 5);
-            }
-            LocalTime depTime = LocalTime.parse(cleanTime);
             ZoneId ist = ZoneId.of("Asia/Kolkata");
-            ZonedDateTime depIst = ZonedDateTime.of(rakeDate, depTime, ist);
+            ZonedDateTime depIst;
+            if (depTimeRaw.contains("T") && (depTimeRaw.endsWith("Z") || depTimeRaw.matches(".*[+-]\\d{2}:?\\d{2}$"))) {
+                depIst = java.time.OffsetDateTime.parse(depTimeRaw.trim()).atZoneSameInstant(ist);
+            } else {
+                LocalTime depTime = parseLocalTime(depTimeRaw);
+                if (depTime == null) return false;
+                LocalDate depDate = rakeDate;
+                // Handle overnight reschedule past midnight (e.g. scheduled 23:50, expected 01:50 -> next day)
+                LocalTime schTime = parseLocalTime(schRaw);
+                if (expRaw != null && !expRaw.isBlank() && schTime != null
+                        && depTime.isBefore(schTime)
+                        && java.time.Duration.between(depTime, schTime).toMinutes() > 360) {
+                    depDate = depDate.plusDays(1);
+                }
+                depIst = ZonedDateTime.of(depDate, depTime, ist);
+            }
             ZonedDateTime nowIst = ZonedDateTime.now(clockForIst());
             return nowIst.isBefore(depIst.minusMinutes(leadMinutesTolerance));
         } catch (Exception ignored) {

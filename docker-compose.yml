@@ -16,7 +16,7 @@ services:
       - REDIS_PASSWORD=
       - RAILRADAR_API_KEY=${RAILRADAR_API_KEY:-}
       - GEMINI_API_KEY=${GEMINI_API_KEY:-}
-      - JWT_SECRET=${JWT_SECRET:-d2FudC10by10cmFjay10cmFpbnMtc2VjdXJlLWtleS0yNTYtYml0LXZhbHVlLXRvLWJlLXJlcGxhY2VkLWluLXByb2R1Y3Rpb24=}
+      - JWT_SECRET=${JWT_SECRET:?Set a unique Base64 JWT_SECRET in your environment or .env file}
     depends_on:
       postgres:
         condition: service_healthy
@@ -30,7 +30,7 @@ services:
     container_name: railtracker-postgres
     restart: unless-stopped
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     environment:
       POSTGRES_DB: railtrack_db
       POSTGRES_USER: postgres
@@ -50,7 +50,7 @@ services:
     container_name: railtracker-redis
     restart: unless-stopped
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     volumes:
       - redis_data:/data
     healthcheck:

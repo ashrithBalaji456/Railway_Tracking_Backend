@@ -50,6 +50,30 @@ public class TrainServiceImpl implements TrainService {
     private final ObjectMapper coachObjectMapper = new ObjectMapper()
             .registerModule(new JavaTimeModule())
             .configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
+    private static final int MAX_COOLDOWN_ENTRIES = 1000;
+
+    private void putBoundedCooldown(Map<String, Long> map, String key, long timestampMs, long maxAgeMs) {
+        if (map.size() >= MAX_COOLDOWN_ENTRIES) {
+            long now = System.currentTimeMillis();
+            map.entrySet().removeIf(e -> (now - e.getValue()) >= maxAgeMs);
+            if (map.size() >= MAX_COOLDOWN_ENTRIES) {
+                map.clear();
+            }
+        }
+        map.put(key, timestampMs);
+    }
+
+    private void putBoundedRetryAfter(Map<String, Long> map, String key, long retryAfterMs) {
+        if (map.size() >= MAX_COOLDOWN_ENTRIES) {
+            long now = System.currentTimeMillis();
+            map.entrySet().removeIf(e -> now >= e.getValue());
+            if (map.size() >= MAX_COOLDOWN_ENTRIES) {
+                map.clear();
+            }
+        }
+        map.put(key, retryAfterMs);
+    }
+
     private final ConcurrentHashMap<String, Long> missingCoachesCooldownMs = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, Long> missingStationCoachesCooldownMs = new ConcurrentHashMap<>();
 
@@ -670,7 +694,7 @@ public class TrainServiceImpl implements TrainService {
             boolean corrupted = isCorruptedOrStubRoute(train, cachedRoute);
             long now = System.currentTimeMillis();
             if (corrupted && now >= corruptRouteRetryAfterMs.getOrDefault(trainNumber, 0L)) {
-                corruptRouteRetryAfterMs.put(trainNumber, now + CORRUPT_ROUTE_RETRY_COOLDOWN_MS);
+                putBoundedRetryAfter(corruptRouteRetryAfterMs, trainNumber, now + CORRUPT_ROUTE_RETRY_COOLDOWN_MS);
                 try {
                     logger.info("Detected stale/stub DB route for {} ({} stops, dest={}); refreshing from provider.",
                             trainNumber, cachedRoute.size(), train.getDestinationStation());
@@ -911,9 +935,9 @@ public class TrainServiceImpl implements TrainService {
         }
         TrainLiveStatusDto status = railwayDataProvider.getTrainLiveStatus(trainNumber, journeyDate.trim());
         if (status != null && status.startDate() != null && !status.startDate().isBlank()) {
-            String normReq = journeyDate.replaceAll("[^0-9]", "");
-            String normResp = status.startDate().replaceAll("[^0-9]", "");
-            if (!normReq.isEmpty() && !normResp.isEmpty() && !normReq.equals(normResp)) {
+            String normReq = com.example.railtracker.service.DisruptionLookupHelper.normalizeIsoDate(journeyDate);
+            String normResp = com.example.railtracker.service.DisruptionLookupHelper.normalizeIsoDate(status.startDate());
+            if (normReq != null && normResp != null && !normReq.equals(normResp)) {
                 logger.warn("Live status startDate mismatch for train {}: requested journeyDate {}, but provider returned rake starting on {}",
                         trainNumber, journeyDate, status.startDate());
                 throw new ResourceNotFoundException("No running rake found for train " + trainNumber + " with journey date " + journeyDate
@@ -950,9 +974,9 @@ public class TrainServiceImpl implements TrainService {
                 ? railwayDataProvider.getTrainLiveStatus(trainNumber)
                 : railwayDataProvider.getTrainLiveStatus(trainNumber, cleanDate);
         if (cleanDate != null && status != null && status.startDate() != null && !status.startDate().isBlank()) {
-            String normReq = cleanDate.replaceAll("[^0-9]", "");
-            String normResp = status.startDate().replaceAll("[^0-9]", "");
-            if (!normReq.isEmpty() && !normResp.isEmpty() && !normReq.equals(normResp)) {
+            String normReq = com.example.railtracker.service.DisruptionLookupHelper.normalizeIsoDate(cleanDate);
+            String normResp = com.example.railtracker.service.DisruptionLookupHelper.normalizeIsoDate(status.startDate());
+            if (normReq != null && normResp != null && !normReq.equals(normResp)) {
                 logger.warn("Live status startDate mismatch for train {}: requested journeyDate {}, but provider returned rake starting on {}",
                         trainNumber, cleanDate, status.startDate());
                 throw new ResourceNotFoundException("No running rake found for train " + trainNumber + " with journey date " + cleanDate
@@ -1027,15 +1051,13 @@ public class TrainServiceImpl implements TrainService {
             if (matched == null) {
                 List<TrainExceptionDTO> allExceptions = trainDisruptionService.getExceptions("ALL");
                 if (allExceptions != null && !allExceptions.isEmpty()) {
-                    String targetDateDigits = (refDate != null && !refDate.isBlank())
-                            ? refDate.replaceAll("[^0-9]", "")
-                            : "";
+                    String targetIso = com.example.railtracker.service.DisruptionLookupHelper.normalizeIsoDate(refDate);
                     for (TrainExceptionDTO ex : allExceptions) {
                         if (ex == null || ex.trainNumber() == null || !ex.trainNumber().trim().equalsIgnoreCase(normTargetNum)) {
                             continue;
                         }
-                        String exDateDigits = ex.startDate() != null ? ex.startDate().replaceAll("[^0-9]", "") : "";
-                        if (!targetDateDigits.isEmpty() && !exDateDigits.isEmpty() && !targetDateDigits.equals(exDateDigits)) {
+                        String exIso = com.example.railtracker.service.DisruptionLookupHelper.normalizeIsoDate(ex.startDate());
+                        if (targetIso == null || exIso == null || !targetIso.equals(exIso)) {
                             continue;
                         }
                         matched = ex;
@@ -1053,8 +1075,13 @@ public class TrainServiceImpl implements TrainService {
             String msgRaw = matched.message() != null ? matched.message() : "";
             String msgUpper = msgRaw.toUpperCase();
 
-            boolean exPartial = typeRaw.contains("PARTIAL") || msgUpper.contains("PARTIAL");
-            boolean exCancelled = !exPartial && (typeRaw.contains("CANCEL") || msgUpper.contains("CANCEL"));
+            String fullDisText = typeRaw + " " + msgUpper;
+            boolean exPartial = fullDisText.contains("PARTIAL")
+                    || fullDisText.contains("SHORT TERMINAT")
+                    || fullDisText.contains("SHORT-TERMINAT")
+                    || fullDisText.contains("SHORT ORIGINAT")
+                    || fullDisText.contains("SHORT-ORIGINAT");
+            boolean exCancelled = !exPartial && fullDisText.contains("CANCEL");
             boolean exDiverted = typeRaw.contains("DIVERT") || msgUpper.contains("DIVERT");
             boolean exRescheduled = typeRaw.contains("RESCHED") || msgUpper.contains("RESCHED");
 
@@ -1296,7 +1323,7 @@ public class TrainServiceImpl implements TrainService {
             return normalized;
         }
 
-        missingCoachesCooldownMs.put(cleanNum, System.currentTimeMillis());
+        putBoundedCooldown(missingCoachesCooldownMs, cleanNum, System.currentTimeMillis(), coachMissingCooldownMs);
         if (train != null) {
             CoachCompositionDto staleDb = deserializeCoachesFromDb(train, null, null, null, null, "database-fallback");
             if (staleDb != null) {
@@ -1348,7 +1375,7 @@ public class TrainServiceImpl implements TrainService {
             return normalized;
         }
 
-        missingStationCoachesCooldownMs.put(stationCooldownKey, System.currentTimeMillis());
+        putBoundedCooldown(missingStationCoachesCooldownMs, stationCooldownKey, System.currentTimeMillis(), coachMissingCooldownMs);
         return fallbackToStaleStationOrBase(train, cleanNum, cleanStn);
     }
 

@@ -76,6 +76,11 @@ public class CorridorTrackService {
                 .build();
     }
 
+    @jakarta.annotation.PreDestroy
+    public void shutdown() {
+        asyncWarmExecutor.shutdownNow();
+    }
+
     /**
      * Non-blocking variant for live API requests: reads cached PostgreSQL rows immediately (<5ms),
      * returns `AUTO` for unseen pairs without blocking the caller on slow Overpass mirrors, and

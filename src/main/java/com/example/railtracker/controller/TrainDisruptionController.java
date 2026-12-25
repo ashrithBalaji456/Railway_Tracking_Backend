@@ -70,12 +70,12 @@ public class TrainDisruptionController {
     public ResponseEntity<ApiResponse<Map<String, Object>>> registerDisruptionAlert(
             @Valid @RequestBody DisruptionAlertRequest request,
             Principal principal) {
-        log.info("Registered disruption alert for Train={} Type={} email={}",
-                request.trainNumber(), request.disruptionType(), request.email());
+        log.info("Disruption alert preview logged (not persisted) for Train={} Type={}",
+                request.trainNumber(), request.disruptionType());
 
         return ResponseEntity.ok(ApiResponse.success(
-                "Disruption alert registered! You will receive automated notifications if route deviations or schedule changes occur.",
-                Map.of("trainNumber", request.trainNumber(), "email", request.email(), "status", "ARMED")
+                "Automated background disruption alerts are not persisted yet. Use 'Send Test Email' to preview an advisory, or schedule a PNR travel reminder for automated updates.",
+                Map.of("trainNumber", request.trainNumber(), "email", request.email(), "status", "NOT_PERSISTED")
         ));
     }
 

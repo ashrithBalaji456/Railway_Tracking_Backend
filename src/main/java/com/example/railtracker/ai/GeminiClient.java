@@ -238,14 +238,13 @@ public class GeminiClient {
     }
 
     private JsonNode executeRequestRaw(ObjectNode payload) {
-        String endpoint = apiUrl + "?key=" + apiKey;
-
         try {
             String payloadJson = objectMapper.writeValueAsString(payload);
             logger.debug("Gemini request payload size: {} bytes", payloadJson.length());
 
             String rawResponse = webClient.post()
-                    .uri(endpoint)
+                    .uri(apiUrl)
+                    .header("x-goog-api-key", apiKey)
                     .contentType(MediaType.APPLICATION_JSON)
                     .bodyValue(payloadJson)
                     .retrieve()

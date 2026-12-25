@@ -20,10 +20,19 @@ public class LiveUpdatesController {
 
     private static final Logger logger = LoggerFactory.getLogger(LiveUpdatesController.class);
     private final TrainService trainService;
-    private final ScheduledExecutorService scheduler = Executors.newScheduledThreadPool(2);
+    private final ScheduledExecutorService scheduler = Executors.newScheduledThreadPool(2, r -> {
+        Thread t = new Thread(r, "live-updates-sse");
+        t.setDaemon(true);
+        return t;
+    });
 
     public LiveUpdatesController(TrainService trainService) {
         this.trainService = trainService;
+    }
+
+    @jakarta.annotation.PreDestroy
+    public void shutdown() {
+        scheduler.shutdownNow();
     }
 
     @GetMapping(value = "/{trainNumber}", produces = MediaType.TEXT_EVENT_STREAM_VALUE)

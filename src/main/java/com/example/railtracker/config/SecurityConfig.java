@@ -1,5 +1,6 @@
 package com.example.railtracker.config;
 
+import com.example.railtracker.security.ApiRateLimitFilter;
 import com.example.railtracker.security.JwtAuthenticationFilter;
 import com.example.railtracker.security.JwtTokenProvider;
 import com.example.railtracker.security.UserDetailsServiceImpl;
@@ -33,6 +34,9 @@ public class SecurityConfig {
     @Value("${app.frontend-url:http://localhost:5173}")
     private String frontendUrl;
 
+    @Value("${app.public-frontend-url:https://railway-tracking-frontend.vercel.app}")
+    private String publicFrontendUrl;
+
     public SecurityConfig(UserDetailsServiceImpl userDetailsService, JwtTokenProvider tokenProvider) {
         this.userDetailsService = userDetailsService;
         this.tokenProvider = tokenProvider;
@@ -41,6 +45,11 @@ public class SecurityConfig {
     @Bean
     public JwtAuthenticationFilter jwtAuthenticationFilter() {
         return new JwtAuthenticationFilter(tokenProvider, userDetailsService);
+    }
+
+    @Bean
+    public ApiRateLimitFilter apiRateLimitFilter() {
+        return new ApiRateLimitFilter();
     }
 
     @Bean
@@ -61,6 +70,7 @@ public class SecurityConfig {
             .sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
             .authorizeHttpRequests(auth -> auth
                 .requestMatchers("/api/v1/auth/**").permitAll()
+                .requestMatchers("/api/v1/trains/seed").hasRole("ADMIN")
                 .requestMatchers("/api/v1/trains/**").permitAll()
                 .requestMatchers("/api/v1/live-updates/**").permitAll()
                 .requestMatchers("/api/v1/stations/**").permitAll()
@@ -74,10 +84,12 @@ public class SecurityConfig {
                 .requestMatchers("/api/v1/railai/**").permitAll()
                 .requestMatchers("/health", "/health/**", "/api/v1/health", "/api/v1/health/**").permitAll()
                 .requestMatchers("/swagger-ui/**", "/swagger-ui.html", "/v3/api-docs/**", "/api-docs/**").permitAll()
-                .requestMatchers("/actuator/**").permitAll()
+                .requestMatchers("/actuator/health", "/actuator/health/**").permitAll()
+                .requestMatchers("/actuator/**").hasRole("ADMIN")
                 .anyRequest().authenticated()
             );
 
+        http.addFilterBefore(apiRateLimitFilter(), UsernamePasswordAuthenticationFilter.class);
         http.addFilterBefore(jwtAuthenticationFilter(), UsernamePasswordAuthenticationFilter.class);
 
         return http.build();
@@ -90,24 +102,36 @@ public class SecurityConfig {
         if (frontendUrl != null && !frontendUrl.isBlank()) {
             for (String origin : frontendUrl.split(",")) {
                 String trimmed = origin.trim();
-                if (!trimmed.isEmpty()) {
+                if (!trimmed.isEmpty() && !trimmed.contains("*")) {
                     origins.add(trimmed);
                 }
             }
         }
-        origins.add("http://localhost:5173");
-        origins.add("http://127.0.0.1:5173");
-        origins.add("https://localhost");
-        origins.add("capacitor://localhost");
-        origins.add("http://localhost");
+        if (publicFrontendUrl != null && !publicFrontendUrl.isBlank()) {
+            for (String origin : publicFrontendUrl.split(",")) {
+                String trimmed = origin.trim();
+                if (!trimmed.isEmpty() && !trimmed.contains("*") && !origins.contains(trimmed)) {
+                    origins.add(trimmed);
+                }
+            }
+        }
+        for (String localOrigin : List.of(
+                "http://localhost:5173",
+                "http://127.0.0.1:5173",
+                "https://localhost",
+                "capacitor://localhost",
+                "http://localhost"
+        )) {
+            if (!origins.contains(localOrigin)) {
+                origins.add(localOrigin);
+            }
+        }
         configuration.setAllowedOrigins(origins);
+        // Restrict wildcard origin patterns strictly to local dev / Capacitor WebView ports
         configuration.setAllowedOriginPatterns(List.of(
             "http://localhost:*",
             "https://localhost:*",
-            "http://127.0.0.1:*",
-            "https://*.onrender.com",
-            "https://*.vercel.app",
-            "capacitor://*"
+            "http://127.0.0.1:*"
         ));
         configuration.setAllowedMethods(Arrays.asList("GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"));
         configuration.setAllowedHeaders(Arrays.asList("Authorization", "Content-Type", "X-Requested-With", "Accept"));

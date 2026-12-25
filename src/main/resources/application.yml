@@ -16,6 +16,7 @@ spring:
     driver-class-name: ${DATABASE_DRIVER:}
 
   jpa:
+    open-in-view: false
     hibernate:
       ddl-auto: ${HIBERNATE_DDL_AUTO:update}
     properties:
@@ -39,7 +40,7 @@ app:
   railradar:
     api-key: ${RAILRADAR_API_KEY:}
     base-url: ${RAILRADAR_BASE_URL:https://api.railradar.in/v1}
-    trust-all-ssl: ${RAILRADAR_TRUST_ALL_SSL:true}
+    trust-all-ssl: ${RAILRADAR_TRUST_ALL_SSL:false}
 
 brevo:
   api-key: ${BREVO_API_KEY:}
@@ -53,7 +54,7 @@ management:
   endpoints:
     web:
       exposure:
-        include: health,info,metrics
+        include: health
   endpoint:
     health:
       show-details: when_authorized

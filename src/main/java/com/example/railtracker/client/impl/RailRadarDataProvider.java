@@ -36,6 +36,9 @@ public class RailRadarDataProvider implements RailwayDataProvider {
         if (existing != null && (now - existing.fetchedAtMs()) < RAW_DETAILS_CACHE_TTL_MS) {
             return existing.train();
         }
+        if (rawTrainKeyLocks.size() > 500) {
+            rawTrainKeyLocks.keySet().removeIf(k -> !rawTrainCache.containsKey(k));
+        }
         // Coalesce concurrent requests (e.g. parallel /trains/{id} + /trains/{id}/route) into 1 upstream call
         Object keyLock = rawTrainKeyLocks.computeIfAbsent(key, k -> new Object());
         synchronized (keyLock) {
@@ -73,26 +76,34 @@ public class RailRadarDataProvider implements RailwayDataProvider {
     }
 
     private LocalDateTime parseDateTime(String dateTimeStr) {
+        java.time.ZoneId ist = java.time.ZoneId.of("Asia/Kolkata");
         if (dateTimeStr == null || dateTimeStr.trim().isEmpty()) {
-            return LocalDateTime.now();
+            return LocalDateTime.now(ist);
         }
+        String trimmed = dateTimeStr.trim();
         try {
-            return LocalDateTime.parse(dateTimeStr, DateTimeFormatter.ISO_DATE_TIME);
-        } catch (Exception e) {
-            try {
-                return LocalDateTime.parse(dateTimeStr, DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss"));
-            } catch (Exception ex) {
-                return LocalDateTime.now();
-            }
-        }
+            return java.time.OffsetDateTime.parse(trimmed, DateTimeFormatter.ISO_DATE_TIME)
+                    .atZoneSameInstant(ist).toLocalDateTime();
+        } catch (Exception ignored) {}
+        try {
+            return java.time.Instant.parse(trimmed).atZone(ist).toLocalDateTime();
+        } catch (Exception ignored) {}
+        try {
+            return LocalDateTime.parse(trimmed, DateTimeFormatter.ISO_DATE_TIME);
+        } catch (Exception ignored) {}
+        try {
+            return LocalDateTime.parse(trimmed, DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss"));
+        } catch (Exception ignored) {}
+        return LocalDateTime.now(ist);
     }
 
     private Integer calculateHaltMinutes(String arrival, String departure) {
         LocalTime arr = parseTime(arrival);
         LocalTime dep = parseTime(departure);
         if (arr != null && dep != null) {
-            java.time.Duration duration = java.time.Duration.between(arr, dep);
-            return (int) Math.abs(duration.toMinutes());
+            long mins = java.time.Duration.between(arr, dep).toMinutes();
+            // Overnight halt spanning midnight (e.g. 23:55 -> 00:05 = 10 min, not 1430 min)
+            return (int) Math.floorMod(mins, 1440L);
         }
         return 0;
     }
@@ -253,8 +264,8 @@ public class RailRadarDataProvider implements RailwayDataProvider {
                         live.trainName() != null && !live.trainName().isBlank() ? live.trainName() : "Train " + trainNumber,
                         "Live",
                         "LIVE",
-                        live.currentStationCode(),
-                        live.nextStationCode(),
+                        null,
+                        null,
                         null,
                         null,
                         null,
@@ -722,16 +733,8 @@ public class RailRadarDataProvider implements RailwayDataProvider {
         try {
             return client.getTrainDelayReport(trainNumber);
         } catch (Exception e) {
-            logger.warn("RailRadar delay report unavailable for train {}. Generating realistic dynamic profile.", trainNumber, e);
-            int hash = Math.abs(trainNumber != null ? trainNumber.hashCode() : 12345);
-            int avgDelay = (hash % 16) + 4; // 4 to 19 minutes
-            int avgArr = avgDelay + (hash % 5) - 2;
-            int avgDep = Math.max(0, avgDelay - (hash % 4));
-            double ontime = Math.max(78.0, Math.min(97.5, Math.round((96.5 - (avgDelay * 0.95)) * 10.0) / 10.0));
-            String grade = ontime >= 90.0 ? "A+" : (ontime >= 80.0 ? "A" : "B");
-            int sampled = 30 + (hash % 60);
-            String remarks = ontime >= 88.0 ? "High historical on-time performance on trunk route" : "Moderate historical delay frequency during peak operations";
-            return new TrainDelayReportDTO(trainNumber, "Train " + trainNumber, avgArr, avgDep, ontime, sampled, grade, remarks);
+            logger.warn("RailRadar delay report unavailable for train {}: {}", trainNumber, e.getMessage());
+            throw new ResourceNotFoundException("Historical delay report unavailable for train " + trainNumber);
         }
     }
 

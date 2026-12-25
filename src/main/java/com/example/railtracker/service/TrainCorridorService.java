@@ -59,7 +59,21 @@ public class TrainCorridorService {
         }
     }
 
+    private static final int MAX_HUB_CACHE_ENTRIES = 120;
     private final Map<String, CachedHubBoard> hubCache = new ConcurrentHashMap<>();
+
+    private void putBoundedHubCache(String code, CachedHubBoard board) {
+        if (hubCache.size() >= MAX_HUB_CACHE_ENTRIES) {
+            hubCache.entrySet().removeIf(e -> e.getValue().isExpired());
+            if (hubCache.size() >= MAX_HUB_CACHE_ENTRIES) {
+                hubCache.entrySet().stream()
+                        .min(Comparator.comparingLong(e -> e.getValue().fetchedAtMs))
+                        .map(Map.Entry::getKey)
+                        .ifPresent(hubCache::remove);
+            }
+        }
+        hubCache.put(code, board);
+    }
 
     public TrainCorridorService(
             TrainService trainService,
@@ -236,11 +250,11 @@ public class TrainCorridorService {
                 logger.info("[TrainCorridor] Fetching single live board for focal hub {} (corridor of {})", focalHubCode, trainNumber);
                 List<StationBoardTrainDto> liveList = stationService.getStationLiveBoard(focalHubCode, 2, "ALL");
                 hubTrains = liveList != null ? liveList : List.of();
-                hubCache.put(focalHubCode, new CachedHubBoard(hubTrains, fetchedAt, false));
+                putBoundedHubCache(focalHubCode, new CachedHubBoard(hubTrains, fetchedAt, false));
             } catch (Exception e) {
                 logger.warn("[TrainCorridor] Hub board failed for {}: {}", focalHubCode, e.getMessage());
                 hubTrains = previousHub != null ? previousHub.trains : List.of();
-                hubCache.put(focalHubCode, new CachedHubBoard(hubTrains, fetchedAt, true));
+                putBoundedHubCache(focalHubCode, new CachedHubBoard(hubTrains, fetchedAt, true));
             }
         }
 
@@ -687,11 +701,19 @@ public class TrainCorridorService {
             LocalTime ref = ts.getArrivalTime() != null ? ts.getArrivalTime() : ts.getDepartureTime();
             if (ref == null) continue;
             int dayOffset = ts.getArrivalDay() != null && ts.getArrivalDay() > 0 ? ts.getArrivalDay() : 1;
-            if (!runsForBoardingDate(trainEntity.getRunningDays(), todayIst, dayOffset)) continue;
 
-            int diff = (ref.getHour() * 60 + ref.getMinute()) - nowMin;
-            if (diff < -720) diff += 1440;
-            if (diff > 720) diff -= 1440;
+            int rawDiff = (ref.getHour() * 60 + ref.getMinute()) - nowMin;
+            int diff = rawDiff;
+            LocalDate boardingDate = todayIst;
+            if (rawDiff < -720) {
+                diff = rawDiff + 1440;
+                boardingDate = todayIst.plusDays(1);
+            } else if (rawDiff > 720) {
+                diff = rawDiff - 1440;
+                boardingDate = todayIst.minusDays(1);
+            }
+            if (!runsForBoardingDate(trainEntity.getRunningDays(), boardingDate, dayOffset)) continue;
+
             if (diff >= -SCHEDULE_LOOKBACK_MINS && diff <= SCHEDULE_LOOKAHEAD_MINS) {
                 int abs = Math.abs(diff);
                 if (abs < bestAbsDiff) {
@@ -1306,31 +1328,50 @@ public class TrainCorridorService {
             boolean defaultIfUnknown
     ) {
         String firstCode = norm(firstActiveStop.stationCode());
-        String depStr = null;
+        String expDepStr = null;
+        String schDepStr = null;
         if (ownLive.stations() != null) {
             for (TrainLiveStatusDto.StationStatusDto ls : ownLive.stations()) {
                 if (norm(ls.stationCode()).equals(firstCode)) {
-                    depStr = firstNonBlank(ls.expectedDeparture(), ls.scheduledDeparture(), ls.expectedArrival(), ls.scheduledArrival());
+                    expDepStr = firstNonBlank(ls.expectedDeparture(), ls.expectedArrival());
+                    schDepStr = firstNonBlank(ls.scheduledDeparture(), ls.scheduledArrival());
                     break;
                 }
             }
         }
-        if (depStr == null) {
-            depStr = firstNonBlank(formatLocalTime(firstActiveStop.departureTime()), formatLocalTime(firstActiveStop.arrivalTime()));
-        }
+        String depStr = firstNonBlank(expDepStr, schDepStr,
+                formatLocalTime(firstActiveStop.departureTime()), formatLocalTime(firstActiveStop.arrivalTime()));
         Integer depMin = parseClockMinutes(depStr);
         if (depMin == null) return defaultIfUnknown;
 
-        LocalDate effDate = startDate != null ? startDate : todayIst;
+        LocalDate effDate;
         int dayOffset = firstActiveStop.departureDay() != null && firstActiveStop.departureDay() > 1
                 ? firstActiveStop.departureDay() - 1
                 : 0;
+        if (startDate != null) {
+            effDate = startDate;
+        } else {
+            effDate = todayIst;
+            // If no startDate is provided and stop was late-night right before midnight rollover,
+            // anchor to yesterday instead of falsely claiming departure is ~24h in the future.
+            int nowMinOnly = nowIst.getHour() * 60 + nowIst.getMinute();
+            if ((depMin - nowMinOnly) > 720) {
+                effDate = todayIst.minusDays(1);
+            } else if ((nowMinOnly - depMin) > 720) {
+                effDate = todayIst.plusDays(1);
+            }
+            dayOffset = 0;
+        }
         LocalDate depDate = effDate.plusDays(dayOffset);
-        if (depDate.isAfter(todayIst)) return true;
-        if (depDate.isBefore(todayIst)) return false;
-
-        int nowMin = nowIst.getHour() * 60 + nowIst.getMinute();
-        return (depMin - nowMin) > 15;
+        // Handle overnight reschedule past midnight (e.g., scheduled 23:50, expected 02:50 -> next calendar day)
+        Integer schMin = parseClockMinutes(firstNonBlank(schDepStr,
+                formatLocalTime(firstActiveStop.departureTime()), formatLocalTime(firstActiveStop.arrivalTime())));
+        if (expDepStr != null && schMin != null && depMin < schMin && (schMin - depMin) > 360) {
+            depDate = depDate.plusDays(1);
+        }
+        java.time.LocalDateTime depDt = depDate.atTime(depMin / 60, depMin % 60);
+        java.time.LocalDateTime nowDt = todayIst.atTime(nowIst);
+        return java.time.Duration.between(nowDt, depDt).toMinutes() > 15;
     }
 
     private static boolean isOwnTrainCurrentlyDiverted(TrainLiveStatusDto ownLive, List<RouteStationDto> activeStops) {

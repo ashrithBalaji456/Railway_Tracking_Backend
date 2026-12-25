@@ -54,6 +54,9 @@ public class TrainDisruptionServiceImpl implements TrainDisruptionService {
     @Value("${app.railradar.disruption-sync.enabled:true}")
     private boolean disruptionSyncEnabled = true;
 
+    @Autowired(required = false)
+    private org.springframework.cache.CacheManager cacheManager;
+
     public TrainDisruptionServiceImpl(RailRadarClient railRadarClient, TrainRepository trainRepository) {
         this(railRadarClient, trainRepository, null, null, null);
     }
@@ -294,8 +297,25 @@ public class TrainDisruptionServiceImpl implements TrainDisruptionService {
         }
 
         persistExceptionsByDate(enrichedList, todayIst);
+        evictDisruptionCaches();
 
         return filterByType(enrichedList, type);
+    }
+
+    private void evictDisruptionCaches() {
+        if (cacheManager == null) {
+            return;
+        }
+        for (String name : List.of("train:exceptions", "train:exceptions:summary")) {
+            try {
+                org.springframework.cache.Cache c = cacheManager.getCache(name);
+                if (c != null) {
+                    c.clear();
+                }
+            } catch (Exception e) {
+                logger.debug("Could not evict cache {}: {}", name, e.getMessage());
+            }
+        }
     }
 
     private List<TrainExceptionDTO> filterByType(List<TrainExceptionDTO> list, String type) {
@@ -892,13 +912,23 @@ public class TrainDisruptionServiceImpl implements TrainDisruptionService {
         if (rawDate == null || rawDate.isBlank()) return defaultDate;
         String trimmed = rawDate.trim();
         if (trimmed.length() >= 10 && trimmed.substring(0, 10).matches("\\d{4}-\\d{2}-\\d{2}")) {
-            return trimmed.substring(0, 10);
+            String cand = trimmed.substring(0, 10);
+            try {
+                return LocalDate.parse(cand).toString();
+            } catch (Exception ignored) {
+                return defaultDate;
+            }
         }
         String digits = trimmed.replaceAll("[^0-9]", "");
         if (digits.length() == 8) {
-            // Handle yyyyMMdd or ddMMyyyy defensively
             if (digits.startsWith("20")) {
-                return digits.substring(0, 4) + "-" + digits.substring(4, 6) + "-" + digits.substring(6, 8);
+                try {
+                    return LocalDate.parse(digits, java.time.format.DateTimeFormatter.ofPattern("yyyyMMdd")).toString();
+                } catch (Exception ignored) {}
+            } else {
+                try {
+                    return LocalDate.parse(digits, java.time.format.DateTimeFormatter.ofPattern("ddMMyyyy")).toString();
+                } catch (Exception ignored) {}
             }
         }
         return defaultDate;

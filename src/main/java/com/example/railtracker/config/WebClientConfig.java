@@ -36,13 +36,6 @@ public class WebClientConfig {
         }
 
         return WebClient.builder()
-                .clientConnector(new ReactorClientHttpConnector(httpClient))
-                .filter((request, next) -> {
-                    System.out.println("OUTBOUND WebClient Request: " + request.method() + " " + request.url());
-                    request.headers().forEach((name, values) -> {
-                        System.out.println("OUTBOUND WebClient Header: " + name + "=" + values);
-                    });
-                    return next.exchange(request);
-                });
+                .clientConnector(new ReactorClientHttpConnector(httpClient));
     }
 }

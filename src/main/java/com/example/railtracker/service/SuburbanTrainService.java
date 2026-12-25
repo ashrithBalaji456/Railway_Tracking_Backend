@@ -315,7 +315,7 @@ public class SuburbanTrainService {
             String todayIst = disruptionLookupHelper.todayIst();
             return items.stream().map(t -> {
                 DisruptionLookupHelper.ResolvedDisruption dis =
-                        disruptionLookupHelper.resolve(disIdx, t.trainNumber(), todayIst, true);
+                        disruptionLookupHelper.resolve(disIdx, t.trainNumber(), todayIst, false);
                 if (dis == null) return t;
                 return new SuburbanTrainItemDto(
                         t.trainNumber(), t.trainName(), t.city(), t.lineTag(),

@@ -11,6 +11,7 @@ import java.nio.file.Path;
 @EnableScheduling
 public class RailTrackerApplication {
     public static void main(String[] args) {
+        java.util.TimeZone.setDefault(java.util.TimeZone.getTimeZone("Asia/Kolkata"));
         loadDotenv();
         normalizeDatabaseUrl();
         SpringApplication.run(RailTrackerApplication.class, args);

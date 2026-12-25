@@ -3711,6 +3711,29 @@ Because RailRadar's public API has no pan-India bounding-box live stream, `Radar
   - `isOwnTrainCurrentlyDiverted(ownLive, activeStops)` returns an empty `0`-hub-call payload when `isDiverted == true` and `currentStationCode` is non-blank, not `"-"`, and outside `activeStops`.
 - **Verified by `TrainCorridorServiceTest.java` & `CorridorTrackServiceTest.java`** (incl. `filtersOutFarFutureHubLiveTrainsAndNormalizesTruncatedTrainName`, `skipsHubBoardWhenOwnTrainAlreadyCompletedOrCancelled`, and `skipsHubBoardForNotStartedFutureRescheduledShortTerminatedAndOffRouteDivertedRakes`: enforces `[-35m .. +75m]` near-now `HUB_LIVE` horizon, normalizes `17321` `"Vasco-da-Gama"`, guards against `UPCOMING`/`SCHEDULED`/`isPredicted` final stops, and verifies `0` hub-board calls across `COMPLETED`, short-terminated, `CANCELLED`, `NOT_STARTED`, `FUTURE_DATE`, rescheduled-waiting, and off-route `DIVERTED` rakes).
 
+---
+
+## 39. Full-Stack Audit Hardening — Security, Rate Limiting, Quota Pre-Filters, Cache Bounds & OSIV (`Batch A` & `Batch C`, Dec 26, 2026)
+
+- **Security & Configuration Hardening:**
+  - `AuthController`: removed self-signup `ROLE_ADMIN` grant (always `ROLE_USER`).
+  - `SecurityConfig` & `ApiRateLimitFilter`: restricted `/api/v1/trains/seed` and `/actuator/**` (except `/actuator/health`) to `ROLE_ADMIN`; replaced wildcard CORS patterns with explicit origins (`app.frontend-url`, `app.public-frontend-url`, localhost/Capacitor); added bounded per-IP fixed-window rate limits (`auth-otp` `10/min`, `email-send` `10/min`, `railai-chat` `20/min`, `force-refresh` `15/min`).
+  - `WebClientConfig` & `GeminiClient`: defaulted `trust-all-ssl: false` (`application.yml`), removed `System.out` URL/header dumps, and moved Gemini auth to `x-goog-api-key` header.
+  - `JwtTokenProvider`, `docker-compose.yml`, `.env.example`: fail fast on default `JWT_SECRET` in `prod`/`production` profiles (warn in dev), bind compose Postgres/Redis to `127.0.0.1`, require `JWT_SECRET` in compose, placeholder in `.env.example`.
+  - `CacheConfig`: tightened `BasicPolymorphicTypeValidator` allowlist to `com.example.railtracker.dto.`, `com.example.railtracker.entity.`, `java.time.`, `java.util.`, `java.lang.`, and `java.math.`.
+  - `PasswordResetService`, `PasswordResetOtp`, `PasswordResetOtpRepository`: added `attempts` column (`default 0`), 5-attempt lockout, 60s cooldown & 5/hr rate limit, `MessageDigest.isEqual`, IST timestamps, and uniform forgot-password responses.
+  - `NotificationPreferencesController`: requires matching `Principal` or `email` on `DELETE /reminders/{id}` (`403` otherwise); uses IST timestamps.
+  - `GlobalExceptionHandler` & `TrainDisruptionController`: hid raw `ApiException` messages behind Trace ID; replaced stub `"ARMED"` response on `POST /disruptions/alert` with honest `"NOT_PERSISTED"`.
+  - `pom.xml` & `application.yml`: moved `h2` to `<scope>test</scope>` (with optional `-Pdev-h2` Maven profile) and enabled `spring.jpa.open-in-view: false`.
+- **Quota, Midnight Accuracy, Cache Bounds & Lifecycle Cleanup:**
+  - `Dockerfile` & `RailTrackerApplication`: default JVM timezone set to `Asia/Kolkata`.
+  - `JourneyServiceImpl` & `SuburbanTrainService`: enforced `allowTodayFallback = false`, safe `parseDateSafe`, 7-char bitmask `runningDays`, and canonical sorted JSON key (`overlayCacheKey`) replacing `hashCode()`.
+  - `RailRadarClient`, `RailRadarDataProvider`, `TrainServiceImpl`, `TrainCorridorService`, `TrainDisruptionServiceImpl`: aligned partial-cancel exclusions, `Math.floorMod(..., 1440)` overnight halts, offset-aware IST parsing, URL-encoded legacy params, removed fabricated `hashCode()` punctuality stats & `350 km` fares, bounded `rawTrainKeyLocks` / `directTrainsCache` / `journeysPlanCache` / `hubCache` / coach & route cooldown maps, and fixed `TrainCorridorService` midnight wraparound (`±1 day` boarding date & `isFirstDepartureMoreThan15mAway`).
+  - `TravelReminderScheduler` & `TrainDelayAlertScheduler`: removed outer `@Transactional` around HTTP calls, pre-filtered early-morning `today.plusDays(1)` and far-future/past reminders, passed `journeyDate`, used token-boundary station code matching, skipped cancelled/completed/unstarted trains, and standardized IST (`also BrevoEmailService`).
+  - `TrainDisruptionServiceImpl`: evicts `train:exceptions` and `train:exceptions:summary` after `forceRefresh=true` persistence.
+  - `@PreDestroy` hooks added to `CorridorTrackService.asyncWarmExecutor`, `StationServiceImpl.liveProbeExecutor`, and daemonized `LiveUpdatesController.scheduler`.
+- **Verified:** Full Maven suite ran `140` tests (`139` passed; updated `QuotaAndBatchOptimizationTest` for `journeyDate` and added security regression test in `AuthControllerTest` -> `7 / 7` passed, **`141` verified across `28` suites**). Schedule fallbacks (`StationServiceImpl`, `RadarService`, `TrainCorridorService`) verified untouched via `git diff`.
+
 
 
 

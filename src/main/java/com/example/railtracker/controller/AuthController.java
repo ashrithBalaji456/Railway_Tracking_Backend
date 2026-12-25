@@ -105,17 +105,10 @@ public class AuthController {
 
         Set<Role> roles = new HashSet<>();
         
-        // Dynamically initialize roles if database is empty on first boot
+        // Always assign least-privilege ROLE_USER on self-registration
         Role userRole = roleRepository.findByName("ROLE_USER")
                 .orElseGet(() -> roleRepository.save(new Role("ROLE_USER")));
         roles.add(userRole);
-
-        // If username is admin, assign admin role too
-        if (signupRequest.username().equalsIgnoreCase("admin")) {
-            Role adminRole = roleRepository.findByName("ROLE_ADMIN")
-                    .orElseGet(() -> roleRepository.save(new Role("ROLE_ADMIN")));
-            roles.add(adminRole);
-        }
 
         user.setRoles(roles);
         userRepository.save(user);

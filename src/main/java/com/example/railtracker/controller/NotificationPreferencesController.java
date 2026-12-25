@@ -14,6 +14,7 @@ import org.springframework.web.bind.annotation.*;
 
 import java.security.Principal;
 import java.time.LocalDateTime;
+import java.time.ZoneId;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -24,6 +25,7 @@ import java.util.Optional;
 public class NotificationPreferencesController {
 
     private static final Logger log = LoggerFactory.getLogger(NotificationPreferencesController.class);
+    private static final ZoneId IST_ZONE = ZoneId.of("Asia/Kolkata");
 
     private final UserNotificationPreferencesRepository preferencesRepository;
     private final TravelReminderRepository travelReminderRepository;
@@ -53,7 +55,7 @@ public class NotificationPreferencesController {
                     15,
                     true,
                     true,
-                    LocalDateTime.now()
+                    LocalDateTime.now(IST_ZONE)
             ));
         }
 
@@ -73,7 +75,7 @@ public class NotificationPreferencesController {
                 15,
                 true,
                 true,
-                LocalDateTime.now()
+                LocalDateTime.now(IST_ZONE)
         ));
     }
 
@@ -142,14 +144,26 @@ public class NotificationPreferencesController {
     @DeleteMapping("/reminders/{id}")
     public ResponseEntity<Map<String, Object>> cancelReminder(
             @PathVariable Long id,
-            @RequestParam(required = false) String email) {
+            @RequestParam(required = false) String email,
+            Principal principal) {
         Optional<TravelReminder> reminderOpt = travelReminderRepository.findById(id);
         if (reminderOpt.isEmpty()) {
             return ResponseEntity.notFound().build();
         }
 
         TravelReminder reminder = reminderOpt.get();
-        if (email != null && !email.isBlank() && !reminder.getEmail().equalsIgnoreCase(email.trim())) {
+        String suppliedEmail = (email != null && !email.isBlank()) ? email.trim() : null;
+        String principalName = (principal != null && principal.getName() != null && !principal.getName().isBlank())
+                ? principal.getName().trim() : null;
+
+        boolean matchesEmail = suppliedEmail != null && reminder.getEmail() != null
+                && reminder.getEmail().equalsIgnoreCase(suppliedEmail);
+        boolean matchesPrincipal = principalName != null && (
+                (reminder.getUsername() != null && reminder.getUsername().equalsIgnoreCase(principalName))
+                        || (reminder.getEmail() != null && reminder.getEmail().equalsIgnoreCase(principalName))
+        );
+
+        if (!matchesEmail && !matchesPrincipal) {
             return ResponseEntity.status(403).body(Map.of("success", false, "message", "Unauthorized to cancel this reminder"));
         }
 

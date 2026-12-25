@@ -42,8 +42,17 @@ public class CacheConfig implements CachingConfigurer {
         // Setup Jackson Object Mapper for secure JSON typing with JSR310 Date Time support
         ObjectMapper mapper = new ObjectMapper();
         mapper.registerModule(new JavaTimeModule());
+        // Restrict polymorphic deserialization strictly to application DTOs/entities and standard JDK value types
+        BasicPolymorphicTypeValidator ptv = BasicPolymorphicTypeValidator.builder()
+                .allowIfSubType("com.example.railtracker.dto.")
+                .allowIfSubType("com.example.railtracker.entity.")
+                .allowIfSubType("java.time.")
+                .allowIfSubType("java.util.")
+                .allowIfSubType("java.lang.")
+                .allowIfSubType("java.math.")
+                .build();
         mapper.activateDefaultTyping(
-                BasicPolymorphicTypeValidator.builder().allowIfBaseType(Object.class).build(),
+                ptv,
                 ObjectMapper.DefaultTyping.NON_FINAL,
                 JsonTypeInfo.As.PROPERTY
         );

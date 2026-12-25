@@ -558,10 +558,10 @@ public class BrevoEmailService {
                 try {
                     startDate = LocalDate.parse(travelDate.trim());
                 } catch (Exception e) {
-                    startDate = LocalDate.now();
+                    startDate = LocalDate.now(java.time.ZoneId.of("Asia/Kolkata"));
                 }
             } else {
-                startDate = LocalDate.now();
+                startDate = LocalDate.now(java.time.ZoneId.of("Asia/Kolkata"));
             }
 
             LocalTime depTime = journey.originDepartureTime() != null ? journey.originDepartureTime() : LocalTime.of(8, 0);

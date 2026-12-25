@@ -13,9 +13,11 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Duration;
 import java.time.LocalDateTime;
+import java.time.ZoneId;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 
@@ -23,6 +25,7 @@ import java.util.Set;
 public class TrainDelayAlertScheduler {
 
     private static final Logger log = LoggerFactory.getLogger(TrainDelayAlertScheduler.class);
+    private static final ZoneId IST_ZONE = ZoneId.of("Asia/Kolkata");
 
     private final AlertRepository alertRepository;
     private final RailwayDataProvider railwayDataProvider;
@@ -53,7 +56,6 @@ public class TrainDelayAlertScheduler {
      * First execution starts 30 seconds after application startup.
      */
     @Scheduled(initialDelay = 30000, fixedRate = 300000)
-    @Transactional
     public void checkAndDispatchDelayAlerts() {
         List<Alert> activeAlerts = alertRepository.findAllActiveWithUser();
         if (activeAlerts.isEmpty()) {
@@ -106,6 +108,18 @@ public class TrainDelayAlertScheduler {
             return;
         }
 
+        // Skip completed, cancelled, or not-yet-started runs to avoid false delay alerts
+        String statusUpper = ((liveStatus.runStatus() != null ? liveStatus.runStatus() : "")
+                + " " + (liveStatus.lastLocationInfo() != null ? liveStatus.lastLocationInfo() : "")).toUpperCase(Locale.ROOT);
+        if ((statusUpper.contains("CANCELLED") && !statusUpper.contains("PARTIAL"))
+                || statusUpper.contains("COMPLETED")
+                || statusUpper.contains("ARRIVED AT DESTINATION")
+                || statusUpper.contains("REACHED DESTINATION")
+                || statusUpper.contains("YET TO START")
+                || statusUpper.contains("NOT_STARTED")) {
+            return;
+        }
+
         int currentDelay = liveStatus.delayMinutes() != null ? liveStatus.delayMinutes() : 0;
         int threshold = alert.getThresholdMinutes() != null ? alert.getThresholdMinutes() : 15;
 
@@ -117,6 +131,7 @@ public class TrainDelayAlertScheduler {
         // Check alert cooldown:
         // Do not re-send an email if we alerted recently (< 60 minutes ago),
         // UNLESS the train delay increased by 15+ more minutes since last alert.
+        LocalDateTime nowIst = LocalDateTime.now(IST_ZONE);
         LocalDateTime lastSent = alert.getLastAlertSentAt();
         Integer lastDelay = alert.getLastAlertedDelay();
 
@@ -124,7 +139,7 @@ public class TrainDelayAlertScheduler {
         if (lastSent == null) {
             shouldAlert = true;
         } else {
-            long minutesSinceLast = Duration.between(lastSent, LocalDateTime.now()).toMinutes();
+            long minutesSinceLast = Duration.between(lastSent, nowIst).toMinutes();
             if (minutesSinceLast >= 60) {
                 shouldAlert = true;
             } else if (lastDelay != null && (currentDelay - lastDelay) >= 15) {
@@ -150,7 +165,7 @@ public class TrainDelayAlertScheduler {
             );
 
             if (sent) {
-                alert.setLastAlertSentAt(LocalDateTime.now());
+                alert.setLastAlertSentAt(nowIst);
                 alert.setLastAlertedDelay(currentDelay);
                 alertRepository.save(alert);
             }

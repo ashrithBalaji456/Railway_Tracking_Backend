@@ -75,15 +75,15 @@ class QuotaAndBatchOptimizationTest {
         r2.setAdvanceMinutes(120);
 
         when(reminderRepo.findByTravelDateAndReminderSentFalse(today)).thenReturn(List.of(r1, r2));
-        when(trainService.getTrainLiveStatus("16094")).thenReturn(sampleLiveStatus("16094", 10));
+        when(trainService.getTrainLiveStatus("16094", today.toString())).thenReturn(sampleLiveStatus("16094", 10));
         when(brevo.sendDepartureWakeUpEmail(any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), anyInt()))
                 .thenReturn(true);
 
         TravelReminderScheduler scheduler = new TravelReminderScheduler(reminderRepo, provider, brevo, trainService);
         scheduler.dispatchDynamicDepartureAlarms();
 
-        // Two matching reminders triggered emails, yet trainService was queried only ONCE and direct provider ZERO times
-        verify(trainService, times(1)).getTrainLiveStatus("16094");
+        // Two matching reminders triggered emails, yet trainService was queried only ONCE (with journeyDate) and direct provider ZERO times
+        verify(trainService, times(1)).getTrainLiveStatus("16094", today.toString());
         verifyNoInteractions(provider);
     }
 

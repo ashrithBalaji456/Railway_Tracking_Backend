@@ -12,6 +12,7 @@ import org.springframework.http.MediaType;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.web.servlet.MockMvc;
 
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
@@ -56,5 +57,35 @@ class AuthControllerTest {
                 .andExpect(jsonPath("$.success").value(true))
                 .andExpect(jsonPath("$.data.token").exists())
                 .andExpect(jsonPath("$.data.username").value("testuser"));
+    }
+
+    @Test
+    void testSignupAdminUsernameDoesNotGrantAdminRoleAndSeedIsProtected() throws Exception {
+        SignupRequest signup = new SignupRequest("admin", "admin-test@example.com", "password123");
+        mockMvc.perform(post("/api/v1/auth/signup")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(objectMapper.writeValueAsString(signup)))
+                .andExpect(status().isOk());
+
+        var saved = userRepository.findByUsername("admin").orElseThrow();
+        org.junit.jupiter.api.Assertions.assertTrue(
+                saved.getRoles().stream().noneMatch(r -> "ROLE_ADMIN".equals(r.getName())),
+                "Self-signup with username 'admin' must never grant ROLE_ADMIN"
+        );
+
+        String loginBody = "{\"username\":\"admin\",\"password\":\"password123\"}";
+        String loginResp = mockMvc.perform(post("/api/v1/auth/signin")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(loginBody))
+                .andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString();
+        String token = objectMapper.readTree(loginResp).path("data").path("token").asText();
+
+        mockMvc.perform(post("/api/v1/trains/seed")
+                .header("Authorization", "Bearer " + token))
+                .andExpect(status().isForbidden());
+
+        mockMvc.perform(get("/actuator/metrics"))
+                .andExpect(status().isForbidden());
     }
 }
