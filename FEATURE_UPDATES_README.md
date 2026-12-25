@@ -1,6 +1,6 @@
 # 🚆 RailTrack India — Detailed Feature Updates & Product History
 
-> **Complete End-to-End Update Journal (Oct 05, 2026 – Dec 18, 2026)**  
+> **Complete End-to-End Update Journal (Oct 05, 2026 – Dec 25, 2026)**  
 > This document explains **every new feature, enhancement, and fix** built in **RailTrack India**, written strictly in **plain everyday English** with **detailed Before vs. After explanations** and **real-world passenger examples**.  
 > All dates and times use **12-hour (`AM`/`PM`) IST** clocks.
 
@@ -10,7 +10,7 @@
 
 | Milestone Range | What Changed for Passengers |
 | :--- | :--- |
-| **Dec 13 – Dec 18, 2026** | Redesigned Stopping/Passing Live Board Cards, `MEMU`/`EMU`/`DEMU` `TRAINSET` Classification & Multi-Day Origin Date Tracking, Rescheduled `(HH:MM hrs. late)` Live Board Recovery & Deeply Delayed Non-Rescheduled Train Rescue, Multi-User Clock-Aligned Sync & Live Cache Cross-Warming, Zero-Duplicate Scheduler/Alert Caching & DB N+1 Batching, Diverted Skipped Stops & Off-Route Cabin Snapping, Smart Diversion Train-Icon Pin & Timeline Progression, Full-Screen Mobile Modals & Edge-to-Edge UI, Unified Back Gesture & Live Board Back-Return (0 Extra APIs), Strict `Xh Ym` Delay/Duration Formatting & Non-Green Delay Colors, Permission-free Metro Sim & Android 15/16 service hardening, Cross-board Cancel/Reschedule badges, Auto-shifting Rescheduled slots, Lock-screen Metro Wake Alarm & `0.5x` Sim, 3D LHB/ICF Coach Viewer & Seat Finder |
+| **Dec 13 – Dec 25, 2026** | Stale-Departure & Cancelled-Board Accuracy, Deeply Delayed Stopping Probes, Smooth Mainline/Metro GPS Hysteresis, Direct In-Service Locked-Screen Alarms, Full Partial-Cancel Text, `91 / 99` Verified Metro Interchange Platforms, Redesigned Stopping/Passing Live Board Cards, `MEMU`/`EMU`/`DEMU` `TRAINSET` Classification & Multi-Day Origin Date Tracking, Rescheduled `(HH:MM hrs. late)` Live Board Recovery, Multi-User Clock-Aligned Sync & Live Cache Cross-Warming, Zero-Duplicate Scheduler/Alert Caching & DB N+1 Batching, Diverted Skipped Stops & Off-Route Cabin Snapping, Smart Diversion Train-Icon Pin & Timeline Progression, Full-Screen Mobile Modals & Edge-to-Edge UI, Unified Back Gesture & Live Board Back-Return (0 Extra APIs), Strict `Xh Ym` Delay/Duration Formatting & Non-Green Delay Colors, Permission-free Metro Sim & Android 15/16 service hardening, Cross-board Cancel/Reschedule badges, Auto-shifting Rescheduled slots, Lock-screen Metro Wake Alarm & `0.5x` Sim, 3D LHB/ICF Coach Viewer & Seat Finder |
 | **Dec 03 – Dec 11, 2026** | 18-City 854-Stop Metro Guide, Live Metro Companion, Regional Live Radar Map, Offline Satellite GPS Tracking, Partial-Cancellation Detection & 0-API Doze Alarms |
 | **Nov 17 – Nov 18, 2026** | 20 Himachal Heritage Rail Stories in 4K Photography, Seamless Email Deep Links & Story-Aware RailAI |
 | **Nov 10 – Nov 12, 2026** | Physical Station Milestone & Non-Stop Waypoint Alarms, Telemetry Dashboard, 10,768 Trains & 10,794 Stations Directory, 55 km Nearby Bypass Clusters |
@@ -21,6 +21,35 @@
 ---
 
 ## 🗓️ Detailed Chronological Updates (Newest First)
+
+---
+
+### 0e. Stale-Departure Accuracy, Cancelled Board Retention, Smooth GPS, Locked-Screen Alarms & Verified Metro Interchange Platforms
+**Date & Time:** Dec 25, 2026 • 04:30 PM IST
+
+- **Before the Update:**
+  1. When a train was still sitting at a station (e.g. Kazipet), estimated/predicted upstream departure times could flip the card to **`DEPARTED`** early, deeply delayed stopping trains (like Krishna Express running `4h 45m` late) could still be missing from live boards, and recently-past fully **Cancelled** trains dropped off the Tirupati/station live board immediately. Partial-cancellation notices could truncate right after the arrow (e.g., showing only `K` instead of the full station name), and messages over 160 characters were cut short.
+  2. In onboard GPS tracking (`MCI → PPZ → RDM`), icons could jump abruptly to the next station kilometers early, show `0 km/h` during slow starts (`4–9 km/h`), stay stuck on a station after departure, or keep showing `YOU ARE HERE` on a Metro stop already crossed.
+  3. On locked Android 14–16 phones, closing the app and locking the screen could show only a notification while blocking background alarm ringing (because foreground-to-foreground service chaining is restricted by Android).
+  4. Interchange cards such as Hyderabad **Ameerpet** displayed wrong platform numbers, and unverified lines guessed `Platform 1 / Platform 2`.
+- **After the Update:**
+  - **Accurate Live Board & Stale-Departure Protection (Backend `1c1b39d`):**
+    - Expanded upstream non-actual provenance filtering (`predicted`, `estimated`, `calculated`, `inferred`, `projected`, `interpolated`, `scheduled`, `timetable`, `forecast`) and held trains at **`AT STATION`** whenever `currentLocation` reports `at-station`/`arrived` with no confirmed downstream stop (moving premature departures to `expectedDeparture`).
+    - Added **Pass 2C** capped delayed stopping probes (`MAX_DELAYED_LIVE_PROBES_PER_REFRESH = 2`, `241..720` min past schedule, skipping full cancels and cleared departures) to surface deeply delayed stopping trains without burning quota on pass-throughs.
+    - Retained fully **Cancelled** trains on Live Station Boards for **60 minutes past schedule** (`CANCELLED_BOARD_RETENTION_MINUTES = 60L`) as `STATUS_UNAVAILABLE` with **0 extra live API calls** (active trains always sort ahead of cancelled).
+    - Lowered disruption DB freshness from `6h` to **`2h`** (`DB_FRESHNESS_HOURS = 2L`), raised concise disruption message cap from `160` to **`320` chars** with clean word-boundary truncation, and added **`?refresh=true`** on `/api/v1/trains/{trainNumber}/live` for manual refreshes only (background polls stay cached).
+  - **Smooth GPS, Full Partial Cancels & Metro Crossing (Frontend `26d6790`):**
+    - Added `GpsMotionState` hysteresis (`pendingArrMs` / `pendingDepMs`) and smoothed haversine delta-speed fallback in `offlineGpsTrainTracker.ts` so slow starts (`4–9 km/h`) show real speed, approaching stops stay `UPCOMING`, stopped trains show `At <Station>`, and departures flip consistently once moving — removing fabricated/future `Act:` timestamps.
+    - Fixed the partial-cancellation endpoint regex in `liveStatusUtils.ts` so full station names appear instead of single letters.
+    - Updated `MetroTrackingPage.tsx` (`isDepartedFromCurrent`) to flip crossed stops from `YOU ARE HERE` to `Crossed` promptly, removed duplicate `"towards <terminal>"` text on interchange cards, and synced fired alarm/stop state from `getNativeMetroState()` on resume.
+  - **Locked-Screen Direct In-Service Alarm Ringing (Android `26d6790`):**
+    - Replaced background FGS-to-FGS alarm chaining with direct in-service `CATEGORY_ALARM` full-screen notifications + `AlarmSoundPlayer.getInstance().startAlarm(this)` inside both `MetroTrackingService` (`ALARM_NOTIFICATION_ID = 8905`, `CHANNEL_ALARM_RING_ID = "railtrack_metro_alarm_ring_v1"`) and `AdaptiveTrackingService` (plus `AdaptiveSyncReceiver.triggerAlarmNow()` fallback), ensuring `firedKeys` only marks fired after audio starts.
+    - Preferred fresh `GPS_PROVIDER` fixes over `NETWORK_PROVIDER` in `NativeAlarmPlugin` and `AdaptiveAlarmManager`, kept `AdaptiveTrackingService` alive while ringing, and prevented stopping a `METRO` alarm from killing active mainline alarms in `StopAlarmReceiver` / `NativeAlarmPlugin`.
+  - **Verified Metro Interchange Platforms (`91 / 99` Mapped, Zero Guessing):**
+    - Audited and corrected **91 of 99** interchange station-line platform mappings across Delhi NCR, Hyderabad (**Ameerpet** Red P1/P2 & Blue P3/P4, **MGBS**, **JBS Parade Ground**), Bengaluru (including **Jayadeva Hospital** Yellow/Pink), Mumbai (Lines 1/2A/3/7), Kolkata (`Esplanade`, `Noapara`, `Kavi Subhash`), Chennai, Pune, Ahmedabad, Nagpur, Kochi, and NCR Namo Bharat RRTS.
+    - Replaced guessed `Platform 1 / Platform 2` fallbacks in `metroRouter.ts` with **`"Towards <Terminal> — check station board"`** for the **8** entries where online sources conflicted or didn't publish unambiguous numbers (`del-blue|Dwarka`, `del-pink|Netaji Subhash Place`, `del-pink|Durgabai Deshmukh South Campus`, `del-pink|Dilli Haat - INA`, `bom-line2a|Dahisar East`, `bom-line7|Dahisar East`, `adi-red|GNLU`, `adi-gift|GNLU`).
+- **Real-World Example:**
+  Boarding **Hyderabad Metro** at **Rasoolpura** toward **Miyapur** now shows **`Ameerpet: Platform 3 (Towards Raidurg) → Platform 2 (Towards Miyapur)`**. On mainline **MCI → PPZ → RDM**, a train accelerating slowly at `5:26 AM` reports `4 → 9 km/h` and transitions cleanly to **`DEPARTED`** instead of locking at `0 km/h`, while manually refreshing pulls fresh data (`?refresh=true`) and still preserves 12-hour `AM`/`PM` clocks and `Xh Ym` durations everywhere.
 
 ---
 

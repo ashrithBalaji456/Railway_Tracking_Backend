@@ -132,6 +132,11 @@ This document is engineered for software engineers, systems architects, students
 30. [Zero-API Batch Disruption Enrichment & Reschedule Time Shifting (`DisruptionLookupHelper`, `StationServiceImpl`, `JourneyServiceImpl`, `SuburbanTrainService`)](#30-zero-api-batch-disruption-enrichment--reschedule-time-shifting-disruptionlookuphelper-stationserviceimpl-journeyserviceimpl-suburbantrainservice)
 31. [Single-Flight Request Deduplication & Restart-Safe 24h Catalog Sync (`CacheConfig`, `TrainDisruptionServiceImpl`, `AppSyncState`)](#31-single-flight-request-deduplication--restart-safe-24h-catalog-sync-cacheconfig-traindisruptionserviceimpl-appsyncstate)
 32. [Zero-API Diverted Skipped-Station Resolution & Generic Off-Route Cabin Snapping (`RailRadarClient`, `TrainDisruptionServiceImpl`, `StationServiceImpl`)](#32-zero-api-diverted-skipped-station-resolution--generic-off-route-cabin-snapping-railradarclient-traindisruptionserviceimpl-stationserviceimpl)
+33. [N+1 DB Batching, Zero-Duplicate Scheduler Live Lookups & Cache Cross-Warming](#33-n1-db-batching-zero-duplicate-scheduler-live-lookups--cache-cross-warming-traindisruptionserviceimpl-alertserviceimpl-schedulers-trainserviceimpl-stationserviceimpl)
+34. [Rescheduled & Deeply Delayed Past-Train Live Board Recovery](#34-rescheduled--deeply-delayed-past-train-live-board-recovery-disruptionlookuphelper-stationserviceimpl)
+35. [Multi-Day Origin Journey-Date Propagation, `MEMU`/`EMU`/`DEMU` `TRAINSET` Classification & Batch Query Elimination](#35-multi-day-origin-journey-date-propagation-memuemudemu-trainset-classification--batch-query-elimination-traincategoryhelper-journeyoptiondto-journeyserviceimpl)
+36. [Gzip Wire Compression, Upstream Decoding & Log Overhead Reduction](#36-gzip-wire-compression-upstream-decoding--log-overhead-reduction-applicationyml-railradarclient)
+37. [Stale-Departure Provenance Guard, Cancelled Board Retention, Pass 2C Delayed Stopping Probes & Manual Refresh Bypass](#37-stale-departure-provenance-guard-cancelled-board-retention-pass-2c-delayed-stopping-probes--manual-refresh-bypass-railradarclient-stationserviceimpl-traindisruptionserviceimpl-disruptionlookuphelper-traincontroller-trainserviceimpl)
 
 ## 1. High-Level Architecture & Request Flow
 
@@ -3653,6 +3658,23 @@ Because RailRadar's public API has no pan-India bounding-box live stream, `Radar
 - **Upstream Gzip/Deflate Decoding & Raw Log Demotion (`RailRadarClient.java`):**
   - Extracted shared `sendJsonRequest(...)` + `decodeBodyStream(...)` helpers for both `executeGet(...)` and `executePost(...)`, advertising `Accept-Encoding: gzip, deflate` and transparently wrapping `GZIPInputStream` / `InflaterInputStream` when present.
   - Demoted `getStationBoard(...)` and `getLiveStationBoardDetails(...)` full raw JSON tree dumps from `logger.info` to `logger.debug`.
+
+---
+
+## 37. Stale-Departure Provenance Guard, Cancelled Board Retention, Pass 2C Delayed Stopping Probes & Manual Refresh Bypass (`RailRadarClient`, `StationServiceImpl`, `TrainDisruptionServiceImpl`, `DisruptionLookupHelper`, `TrainController`, `TrainServiceImpl`)
+
+- **Non-Actual Provenance Filtering & In-Station Hold Guard (`RailRadarClient.java`):**
+  - Expanded non-actual provenance checks to treat `predicted`, `estimated`, `calculated`, `inferred`, `projected`, `interpolated`, `scheduled`, `timetable`, and `forecast` departure timestamps as expected (never `actualDeparture`).
+  - Added `currentLocClaimsAtStation` consistency guard: when upstream `currentLocation` reports `at-station` or `arrived` with no confirmed downstream stop, any premature `actualDeparture` is moved into `expectedDeparture` and the station status is held at `"at-station"`.
+- **Pass 2C Deeply Delayed Stopping Probes & Cancelled Board Retention (`StationServiceImpl.java`):**
+  - Added `MAX_DELAYED_LIVE_PROBES_PER_REFRESH = 2` (Pass 2C `delayedStoppingProbes`) to recover stopping trains `241..720` minutes past schedule while skipping `knownFullCancel` and `clearedPastTrainsMs` entries (non-stopping pass-throughs excluded).
+  - Added `CANCELLED_BOARD_RETENTION_MINUTES = 60L`, propagated `disruptionStatus` / `disruptionMessage` via the 20-arg `LiveStationBoardTrain` before `shouldIncludeInLiveBoard(...)`, and retained fully `CANCELLED` services within `[now - 60m, windowEnd]` as `STATUS_UNAVAILABLE` with **0 extra live API calls** (active trains rank ahead of cancelled).
+- **Disruption Freshness & Concise Message Cap (`TrainDisruptionServiceImpl.java`, `DisruptionLookupHelper.java`):**
+  - Lowered `DB_FRESHNESS_HOURS` from `6L` to `2L` so disruption snapshots refresh more frequently while keeping PostgreSQL archive resilience.
+  - Raised `DisruptionLookupHelper.buildConciseMessage(...)` truncation cap from `160` to `320` characters with clean word-boundary trimming so partial-cancellation and diversion notices keep full station names.
+- **Backward-Compatible Manual `?refresh=true` Live Bypass (`TrainService.java`, `TrainServiceImpl.java`, `TrainController.java`):**
+  - Added default overload on `TrainService` plus `?refresh=true` query flag on `GET /api/v1/trains/{trainNumber}/live` to bypass read cache on explicit user refresh, write the fresh payload into `train:live`, and call `crossWarmLiveCache(...)` while leaving background alarm/scheduler polling cached.
+- **Verified Test Coverage:** Full Maven suite (`mvn test -q`) passed **`125` tests, `0` failures, `0` errors, `0` skipped** across **`26` suites** (including `RailRadarClientLiveStatusMappingTest`, `StationServiceRegressionAndQuotaTest` `test15`/`test16`, and `BoardAndJourneyDisruptionEnrichmentTest`).
 
 
 
