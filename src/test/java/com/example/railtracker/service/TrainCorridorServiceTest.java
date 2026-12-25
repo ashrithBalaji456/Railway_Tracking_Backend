@@ -297,4 +297,78 @@ class TrainCorridorServiceTest {
         // Verify Suburban fallback badge
         assertEquals("SUB", TrainCorridorService.toCategoryBadge("Suburban", "City Local"));
     }
+
+    @Test
+    void prioritizesOnCorridorTrainsChecksYesterdayCacheGuardsDelayedHubRowAndClampsAheadEta() {
+        TrainService trainService = mock(TrainService.class);
+        StationService stationService = mock(StationService.class);
+        TrainStationRepository tsRepo = mock(TrainStationRepository.class);
+        com.example.railtracker.repository.StationRepository stRepo = mock(com.example.railtracker.repository.StationRepository.class);
+        ConcurrentMapCacheManager cacheManager = new ConcurrentMapCacheManager("train:live");
+
+        // Corridor: MLY(0) -> LGD(1) -> SC(2) -> JET(3)
+        List<RouteStationDto> stops = List.of(
+                new RouteStationDto("MLY", "Maula Ali", 1, LocalTime.of(17, 10), LocalTime.of(17, 11), 1, 1, 1, "PASS_THROUGH", false, 17.46, 78.56, 0.0, 60.0),
+                new RouteStationDto("LGD", "Lallaguda", 2, LocalTime.of(17, 15), LocalTime.of(17, 16), 1, 1, 1, "PASS_THROUGH", false, 17.45, 78.53, 3.0, 60.0),
+                new RouteStationDto("SC", "Secunderabad", 3, LocalTime.of(17, 25), LocalTime.of(17, 35), 1, 1, 10, "STOPPING", true, 17.44, 78.50, 6.0, 60.0),
+                new RouteStationDto("JET", "James St", 4, LocalTime.of(17, 40), LocalTime.of(17, 41), 1, 1, 1, "PASS_THROUGH", false, 17.44, 78.48, 8.0, 60.0)
+        );
+        when(trainService.getTrainRoute("22692")).thenReturn(new TrainRouteDto(
+                "22692", "Rajdhani", "Rajdhani", "NZM", "SBC", 2375, 2000, "DAILY", null, stops
+        ));
+
+        // Own train 22692 is stored under YESTERDAY's origin date (2026-12-24), at SC departing 18:59
+        // while upstream prediction for JET is earlier (18:50) -> must clamp JET >= 19:00!
+        cacheManager.getCache("train:live").put("22692_2026-12-24", new TrainLiveStatusDto(
+                "22692", "Rajdhani", "RUNNING", "SC", "Secunderabad", "JET", "James St", 84,
+                17.44, 78.50, 0.0, 6.0, 2369.0, "At SC", LocalDateTime.now(),
+                List.of(
+                        new TrainLiveStatusDto.StationStatusDto("SC", "Secunderabad", 3, "17:25", "17:35", "18:49", "18:59", 84, "AT_STATION", true, "10"),
+                        new TrainLiveStatusDto.StationStatusDto("JET", "James St", 4, "17:40", "17:41", "18:50", "18:51", 70, "UPCOMING", false, null)
+                )
+        ));
+
+        Station sMly = mkStation("MLY", "Maula Ali", "NSG5");
+        Station sLgd = mkStation("LGD", "Lallaguda", "NSG5");
+        Station sSc = mkStation("SC", "Secunderabad", "NSG1");
+        Train t12760 = mkTrain("12760", "Charminar SF", "Superfast", "DAILY");
+        when(tsRepo.findByStationCodesWithDetails(anyCollection())).thenReturn(List.of(
+                mkTs(t12760, sMly, 1, LocalTime.of(19, 10), LocalTime.of(19, 11)),
+                mkTs(t12760, sLgd, 2, LocalTime.of(19, 15), LocalTime.of(19, 16)),
+                mkTs(t12760, sSc, 3, LocalTime.of(19, 25), LocalTime.of(19, 30))
+        ));
+
+        // 12760 is running on YESTERDAY's cache key too, confirmed at MLY -> MUST appear despite 12 MMTS hub-only trains!
+        cacheManager.getCache("train:live").put("12760_2026-12-24", new TrainLiveStatusDto(
+                "12760", "Charminar SF", "RUNNING", "MLY", "Maula Ali", "LGD", "Lallaguda", 10,
+                17.46, 78.56, 65.0, 0.0, 8.0, "At MLY", LocalDateTime.now(),
+                List.of(new TrainLiveStatusDto.StationStatusDto("MLY", "Maula Ali", 1, "19:10", "19:11", "19:20", null, 10, "AT_STATION", true, "2"))
+        ));
+
+        // 12 perpendicular MMTS hub-only trains at SC (plus 1 delayed UPCOMING train with NO actualDeparture:
+        // scheduled 18:15, delay 90m => expected 19:45, now is 19:00 -> MUST stay UPCOMING, NOT DEPARTED!)
+        List<StationBoardTrainDto> hubList = new java.util.ArrayList<>();
+        for (int i = 0; i < 12; i++) {
+            String num = String.valueOf(47100 + i);
+            hubList.add(new StationBoardTrainDto(num, "City MMTS " + i, "Suburban", "DAILY", "FM", "LPI",
+                    LocalTime.of(18, 15), LocalTime.of(18, 17), null, null, 90, "STOPPING", true, "UPCOMING", 1, 1, "3", "TRAINSET"));
+        }
+        when(stationService.getStationLiveBoard(eq("SC"), eq(2), eq("ALL"))).thenReturn(hubList);
+        when(stRepo.findByStationCodeIn(anyCollection())).thenReturn(List.of());
+
+        TrainCorridorService svc = new TrainCorridorService(trainService, stationService, tsRepo, cacheManager, null, stRepo);
+        TrainCorridorDto dto = svc.getTrainCorridor("22692", "SC", 4, null, LocalDate.of(2026, 12, 25), LocalTime.of(19, 0));
+
+        // 1) Yesterday's cached 12760 MUST be included on the corridor (not crowded out by 12 SC MMTS locals!)
+        assertTrue(dto.trains().stream().anyMatch(t -> t.trainNumber().equals("12760") && "LIVE_CACHE".equals(t.dataSource())));
+
+        // 2) Delayed hub-only train (no actualDeparture, sched 18:15 + 90m = 19:45 > 19:00) MUST stay UPCOMING
+        CorridorTrainDto hubSample = dto.trains().stream().filter(t -> t.trainNumber().startsWith("471")).findFirst().orElseThrow();
+        assertEquals("UPCOMING", hubSample.status());
+        assertFalse(hubSample.locationLabel().startsWith("Departed "));
+
+        // 3) Ahead station JET must NOT display 18:50 earlier than SC's 18:59 -> clamped >= 19:00
+        CorridorStationDto jet = dto.stations().stream().filter(s -> s.stationCode().equals("JET")).findFirst().orElseThrow();
+        assertEquals("Exp 19:00", jet.actualOrExpectedTime());
+    }
 }

@@ -253,6 +253,7 @@ public class TrainCorridorService {
 
         // 6. Build station metadata with verified + auto-expanding platform counts (zero guessing!)
         List<CorridorStationDto> corridorStations = new ArrayList<>(windowStops.size());
+        Integer lastShownClockMin = null;
         for (int i = 0; i < windowStops.size(); i++) {
             RouteStationDto s = windowStops.get(i);
             String sCode = norm(s.stationCode());
@@ -283,10 +284,33 @@ public class TrainCorridorService {
                     ? firstNonBlank(ls.actualDeparture(), ls.actualArrival(), ls.expectedDeparture(), ls.expectedArrival())
                     : null;
             // Prevent ahead stations from looking backward in time when live omits intermediate non-stops
-            if (actualOrExpected == null && i > currentLocalIdx && ownDelayRef != null && ownDelayRef != 0) {
-                LocalTime schedRef = s.arrivalTime() != null ? s.arrivalTime() : s.departureTime();
-                if (schedRef != null) {
-                    actualOrExpected = "Exp " + formatLocalTime(schedRef.plusMinutes(ownDelayRef));
+            // or when station dwell at the current stop pushed departure past the upstream prediction for the next stop.
+            if (i >= currentLocalIdx) {
+                Integer shownMin = parseClockMinutes(actualOrExpected);
+                if (i == currentLocalIdx && shownMin != null) {
+                    lastShownClockMin = shownMin;
+                } else if (i > currentLocalIdx) {
+                    if (actualOrExpected == null && ownDelayRef != null && ownDelayRef != 0) {
+                        LocalTime schedRef = s.arrivalTime() != null ? s.arrivalTime() : s.departureTime();
+                        if (schedRef != null) {
+                            actualOrExpected = "Exp " + formatLocalTime(schedRef.plusMinutes(ownDelayRef));
+                            shownMin = parseClockMinutes(actualOrExpected);
+                        }
+                    }
+                    if (lastShownClockMin != null && shownMin != null) {
+                        int delta = shownMin - lastShownClockMin;
+                        if (delta < -720) delta += 1440;
+                        if (delta > 720) delta -= 1440;
+                        if (delta < 1) {
+                            int clampedMin = (lastShownClockMin + 1) % 1440;
+                            actualOrExpected = "Exp " + formatLocalTime(LocalTime.of(clampedMin / 60, clampedMin % 60));
+                            lastShownClockMin = clampedMin;
+                        } else {
+                            lastShownClockMin = shownMin;
+                        }
+                    } else if (shownMin != null) {
+                        lastShownClockMin = shownMin;
+                    }
                 }
             }
 
@@ -348,7 +372,12 @@ public class TrainCorridorService {
         Map<String, double[]> coordByCode = loadCandidateEndpointCoords(hubRowByTrain.values(), windowStops);
         double[] winVec = computeWindowDirectionVector(windowStops);
 
-        List<CorridorTrainDto> nearby = new ArrayList<>();
+        List<CorridorTrainDto> liveCacheOnCorridor = new ArrayList<>();
+        List<CorridorTrainDto> hubLiveOnCorridor = new ArrayList<>();
+        List<CorridorTrainDto> liveCacheHubOnly = new ArrayList<>();
+        List<CorridorTrainDto> schedOnCorridor = new ArrayList<>();
+        List<CorridorTrainDto> hubLiveHubOnly = new ArrayList<>();
+
         for (String candNum : candidateTrainNumbers) {
             List<TrainStation> sharedStops = rowsByTrain.getOrDefault(candNum, List.of());
             StationBoardTrainDto hubRow = hubRowByTrain.get(candNum);
@@ -366,20 +395,44 @@ public class TrainCorridorService {
                     candNum, sharedStops, hubRow, cachedLive, dirSign, ownPos,
                     windowStops, windowIdxByCode, focalHubCode, todayIst, nowMin
             );
-            if (built != null) {
-                nearby.add(built);
+            if (built == null) continue;
+
+            boolean isOnCorridor = isTrainOnCorridor(sharedStops, cachedLive, windowIdxByCode);
+            if ("LIVE_CACHE".equals(built.dataSource())) {
+                if (isOnCorridor) liveCacheOnCorridor.add(built);
+                else liveCacheHubOnly.add(built);
+            } else if ("HUB_LIVE".equals(built.dataSource())) {
+                if (isOnCorridor) hubLiveOnCorridor.add(built);
+                else hubLiveHubOnly.add(built);
+            } else if (isOnCorridor) {
+                schedOnCorridor.add(built);
             }
         }
 
-        // Prioritize live-backed records (LIVE_CACHE > HUB_LIVE > SCHEDULE_EST), then closest distance to our train
-        nearby.sort(Comparator
-                .comparingInt((CorridorTrainDto t) -> sourcePriority(t.dataSource()))
-                .thenComparingDouble(t -> Math.abs(t.corridorPos() - ownPos)));
+        Comparator<CorridorTrainDto> byDist = Comparator.comparingDouble(t -> Math.abs(t.corridorPos() - ownPos));
+        liveCacheOnCorridor.sort(byDist);
+        hubLiveOnCorridor.sort(byDist);
+        liveCacheHubOnly.sort(byDist);
+        hubLiveHubOnly.sort(byDist);
 
-        int limit = Math.min(MAX_CORRIDOR_TRAINS, nearby.size());
-        for (int i = 0; i < limit; i++) {
-            resultTrains.add(nearby.get(i));
-        }
+        // Interleave ahead and behind scheduled corridor trains so both directions show cleanly
+        List<CorridorTrainDto> schedBalanced = balanceAheadAndBehind(schedOnCorridor, ownPos);
+
+        // Balanced corridor-first selection: never let perpendicular MMTS locals at 1 mega-hub
+        // crowd out trains actually running ahead/behind along our corridor!
+        List<CorridorTrainDto> chosen = new ArrayList<>(MAX_CORRIDOR_TRAINS);
+        appendUpTo(chosen, liveCacheOnCorridor, MAX_CORRIDOR_TRAINS);
+        appendUpTo(chosen, hubLiveOnCorridor, MAX_CORRIDOR_TRAINS);
+        appendUpTo(chosen, liveCacheHubOnly, MAX_CORRIDOR_TRAINS);
+
+        int reservedForHubOnly = Math.min(3, hubLiveHubOnly.size());
+        int schedCap = Math.max(chosen.size(), MAX_CORRIDOR_TRAINS - reservedForHubOnly);
+        appendUpTo(chosen, schedBalanced, schedCap);
+        appendUpTo(chosen, hubLiveHubOnly, MAX_CORRIDOR_TRAINS);
+        // If hub-only didn't fill the remaining slots, top up with more corridor schedule trains
+        appendUpTo(chosen, schedBalanced, MAX_CORRIDOR_TRAINS);
+
+        resultTrains.addAll(chosen);
 
         // 8. Resolve India-wide real block-section track counts (OSM permanently cached in DB) + live-evidence floor
         List<TrainCorridorDto.CorridorSegmentDto> segments = resolveCorridorSegments(windowStops, resultTrains);
@@ -518,8 +571,14 @@ public class TrainCorridorService {
                 }
             }
 
-            LocalTime tRef = firstNonNull(hubRow.actualDeparture(), hubRow.actualArrival(),
-                    hubRow.scheduledDeparture(), hubRow.scheduledArrival());
+            LocalTime tActual = firstNonNull(hubRow.actualDeparture(), hubRow.actualArrival());
+            LocalTime tSched = firstNonNull(hubRow.scheduledDeparture(), hubRow.scheduledArrival());
+            int hubDelayMin = hubRow.delayMinutes() != null ? hubRow.delayMinutes() : 0;
+            // Shift scheduled time by reported delay when no actual stamp exists so a delayed train
+            // still waiting at the hub (e.g. 22692 delayed 1h 24m) is NEVER mislabeled DEPARTED.
+            LocalTime tRef = tActual != null
+                    ? tActual
+                    : (tSched != null && hubDelayMin != 0 ? tSched.plusMinutes(hubDelayMin) : tSched);
             String tLabel = formatLocalTime(tRef);
             int refMin = tRef != null ? (tRef.getHour() * 60 + tRef.getMinute()) : nowMin;
             int signedDiffMin = refMin - nowMin;
@@ -536,7 +595,7 @@ public class TrainCorridorService {
             } else if (endsAtHub && ("AT_STATION".equals(normStatus) || "ARRIVED".equals(normStatus) || "DEPARTED".equals(normStatus))) {
                 offset = 0.0;
                 locLabel = "Terminating at " + hubName;
-            } else if ("DEPARTED".equals(normStatus) || (signedDiffMin < -8 && "UPCOMING".equals(normStatus))) {
+            } else if ("DEPARTED".equals(normStatus) || (tActual != null && signedDiffMin < -8 && "UPCOMING".equals(normStatus))) {
                 normStatus = "DEPARTED";
                 int minsAgo = Math.max(2, -signedDiffMin);
                 double spread = Math.min(0.62, Math.max(0.14, minsAgo / 45.0));
@@ -954,11 +1013,67 @@ public class TrainCorridorService {
                 TrainLiveStatusDto exact = cache.get(trainNumber + "_" + journeyDate.trim(), TrainLiveStatusDto.class);
                 if (exact != null) return exact;
             }
-            TrainLiveStatusDto today = cache.get(trainNumber + "_" + todayIst, TrainLiveStatusDto.class);
-            if (today != null) return today;
+            // Check today + multi-day origin dates (yesterday / 2 days ago) so rakes like 22692 are hit (0 API calls)
+            for (int d = 0; d <= 2; d++) {
+                TrainLiveStatusDto hit = cache.get(trainNumber + "_" + todayIst.minusDays(d), TrainLiveStatusDto.class);
+                if (hit != null) return hit;
+            }
             return cache.get(trainNumber + "_current", TrainLiveStatusDto.class);
         } catch (Exception e) {
             return null;
+        }
+    }
+
+    private static boolean isTrainOnCorridor(
+            List<TrainStation> sharedStops,
+            TrainLiveStatusDto cachedLive,
+            Map<String, Integer> windowIdxByCode
+    ) {
+        Set<String> matched = new HashSet<>();
+        if (sharedStops != null) {
+            for (TrainStation ts : sharedStops) {
+                if (ts != null && ts.getStation() != null && ts.getStation().getStationCode() != null) {
+                    String c = norm(ts.getStation().getStationCode());
+                    if (windowIdxByCode.containsKey(c)) matched.add(c);
+                }
+            }
+        }
+        if (matched.size() < 2 && cachedLive != null && cachedLive.stations() != null) {
+            for (TrainLiveStatusDto.StationStatusDto ls : cachedLive.stations()) {
+                String c = norm(ls.stationCode());
+                if (windowIdxByCode.containsKey(c)) matched.add(c);
+            }
+        }
+        return matched.size() >= 2;
+    }
+
+    private static List<CorridorTrainDto> balanceAheadAndBehind(List<CorridorTrainDto> list, double ownPos) {
+        if (list.size() <= 1) return list;
+        List<CorridorTrainDto> ahead = new ArrayList<>();
+        List<CorridorTrainDto> behind = new ArrayList<>();
+        for (CorridorTrainDto t : list) {
+            if (t.corridorPos() >= ownPos) ahead.add(t);
+            else behind.add(t);
+        }
+        Comparator<CorridorTrainDto> byDist = Comparator.comparingDouble(t -> Math.abs(t.corridorPos() - ownPos));
+        ahead.sort(byDist);
+        behind.sort(byDist);
+        List<CorridorTrainDto> out = new ArrayList<>(list.size());
+        int i = 0, j = 0;
+        while (i < ahead.size() || j < behind.size()) {
+            if (i < ahead.size()) out.add(ahead.get(i++));
+            if (j < behind.size()) out.add(behind.get(j++));
+        }
+        return out;
+    }
+
+    private static void appendUpTo(List<CorridorTrainDto> target, List<CorridorTrainDto> source, int cap) {
+        if (target.size() >= cap || source == null) return;
+        Set<String> seen = new HashSet<>();
+        for (CorridorTrainDto t : target) seen.add(t.trainNumber());
+        for (CorridorTrainDto t : source) {
+            if (target.size() >= cap) break;
+            if (seen.add(t.trainNumber())) target.add(t);
         }
     }
 

@@ -3675,7 +3675,7 @@ Because RailRadar's public API has no pan-India bounding-box live stream, `Radar
   - Raised `DisruptionLookupHelper.buildConciseMessage(...)` truncation cap from `160` to `320` characters with clean word-boundary trimming so partial-cancellation and diversion notices keep full station names.
 - **Backward-Compatible Manual `?refresh=true` Live Bypass (`TrainService.java`, `TrainServiceImpl.java`, `TrainController.java`):**
   - Added default overload on `TrainService` plus `?refresh=true` query flag on `GET /api/v1/trains/{trainNumber}/live` to bypass read cache on explicit user refresh, write the fresh payload into `train:live`, and call `crossWarmLiveCache(...)` while leaving background alarm/scheduler polling cached.
-- **Verified Test Coverage:** Full Maven suite (`mvn test -q`) passed **`134` tests, `0` failures, `0` errors, `0` skipped** across **`28` suites** (including `RailRadarClientLiveStatusMappingTest`, `StationServiceRegressionAndQuotaTest` `test15`/`test16`, `BoardAndJourneyDisruptionEnrichmentTest`, `TrainCorridorServiceTest`, and `CorridorTrackServiceTest`).
+- **Verified Test Coverage:** Full Maven suite (`mvn test -q`) passed **`135` tests, `0` failures, `0` errors, `0` skipped** across **`28` suites** (including `RailRadarClientLiveStatusMappingTest`, `StationServiceRegressionAndQuotaTest` `test15`/`test16`, `BoardAndJourneyDisruptionEnrichmentTest`, `TrainCorridorServiceTest`, and `CorridorTrackServiceTest`).
 
 ---
 
@@ -3701,7 +3701,7 @@ Because RailRadar's public API has no pan-India bounding-box live stream, `Radar
   - `TrainCorridorService` uses batch `stationRepository.findByStationCodeIn(...)` geographic direction vectors for hub-only `HUB_LIVE` trains, honest `Starting at` / `Terminating at` / ETA-spread labels (never inventing unconfirmed adjacent stops), `MMTS`/`SUB` badges, and `Exp <12h>` ahead-station labels when live omits non-stops.
   - `TrainServiceImpl.loadTrainRoute(...)` self-heals corrupted/stub DB routes (`lastDist <= 0` or short destination mismatch, `1h` retry cooldown — fixes `12760`) and normalizes `"^da-Gama"` → `"Vasco-da-Gama"` (`17321`, also corrected in `trains_data.json`).
   - `StationServiceImpl.executePastCandidateProbes(...)` executes Pass 2A/2B/2C probes in parallel (`4`-thread daemon pool, `8s` timeout); `LiveUpdatesController` sets `X-Accel-Buffering: no`; and `JourneyServiceImpl` removes synthetic `55 km/h` distances in favor of real corridor medians.
-- **Verified by `TrainCorridorServiceTest.java` & `CorridorTrackServiceTest.java`** (incl. `resolvesHubLiveDirectionGeoVectorOriginatingAndMmtsBadge`).
+- **Verified by `TrainCorridorServiceTest.java` & `CorridorTrackServiceTest.java`** (incl. `resolvesHubLiveDirectionGeoVectorOriginatingAndMmtsBadge` and `prioritizesOnCorridorTrainsChecksYesterdayCacheGuardsDelayedHubRowAndClampsAheadEta`: multi-day `0..2` day `peekLiveCache`, corridor-first slot balancing capping hub-only locals to `<= 3` reserved slots, delay-adjusted `HUB_LIVE` departure guard, and monotonic ahead `Exp` clamping).
 
 
 
