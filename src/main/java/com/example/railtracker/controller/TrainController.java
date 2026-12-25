@@ -180,11 +180,14 @@ public class TrainController {
     public ResponseEntity<ApiResponse<TrainLiveStatusDto>> getTrainLiveStatus(
             @PathVariable("trainNumber") String trainNumber,
             @RequestParam(value = "journeyDate", required = false) String journeyDate,
-            @RequestParam(value = "date", required = false) String date) {
+            @RequestParam(value = "date", required = false) String date,
+            @RequestParam(value = "refresh", defaultValue = "false") boolean refresh) {
         String effectiveDate = (journeyDate != null && !journeyDate.isBlank()) ? journeyDate : date;
-        TrainLiveStatusDto liveStatus = (effectiveDate == null || effectiveDate.isBlank())
-                ? trainService.getTrainLiveStatus(trainNumber)
-                : trainService.getTrainLiveStatus(trainNumber, effectiveDate);
+        TrainLiveStatusDto liveStatus = refresh
+                ? trainService.getTrainLiveStatus(trainNumber, effectiveDate, true)
+                : ((effectiveDate == null || effectiveDate.isBlank())
+                        ? trainService.getTrainLiveStatus(trainNumber)
+                        : trainService.getTrainLiveStatus(trainNumber, effectiveDate));
         return ResponseEntity.ok(ApiResponse.success("Live train status retrieved successfully", liveStatus));
     }
 

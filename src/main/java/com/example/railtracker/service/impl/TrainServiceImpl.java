@@ -890,6 +890,45 @@ public class TrainServiceImpl implements TrainService {
         return status;
     }
 
+    @Override
+    public TrainLiveStatusDto getTrainLiveStatus(String trainNumber, String journeyDate, boolean forceRefresh) {
+        String cleanDate = (journeyDate != null && !journeyDate.isBlank()) ? journeyDate.trim() : null;
+        if (!forceRefresh) {
+            return cleanDate == null
+                    ? getTrainLiveStatus(trainNumber)
+                    : getTrainLiveStatus(trainNumber, cleanDate);
+        }
+        logger.debug("Force-refreshing live status for train: {} (journeyDate={})", trainNumber, cleanDate);
+        TrainLiveStatusDto status = cleanDate == null
+                ? railwayDataProvider.getTrainLiveStatus(trainNumber)
+                : railwayDataProvider.getTrainLiveStatus(trainNumber, cleanDate);
+        if (cleanDate != null && status != null && status.startDate() != null && !status.startDate().isBlank()) {
+            String normReq = cleanDate.replaceAll("[^0-9]", "");
+            String normResp = status.startDate().replaceAll("[^0-9]", "");
+            if (!normReq.isEmpty() && !normResp.isEmpty() && !normReq.equals(normResp)) {
+                logger.warn("Live status startDate mismatch for train {}: requested journeyDate {}, but provider returned rake starting on {}",
+                        trainNumber, cleanDate, status.startDate());
+                throw new ResourceNotFoundException("No running rake found for train " + trainNumber + " with journey date " + cleanDate
+                        + " (provider returned active rake for " + status.startDate() + ")");
+            }
+        }
+        status = enrichLiveStatusWithDisruptions(status, trainNumber, cleanDate);
+        saveTrainIfMissingFromLive(status);
+        if (cacheManager != null && status != null) {
+            try {
+                var cache = cacheManager.getCache("train:live");
+                if (cache != null) {
+                    String key = trainNumber + "_" + (cleanDate != null ? cleanDate : "current");
+                    cache.put(key, status);
+                }
+            } catch (Exception e) {
+                logger.debug("Failed updating train:live cache on forceRefresh for {}: {}", trainNumber, e.getMessage());
+            }
+        }
+        crossWarmLiveCache(cleanDate, status);
+        return status;
+    }
+
     /**
      * Shares a fresh upstream RailRadar live response between <train>_current and today's
      * <train>_<startDate> cache entries via putIfAbsent so mobile alarms and schedulers avoid duplicate fetches

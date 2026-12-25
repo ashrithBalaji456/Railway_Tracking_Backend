@@ -319,7 +319,14 @@ public class DisruptionLookupHelper {
             };
         }
         String trimmed = msg.trim().replaceAll("\\s+", " ");
-        return trimmed.length() > 160 ? trimmed.substring(0, 157) + "..." : trimmed;
+        if (trimmed.length() <= 320) {
+            return trimmed;
+        }
+        int cut = trimmed.lastIndexOf(' ', 317);
+        if (cut < 200) {
+            cut = 317;
+        }
+        return trimmed.substring(0, cut).trim() + "...";
     }
 
     public static String normalizeIsoDate(String raw) {

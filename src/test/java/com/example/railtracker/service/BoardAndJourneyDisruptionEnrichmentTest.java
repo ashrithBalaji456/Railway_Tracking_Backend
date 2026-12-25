@@ -77,10 +77,15 @@ class BoardAndJourneyDisruptionEnrichmentTest {
 
         LiveStationBoardResponse res = service.getLiveStationBoardDetails("MCI", 8);
         assertEquals(2, res.trains().size());
-        assertEquals("CANCELLED", res.trains().get(0).disruptionStatus());
-        assertTrue(res.trains().get(0).disruptionMessage().contains("track maintenance"));
-        assertEquals("PARTIALLY_CANCELLED", res.trains().get(1).disruptionStatus());
-        assertTrue(res.trains().get(1).disruptionMessage().contains("Short terminated at MCI"));
+        // Active running/upcoming train (17034) ranks ahead of fully cancelled train (12724)
+        var t12724 = res.trains().stream().filter(t -> "12724".equals(t.trainNumber())).findFirst().orElseThrow();
+        var t17034 = res.trains().stream().filter(t -> "17034".equals(t.trainNumber())).findFirst().orElseThrow();
+        assertEquals("17034", res.trains().get(0).trainNumber());
+        assertEquals("CANCELLED", t12724.disruptionStatus());
+        assertEquals(StationTrainLiveStatus.STATUS_UNAVAILABLE, t12724.liveStatus());
+        assertTrue(t12724.disruptionMessage().contains("track maintenance"));
+        assertEquals("PARTIALLY_CANCELLED", t17034.disruptionStatus());
+        assertTrue(t17034.disruptionMessage().contains("Short terminated at MCI"));
 
         // Single batch lookup for all trains on the board
         verify(disruptionService, times(1)).getExceptions("ALL", null, false);

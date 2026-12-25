@@ -11,6 +11,11 @@ public interface TrainService {
     TrainRouteDto getTrainRoute(String trainNumber, String journeyDate);
     TrainLiveStatusDto getTrainLiveStatus(String trainNumber);
     TrainLiveStatusDto getTrainLiveStatus(String trainNumber, String journeyDate);
+    default TrainLiveStatusDto getTrainLiveStatus(String trainNumber, String journeyDate, boolean forceRefresh) {
+        return (journeyDate == null || journeyDate.isBlank())
+                ? getTrainLiveStatus(trainNumber)
+                : getTrainLiveStatus(trainNumber, journeyDate);
+    }
     TrainDelayReportDTO getTrainDelayReport(String trainNumber);
     TrainFareDTO getTrainFare(String trainNumber, String source, String destination);
     List<TrainBetweenStationsDto> getTrainsBetween(String from, String to, String date);

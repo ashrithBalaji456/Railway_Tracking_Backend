@@ -1279,29 +1279,68 @@ class StationServiceRegressionAndQuotaTest {
 
         when(railwayDataProvider.getStationBoard("KZJ", true)).thenReturn(schedule);
 
-        // Refresh #1: Stopping priority probes 12101..12104 (pass-through 12991/12992 do not starve them),
-
-        // confirms 12101..12104 already departed > 20m ago, and caches them as cleared.
+        // Refresh #1: Pass 2B probes recent stopping trains 12101..12104 (pass-through 12991/12992 never probed),
+        // AND dedicated Pass 2C (4h..12h delayed stopping lane) recovers deeply delayed 12521 right on Refresh #1!
 
         LiveStationBoardResponse first = stationServiceImpl.getLiveStationBoardDetails("KZJ", 4, true);
 
-        assertFalse(first.trains().stream().anyMatch(t -> "12521".equals(t.trainNumber())));
+        assertTrue(first.trains().stream().anyMatch(t -> "12521".equals(t.trainNumber())),
+
+                "Deeply delayed non-rescheduled stopping train 12521 (4h+ late) must be recovered immediately via Pass 2C");
 
         verify(trainService, never()).getTrainLiveStatus(eq("12991"), anyString());
 
         verify(trainService, never()).getTrainLiveStatus(eq("12992"), anyString());
 
-        // Refresh #2: Cleared trains 12101..12104 are skipped without re-probing, freeing probes for 12521!
+        // Refresh #2: Cleared trains 12101..12104 are skipped without re-probing!
 
         LiveStationBoardResponse second = stationServiceImpl.getLiveStationBoardDetails("KZJ", 4, true);
 
-        assertTrue(second.trains().stream().anyMatch(t -> "12521".equals(t.trainNumber())),
-
-                "Once already-departed normal trains are marked cleared, deeply delayed non-rescheduled train 12521 must be probed and shown");
+        assertTrue(second.trains().stream().anyMatch(t -> "12521".equals(t.trainNumber())));
 
         verify(trainService, times(1)).getTrainLiveStatus(eq("12101"), anyString());
 
-        verify(trainService, times(1)).getTrainLiveStatus("12521", delayedJDate);
+        verify(trainService, atLeastOnce()).getTrainLiveStatus("12521", delayedJDate);
+
+    }
+
+    @Test
+
+    void test16_CancelledTrainRecentlyPastScheduleRemainsVisibleOnLiveBoardWithoutLiveProbes() {
+
+        ZonedDateTime nowIst = ZonedDateTime.now(ZoneId.of("Asia/Kolkata"));
+        ZonedDateTime schedCancelled = nowIst.minusMinutes(18);
+        String cancelDate = schedCancelled.toLocalDate().toString();
+
+        StationBoardTrainDto cancelledMemu = createScheduled(
+                "66043", "Arakkonam - Tiruchanur MEMU",
+                schedCancelled.toLocalTime(), schedCancelled.toLocalTime().plusMinutes(2), 1
+        );
+
+        DisruptionLookupHelper helper = mock(DisruptionLookupHelper.class);
+        TrainExceptionDTO exc = new TrainExceptionDTO(
+                "66043", "Arakkonam - Tiruchanur MEMU", "MEMU", cancelDate,
+                "AJJ", "Arakkonam Jn", "TCNR", "Tiruchanur",
+                "CANCELLED", "CANCELLED", "Train is Cancelled",
+                List.of(), nowIst.toString(), "DAILY", 80, 120, List.of()
+        );
+        when(helper.loadActiveIndex()).thenReturn(java.util.Map.of("66043", List.of(exc)));
+        when(helper.resolve(anyMap(), eq("66043"), anyString(), eq(true)))
+                .thenReturn(new DisruptionLookupHelper.ResolvedDisruption("CANCELLED", "Train is Cancelled", cancelDate));
+        ReflectionTestUtils.setField(stationServiceImpl, "disruptionLookupHelper", helper);
+
+        when(railwayDataProvider.getLiveStationBoardDetails(eq("KZJ"), anyInt())).thenReturn(null);
+        when(railwayDataProvider.getStationBoard("KZJ", true)).thenReturn(List.of(cancelledMemu));
+
+        LiveStationBoardResponse res = stationServiceImpl.getLiveStationBoardDetails("KZJ", 4, true);
+
+        assertNotNull(res);
+        assertEquals(1, res.trains().size(), "Cancelled train scheduled 18m ago must remain visible within 60m retention");
+        LiveStationBoardTrain t = res.trains().get(0);
+        assertEquals("66043", t.trainNumber());
+        assertEquals(StationTrainLiveStatus.STATUS_UNAVAILABLE, t.liveStatus());
+        assertEquals("CANCELLED", t.disruptionStatus());
+        verify(trainService, never()).getTrainLiveStatus(eq("66043"), anyString());
 
     }
 

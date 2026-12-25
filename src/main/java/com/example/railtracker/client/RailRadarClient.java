@@ -1745,8 +1745,18 @@ public class RailRadarClient {
                 String rawExpectedArrival = text(stop, "expectedArrival", "expectedArrivalTime");
                 String rawExpectedDeparture = text(stop, "expectedDeparture", "expectedDepartureTime");
                 String provenance = text(stop, "provenance");
+                String provLower = provenance != null ? provenance.trim().toLowerCase() : "";
+                boolean isNonActualProvenance = provLower.equals("predicted")
+                        || provLower.equals("estimated")
+                        || provLower.equals("calculated")
+                        || provLower.equals("inferred")
+                        || provLower.equals("projected")
+                        || provLower.equals("interpolated")
+                        || provLower.equals("scheduled")
+                        || provLower.equals("timetable")
+                        || provLower.equals("forecast");
                 boolean isUpcoming = stopStatus != null && (stopStatus.equalsIgnoreCase("upcoming") || stopStatus.equalsIgnoreCase("scheduled"));
-                boolean isPredicted = "predicted".equalsIgnoreCase(provenance) || isUpcoming;
+                boolean isPredicted = isNonActualProvenance || isUpcoming;
 
                 String confirmedActualArrival = null;
                 String confirmedActualDeparture = null;
@@ -2043,6 +2053,69 @@ public class RailRadarClient {
                         }
                     }
                     stations = normalizedStations;
+                }
+            }
+        }
+
+        // Consistency Guard: if RailRadar's currentLocation still reports AT_STATION / ARRIVED at currentCode
+        // and NO downstream stop has confirmed arrival/departure/passage, do NOT mark currentCode as DEPARTED
+        // or expose a stale/premature actualDeparture timestamp (e.g. 17405 sitting at KZJ with 0 km/h).
+        String currentLocStatusRaw = text(current, "status");
+        String currentLocStatusLower = currentLocStatusRaw != null ? currentLocStatusRaw.trim().toLowerCase() : "";
+        boolean currentLocClaimsAtStation = currentLocStatusLower.contains("at-station")
+                || currentLocStatusLower.contains("at_station")
+                || currentLocStatusLower.equals("arrived")
+                || currentLocStatusLower.contains("at station");
+        if (currentCode != null && currentLocClaimsAtStation && !stations.isEmpty()) {
+            int curStopListIdx = -1;
+            for (int i = 0; i < stations.size(); i++) {
+                RailRadarLiveStationStatus st = stations.get(i);
+                if (st.station() != null && currentCode.equalsIgnoreCase(st.station().code())) {
+                    curStopListIdx = i;
+                    break;
+                }
+            }
+            if (curStopListIdx >= 0) {
+                boolean anyDownstreamConfirmed = false;
+                for (int i = curStopListIdx + 1; i < stations.size(); i++) {
+                    RailRadarLiveStationStatus down = stations.get(i);
+                    String ds = down.status() != null ? down.status().toLowerCase() : "";
+                    if ((down.actualArrival() != null && !down.actualArrival().isBlank())
+                            || (down.actualDeparture() != null && !down.actualDeparture().isBlank())
+                            || ds.contains("arriv")
+                            || ds.contains("at-station")
+                            || ds.contains("at_station")
+                            || ds.contains("depart")
+                            || ds.contains("passed")) {
+                        anyDownstreamConfirmed = true;
+                        break;
+                    }
+                }
+                if (!anyDownstreamConfirmed) {
+                    RailRadarLiveStationStatus curItem = stations.get(curStopListIdx);
+                    String curStLower = curItem.status() != null ? curItem.status().toLowerCase() : "";
+                    if (curStLower.contains("depart") || (curItem.actualDeparture() != null && !curItem.actualDeparture().isBlank())) {
+                        String fallbackExpDep = (curItem.expectedDeparture() != null && !curItem.expectedDeparture().isBlank())
+                                ? curItem.expectedDeparture()
+                                : curItem.actualDeparture();
+                        List<RailRadarLiveStationStatus> fixedStations = new ArrayList<>(stations);
+                        fixedStations.set(curStopListIdx, new RailRadarLiveStationStatus(
+                                curItem.station(),
+                                curItem.sequence(),
+                                curItem.scheduledArrival(),
+                                curItem.scheduledDeparture(),
+                                curItem.actualArrival(),
+                                null,
+                                curItem.delayMinutes(),
+                                "at-station",
+                                curItem.isHalt(),
+                                curItem.platform(),
+                                curItem.expectedArrival(),
+                                fallbackExpDep,
+                                curItem.isPredicted()
+                        ));
+                        stations = fixedStations;
+                    }
                 }
             }
         }

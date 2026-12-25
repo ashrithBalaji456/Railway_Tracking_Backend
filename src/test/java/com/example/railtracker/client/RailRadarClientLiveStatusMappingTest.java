@@ -280,4 +280,116 @@ class RailRadarClientLiveStatusMappingTest {
         assertTrue(parsed.nextStationName().contains("Mancherial"));
         assertTrue(parsed.lastLocationInfo().contains("Short-Terminated"));
     }
+
+    @Test
+    void inStationTrainWithStaleDepartureIsHeldAtStationNotDeparted() throws Exception {
+        // Reproduces 17405 Krishna Express at Kazipet Jn (KZJ) with 0 km/h while RailRadar reports at-station
+        RailRadarClient client = clientWithFixedIstClock("2026-12-24T16:36:00Z"); // 22:06 IST
+
+        String json = """
+            {
+              "startDate": "2026-12-24",
+              "data": {
+                "trainNumber": "17405",
+                "trainName": "Krishna Express",
+                "runStatus": "running",
+                "delayMinutes": 289,
+                "currentLocation": {
+                  "stationCode": "KZJ",
+                  "stationName": "Kazipet Jn",
+                  "status": "at-station",
+                  "speed": 0
+                },
+                "nextHalt": {
+                  "stationCode": "GNP",
+                  "stationName": "Ghanpur"
+                },
+                "route": [
+                  {
+                    "sequence": 10,
+                    "stationCode": "WL",
+                    "stationName": "Warangal",
+                    "isHalt": true,
+                    "scheduledArrival": "16:54",
+                    "actualArrival": "21:40",
+                    "actualDeparture": "21:45",
+                    "status": "departed"
+                  },
+                  {
+                    "sequence": 11,
+                    "stationCode": "KZJ",
+                    "stationName": "Kazipet Jn",
+                    "isHalt": true,
+                    "scheduledArrival": "17:14",
+                    "scheduledDeparture": "17:15",
+                    "actualArrival": "21:59",
+                    "actualDeparture": "22:03",
+                    "status": "departed",
+                    "delayMinutes": 289
+                  },
+                  {
+                    "sequence": 12,
+                    "stationCode": "GNP",
+                    "stationName": "Ghanpur",
+                    "isHalt": true,
+                    "scheduledArrival": "17:44",
+                    "expectedArrival": "22:24",
+                    "status": "upcoming"
+                  }
+                ]
+              }
+            }
+            """;
+
+        RailRadarTrainLiveStatus parsed = client.parseLiveStatusForTest("17405", mapper.readTree(json));
+
+        assertNotNull(parsed);
+        var kzj = parsed.stations().get(1);
+        assertEquals("KZJ", kzj.station().code());
+        assertEquals("at-station", kzj.status());
+        assertEquals("21:59", kzj.actualArrival());
+        assertNull(kzj.actualDeparture(), "Premature actualDeparture must be cleared while currentLocation is at-station");
+        assertEquals("22:03", kzj.expectedDeparture());
+    }
+
+    @Test
+    void estimatedProvenanceDepartureIsTreatedAsExpectedNotActual() throws Exception {
+        RailRadarClient client = clientWithFixedIstClock("2026-12-24T16:36:00Z");
+
+        String json = """
+            {
+              "startDate": "2026-12-24",
+              "data": {
+                "trainNumber": "17405",
+                "trainName": "Krishna Express",
+                "runStatus": "running",
+                "delayMinutes": 289,
+                "currentLocation": {
+                  "stationCode": "KZJ",
+                  "stationName": "Kazipet Jn",
+                  "status": "running",
+                  "speed": 0
+                },
+                "route": [
+                  {
+                    "sequence": 11,
+                    "stationCode": "KZJ",
+                    "stationName": "Kazipet Jn",
+                    "isHalt": true,
+                    "scheduledArrival": "17:14",
+                    "actualArrival": "21:59",
+                    "actualDeparture": "22:03",
+                    "provenance": "estimated",
+                    "status": "departed"
+                  }
+                ]
+              }
+            }
+            """;
+
+        RailRadarTrainLiveStatus parsed = client.parseLiveStatusForTest("17405", mapper.readTree(json));
+        var kzj = parsed.stations().get(0);
+        assertNull(kzj.actualDeparture(), "Estimated provenance must never be promoted to confirmed actualDeparture");
+        assertEquals("22:03", kzj.expectedDeparture());
+    }
 }

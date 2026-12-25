@@ -35,7 +35,7 @@ public class TrainDisruptionServiceImpl implements TrainDisruptionService {
 
     private static final Logger logger = LoggerFactory.getLogger(TrainDisruptionServiceImpl.class);
     private static final ZoneId IST_ZONE = ZoneId.of("Asia/Kolkata");
-    private static final long DB_FRESHNESS_HOURS = 6L;
+    private static final long DB_FRESHNESS_HOURS = 2L;
     private static final Pattern DIVERSION_SPAN_PATTERN = Pattern.compile(
             "(?:between|from)\\s*:?\\s*([^(|;]+?(?:\\([A-Z0-9]{1,6}\\))?)\\s+(?:to|-|and)\\s+([^(|;]+?(?:\\([A-Z0-9]{1,6}\\))?)(?:\\s+via|\\s*$|\\.|,|\\]|\\|)",
             Pattern.CASE_INSENSITIVE

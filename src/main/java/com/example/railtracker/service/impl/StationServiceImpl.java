@@ -135,7 +135,11 @@ public class StationServiceImpl implements StationService {
 
     private static final int MAX_LIVE_PROBES_PER_REFRESH = 4;
 
+    private static final int MAX_DELAYED_LIVE_PROBES_PER_REFRESH = 2;
+
     private static final int MAX_RESCHEDULED_LIVE_PROBES_PER_REFRESH = 2;
+
+    private static final long CANCELLED_BOARD_RETENTION_MINUTES = 60L;
 
     private static final long CLEARED_PAST_TRAIN_TTL_MS = 12L * 60L * 60L * 1000L;
 
@@ -621,6 +625,34 @@ public class StationServiceImpl implements StationService {
 
             Integer fallbackRescheduledDelay) {
 
+        return tryBuildScheduledCandidate(sbt, candDate, schedTime, expectedJourneyDate, stationCode,
+                live, refStart, refEnd, timeFmt, fallbackRescheduledDelay, null);
+    }
+
+    private LiveStationBoardResponse.LiveStationBoardTrain tryBuildScheduledCandidate(
+
+            StationBoardTrainDto sbt,
+
+            LocalDate candDate,
+
+            LocalTime schedTime,
+
+            String expectedJourneyDate,
+
+            String stationCode,
+
+            TrainLiveStatusDto live,
+
+            ZonedDateTime refStart,
+
+            ZonedDateTime refEnd,
+
+            DateTimeFormatter timeFmt,
+
+            Integer fallbackRescheduledDelay,
+
+            DisruptionLookupHelper.ResolvedDisruption disruption) {
+
         if (live != null && live.startDate() != null && !live.startDate().isBlank()) {
 
             try {
@@ -641,22 +673,29 @@ public class StationServiceImpl implements StationService {
 
         }
 
+        boolean isKnownFullCancel = disruption != null
+                && disruption.status() != null
+                && disruption.status().toUpperCase().contains("CANCEL")
+                && !disruption.status().toUpperCase().contains("PARTIAL");
+
         StationPassType passType = Boolean.TRUE.equals(sbt.isHalt()) ? StationPassType.STOPPING
                 : StationPassType.PASS_THROUGH;
 
         LiveTelemetryState state = resolveFromLiveDto(
 
-                live, stationCode, passType, StationTrainLiveStatus.SCHEDULED,
+                live, stationCode, passType,
+                isKnownFullCancel ? StationTrainLiveStatus.STATUS_UNAVAILABLE : StationTrainLiveStatus.SCHEDULED,
 
                 null, null, null, null, null, sbt.platform(), refStart
 
         );
 
-        StationTrainLiveStatus status = state.status();
+        StationTrainLiveStatus status = isKnownFullCancel ? StationTrainLiveStatus.STATUS_UNAVAILABLE : state.status();
 
-        Integer delay = state.delay();
+        Integer delay = isKnownFullCancel ? null : state.delay();
 
-        if ((delay == null || delay <= 0)
+        if (!isKnownFullCancel
+                && (delay == null || delay <= 0)
                 && fallbackRescheduledDelay != null
                 && fallbackRescheduledDelay > 0
                 && status != StationTrainLiveStatus.ARRIVED
@@ -665,9 +704,9 @@ public class StationServiceImpl implements StationService {
             delay = fallbackRescheduledDelay;
         }
 
-        String actArr = state.actArr();
+        String actArr = isKnownFullCancel ? null : state.actArr();
 
-        String actDep = state.actDep();
+        String actDep = isKnownFullCancel ? null : state.actDep();
 
         String platform = state.platform();
 
@@ -685,7 +724,12 @@ public class StationServiceImpl implements StationService {
 
         if (!isConfirmedActiveOrRecent) {
 
-            if (isScheduledEarlier) {
+            if (isKnownFullCancel) {
+                if (candPassage.isBefore(refStart.minusMinutes(CANCELLED_BOARD_RETENTION_MINUTES))
+                        || candPassage.isAfter(refEnd)) {
+                    return null;
+                }
+            } else if (isScheduledEarlier) {
 
                 if (delay == null || delay <= 0)
                     return null;
@@ -755,7 +799,10 @@ public class StationServiceImpl implements StationService {
 
                 passType, schArr, schDep, expArr, expDep,
 
-                delay, platform, status, sbt.runningDays(), actArr, actDep, expectedJourneyDate
+                delay, platform, status, sbt.runningDays(), actArr, actDep, expectedJourneyDate,
+                sbt.rakeType(),
+                disruption != null ? disruption.status() : null,
+                disruption != null ? disruption.message() : null
 
         );
 
@@ -1659,6 +1706,7 @@ public class StationServiceImpl implements StationService {
             LocalDate baseDate = refStart.toLocalDate();
 
             List<PendingLiveProbe> pendingProbes = new ArrayList<>();
+            List<PendingLiveProbe> delayedStoppingProbes = new ArrayList<>();
             List<PendingLiveProbe> rescheduledProbes = new ArrayList<>();
 
             for (StationBoardTrainDto sbt : scheduledTrains) {
@@ -1752,9 +1800,16 @@ public class StationServiceImpl implements StationService {
                             && !effectivePassage.isBefore(refStart.minusMinutes(2))
                             && !effectivePassage.isAfter(refEnd);
 
-                    if (cachedLive == null && isPastEffective && !isReschedStillInsideWindow) {
+                    boolean knownFullCancel = dis != null
+                            && dis.status() != null
+                            && dis.status().toUpperCase().contains("CANCEL")
+                            && !dis.status().toUpperCase().contains("PARTIAL");
+                    boolean isCancelledInWindow = knownFullCancel
+                            && !candPassage.isBefore(refStart.minusMinutes(CANCELLED_BOARD_RETENTION_MINUTES))
+                            && !candPassage.isAfter(refEnd);
 
-                        boolean knownFullCancel = dis != null && "CANCELLED".equalsIgnoreCase(dis.status());
+                    if (cachedLive == null && isPastEffective && !isReschedStillInsideWindow && !isCancelledInWindow) {
+
                         if (!knownFullCancel && !isPastTrainClearedForStation(stationCode, normNum, expectedJourneyDate)) {
 
                             long minsInPast = Duration.between(effectivePassage, refStart).toMinutes();
@@ -1765,6 +1820,11 @@ public class StationServiceImpl implements StationService {
                                     rescheduledProbes.add(new PendingLiveProbe(
                                             sbt, candDate, schedTime, candPassage,
                                             expectedJourneyDate, compKey, jKey, 0, minsInPast, reschedDelay
+                                    ));
+                                } else if (Boolean.TRUE.equals(sbt.isHalt()) && minsInPast > 240L) {
+                                    delayedStoppingProbes.add(new PendingLiveProbe(
+                                            sbt, candDate, schedTime, candPassage,
+                                            expectedJourneyDate, compKey, jKey, 1, minsInPast, null
                                     ));
                                 } else {
                                     int stopPriority = Boolean.TRUE.equals(sbt.isHalt()) ? 1 : 2;
@@ -1786,7 +1846,7 @@ public class StationServiceImpl implements StationService {
 
                             sbt, candDate, schedTime, expectedJourneyDate, stationCode,
 
-                            cachedLive, refStart, refEnd, timeFmt, reschedDelay
+                            cachedLive, refStart, refEnd, timeFmt, reschedDelay, dis
 
                     );
 
@@ -1823,10 +1883,19 @@ public class StationServiceImpl implements StationService {
                 );
             }
 
-            // Pass 2B: Execute prioritized normal/delayed live probes (stopping first, closest first)
+            // Pass 2B: Execute prioritized normal/recent live probes (stopping first, closest first)
             if (liveLookupsRemaining > 0 && trainService != null && !pendingProbes.isEmpty()) {
                 executePastCandidateProbes(
                         pendingProbes, liveLookupsRemaining, stationCode,
+                        refStart, refEnd, timeFmt, presentTrainKeys, candidateTrains
+                );
+            }
+
+            // Pass 2C: Dedicated lane for deeply delayed stopping trains (4h..12h past schedule)
+            // so busy junctions like KZJ never starve late Express/SF trains (e.g. 4h 45m late 17405).
+            if (trainService != null && !delayedStoppingProbes.isEmpty()) {
+                executePastCandidateProbes(
+                        delayedStoppingProbes, MAX_DELAYED_LIVE_PROBES_PER_REFRESH, stationCode,
                         refStart, refEnd, timeFmt, presentTrainKeys, candidateTrains
                 );
             }
@@ -1989,23 +2058,40 @@ public class StationServiceImpl implements StationService {
 
                     }
 
+                    String resolvedDisStatus = t.disruptionStatus();
+                    String resolvedDisMsg = t.disruptionMessage();
+                    DisruptionLookupHelper.ResolvedDisruption resolvedDis = null;
+                    if (!liveDisruptionIdx.isEmpty() && disruptionLookupHelper != null && t.trainNumber() != null) {
+                        resolvedDis = disruptionLookupHelper.resolve(
+                                liveDisruptionIdx, t.trainNumber().trim(), effectiveJourneyDate, true);
+                        if (resolvedDis != null) {
+                            resolvedDisStatus = resolvedDis.status();
+                            resolvedDisMsg = resolvedDis.message();
+                        }
+                    }
+
                     if ((delay == null || delay <= 0)
                             && resolvedStatus != StationTrainLiveStatus.ARRIVED
                             && resolvedStatus != StationTrainLiveStatus.AT_STATION
                             && resolvedStatus != StationTrainLiveStatus.DEPARTED
-                            && !liveDisruptionIdx.isEmpty()
-                            && disruptionLookupHelper != null
-                            && t.trainNumber() != null) {
+                            && resolvedDis != null) {
                         LocalTime schRef = parseLocalTime(t.scheduledArrival());
                         if (schRef == null) {
                             schRef = parseLocalTime(t.scheduledDeparture());
                         }
-                        DisruptionLookupHelper.ResolvedDisruption dis = disruptionLookupHelper.resolve(
-                                liveDisruptionIdx, t.trainNumber().trim(), effectiveJourneyDate, true);
-                        Integer reschedDelay = DisruptionLookupHelper.resolveRescheduledDelayMinutes(dis, schRef);
+                        Integer reschedDelay = DisruptionLookupHelper.resolveRescheduledDelayMinutes(resolvedDis, schRef);
                         if (reschedDelay != null && reschedDelay > 0) {
                             delay = reschedDelay;
                         }
+                    }
+
+                    if (resolvedDisStatus != null
+                            && resolvedDisStatus.toUpperCase().contains("CANCEL")
+                            && !resolvedDisStatus.toUpperCase().contains("PARTIAL")) {
+                        resolvedStatus = StationTrainLiveStatus.STATUS_UNAVAILABLE;
+                        actArr = null;
+                        actDep = null;
+                        delay = null;
                     }
 
                     // Precedence 1: Confirmed departure telemetry -> DEPARTED
@@ -2115,7 +2201,13 @@ public class StationServiceImpl implements StationService {
 
                             actDep,
 
-                            effectiveJourneyDate
+                            effectiveJourneyDate,
+
+                            t.rakeType(),
+
+                            resolvedDisStatus,
+
+                            resolvedDisMsg
 
                 );
 
@@ -2636,11 +2728,21 @@ public class StationServiceImpl implements StationService {
 
             }
 
+            case STATUS_UNAVAILABLE: {
+
+                ZonedDateTime passageTime = resolvePassageDateTime(t, nowIst);
+
+                String disUpper = t.disruptionStatus() != null ? t.disruptionStatus().toUpperCase() : "";
+                boolean isFullCancel = disUpper.contains("CANCEL") && !disUpper.contains("PARTIAL");
+                long pastGraceMins = isFullCancel ? CANCELLED_BOARD_RETENTION_MINUTES : 2L;
+
+                return !passageTime.isBefore(nowIst.minusMinutes(pastGraceMins)) && !passageTime.isAfter(windowEnd);
+
+            }
+
             case SCHEDULED:
 
             case NOT_STARTED:
-
-            case STATUS_UNAVAILABLE:
 
             case UNKNOWN:
 
