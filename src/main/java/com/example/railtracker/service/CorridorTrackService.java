@@ -21,14 +21,16 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /**
  * India-wide physical block-section track-count resolver backed by OpenStreetMap Overpass API
  * and permanently cached in PostgreSQL (`corridor_track_segments`).
  *
- * Zero RailRadar quota used. At most 1 Overpass bbox call per unseen corridor (with mirror
- * fallback, 6s timeout, and 5-minute error cooldown). Falls back honestly to `AUTO` (2-track
- * schematic) whenever OSM geometry is unavailable or ambiguous — never guesses `1` vs `3` vs `4`.
+ * Zero RailRadar quota used. At most 1 Overpass bbox/union call per unseen corridor (with mirror
+ * fallback, 10m error cooldown, and 180-day in-place DB refresh). Falls back honestly to `AUTO`
+ * (2-track schematic) whenever OSM geometry is unavailable or ambiguous — never guesses `1` vs `3` vs `4`.
  */
 @Service
 public class CorridorTrackService {
@@ -36,9 +38,10 @@ public class CorridorTrackService {
     private static final Logger logger = LoggerFactory.getLogger(CorridorTrackService.class);
     private static final String[] OVERPASS_ENDPOINTS = {
             "https://overpass-api.de/api/interpreter",
-            "https://overpass.kumi.systems/api/interpreter"
+            "https://overpass.kumi.systems/api/interpreter",
+            "https://overpass.private.coffee/api/interpreter"
     };
-    private static final long ERROR_COOLDOWN_MS = 5 * 60 * 1000L;
+    private static final long ERROR_COOLDOWN_MS = 10 * 60 * 1000L;
     private static final long CACHE_REFRESH_DAYS = 180L;
     private static final double MAX_BBOX_SPAN_DEG = 1.25;
     private static final int MAX_BOXES_PER_UNION_QUERY = 18;
@@ -53,6 +56,12 @@ public class CorridorTrackService {
     private final ObjectMapper objectMapper;
     private final HttpClient httpClient;
     private final Map<String, Long> errorCooldownUntilMs = new ConcurrentHashMap<>();
+    private final Set<String> inFlightKeys = ConcurrentHashMap.newKeySet();
+    private final ExecutorService asyncWarmExecutor = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "corridor-osm-warm");
+        t.setDaemon(true);
+        return t;
+    });
 
     public record GeoPoint(double lat, double lon) {}
     public record RailWay(long id, List<GeoPoint> geometry) {}
@@ -65,6 +74,78 @@ public class CorridorTrackService {
         this.httpClient = HttpClient.newBuilder()
                 .connectTimeout(Duration.ofSeconds(4))
                 .build();
+    }
+
+    /**
+     * Non-blocking variant for live API requests: reads cached PostgreSQL rows immediately (<5ms),
+     * returns `AUTO` for unseen pairs without blocking the caller on slow Overpass mirrors, and
+     * queues a deduplicated background fetch to populate PostgreSQL permanently when Overpass responds.
+     */
+    public List<CorridorSegmentDto> resolveSegmentsNonBlocking(List<RouteStationDto> stops) {
+        if (stops == null || stops.size() < 2) return List.of();
+
+        int segCount = stops.size() - 1;
+        List<String> keys = new ArrayList<>(segCount);
+        for (int i = 0; i < segCount; i++) {
+            keys.add(canonicalKey(stops.get(i).stationCode(), stops.get(i + 1).stationCode()));
+        }
+
+        Map<String, CorridorTrackSegment> cachedByKey = new HashMap<>();
+        if (segmentRepository != null) {
+            try {
+                for (CorridorTrackSegment row : segmentRepository.findBySegmentKeyIn(keys)) {
+                    if (row != null && row.getSegmentKey() != null) {
+                        cachedByKey.put(row.getSegmentKey(), row);
+                    }
+                }
+            } catch (Exception e) {
+                logger.debug("CorridorTrackSegment DB read skipped: {}", e.getMessage());
+            }
+        }
+
+        long now = System.currentTimeMillis();
+        Instant staleCutoff = Instant.now().minus(Duration.ofDays(CACHE_REFRESH_DAYS));
+        List<String> needsWarmKeys = new ArrayList<>();
+        List<CorridorSegmentDto> out = new ArrayList<>(segCount);
+        for (int i = 0; i < segCount; i++) {
+            String from = norm(stops.get(i).stationCode());
+            String to = norm(stops.get(i + 1).stationCode());
+            String key = keys.get(i);
+            CorridorTrackSegment row = cachedByKey.get(key);
+            if (row != null && row.getTrackCount() != null && row.getTrackCount() >= 1) {
+                out.add(new CorridorSegmentDto(from, to, Math.min(4, row.getTrackCount()), "OSM"));
+                Instant updated = row.getUpdatedAt();
+                if (updated != null && !updated.isAfter(staleCutoff)
+                        && !isCoolingDown(key, now) && inFlightKeys.add(key)) {
+                    needsWarmKeys.add(key);
+                }
+            } else {
+                out.add(new CorridorSegmentDto(from, to, DEFAULT_AUTO_TRACKS, "AUTO"));
+                if (hasValidCoord(stops.get(i)) && hasValidCoord(stops.get(i + 1))
+                        && !isCoolingDown(key, now) && inFlightKeys.add(key)) {
+                    needsWarmKeys.add(key);
+                }
+            }
+        }
+
+        if (!needsWarmKeys.isEmpty()) {
+            List<RouteStationDto> snapshot = List.copyOf(stops);
+            asyncWarmExecutor.submit(() -> {
+                try {
+                    resolveSegments(snapshot);
+                } catch (Exception e) {
+                    logger.info("[CorridorTracks] Async Overpass warm failed: {}", e.getMessage());
+                } finally {
+                    inFlightKeys.removeAll(needsWarmKeys);
+                }
+            });
+        }
+        return out;
+    }
+
+    private boolean isCoolingDown(String key, long nowMs) {
+        Long cooldownUntil = errorCooldownUntilMs.get(key);
+        return cooldownUntil != null && nowMs < cooldownUntil;
     }
 
     /**
@@ -268,18 +349,18 @@ public class CorridorTrackService {
             try {
                 HttpRequest req = HttpRequest.newBuilder()
                         .uri(URI.create(endpoint + "?data=" + encoded))
-                        .timeout(Duration.ofSeconds(6))
+                        .timeout(Duration.ofSeconds(10))
                         .header("User-Agent", "RailTrackIndia/1.0")
                         .GET()
                         .build();
                 HttpResponse<String> resp = httpClient.send(req, HttpResponse.BodyHandlers.ofString());
                 if (resp.statusCode() != 200) {
-                    logger.debug("[CorridorTracks] Overpass {} returned HTTP {}", endpoint, resp.statusCode());
+                    logger.info("[CorridorTracks] Overpass {} returned HTTP {}", endpoint, resp.statusCode());
                     continue;
                 }
                 return parseOverpassWays(resp.body());
             } catch (Exception e) {
-                logger.debug("[CorridorTracks] Overpass {} failed: {}", endpoint, e.getMessage());
+                logger.info("[CorridorTracks] Overpass {} failed: {}", endpoint, e.getMessage());
             }
         }
         return null;

@@ -233,4 +233,68 @@ class TrainCorridorServiceTest {
         assertTrue(dto.trains().stream().noneMatch(t -> t.trainNumber().equals("22222")));
         assertTrue(dto.trains().stream().noneMatch(t -> t.trainNumber().equals("33333")));
     }
+
+    @Test
+    void resolvesHubLiveDirectionGeoVectorOriginatingAndMmtsBadge() {
+        TrainService trainService = mock(TrainService.class);
+        StationService stationService = mock(StationService.class);
+        TrainStationRepository tsRepo = mock(TrainStationRepository.class);
+        com.example.railtracker.repository.StationRepository stRepo = mock(com.example.railtracker.repository.StationRepository.class);
+        ConcurrentMapCacheManager cacheManager = new ConcurrentMapCacheManager("train:live");
+
+        // Corridor travels SOUTH -> NORTH (lat 17.35 -> 17.45)
+        List<RouteStationDto> stops = List.of(
+                new RouteStationDto("HYB", "Hyderabad", 1, LocalTime.of(18, 0), LocalTime.of(18, 2), 1, 1, 2, "STOPPING", true, 17.39, 78.47, 0.0, 60.0),
+                new RouteStationDto("KQD", "Khairatabad", 2, LocalTime.of(18, 10), LocalTime.of(18, 11), 1, 1, 1, "STOPPING", true, 17.41, 78.46, 3.0, 60.0),
+                new RouteStationDto("SC", "Secunderabad", 3, LocalTime.of(18, 20), LocalTime.of(18, 25), 1, 1, 5, "STOPPING", true, 17.44, 78.50, 10.0, 60.0)
+        );
+        when(trainService.getTrainRoute("12760")).thenReturn(new TrainRouteDto(
+                "12760", "Charminar SF", "Superfast Express", "HYB", "TBM", 790, 800, "DAILY", null, stops
+        ));
+        cacheManager.getCache("train:live").put("12760_current", new TrainLiveStatusDto(
+                "12760", "Charminar SF", "RUNNING", "KQD", "Khairatabad", "SC", "Secunderabad", 0,
+                17.41, 78.46, 40.0, 3.0, 7.0, "At Khairatabad", LocalDateTime.now(),
+                List.of(new TrainLiveStatusDto.StationStatusDto("KQD", "Khairatabad", 2, "18:10", "18:11", "18:10", null, 0, "AT_STATION", true, "1"))
+        ));
+
+        Station sSc = mkStation("SC", "Secunderabad", "NSG1");
+        sSc.setLatitude(17.44);
+        sSc.setLongitude(78.50);
+        Station sNorth = mkStation("KZJ", "Kazipet", "NSG2");
+        sNorth.setLatitude(17.98);
+        sNorth.setLongitude(79.51);
+        Station sSouth = mkStation("KCG", "Kacheguda", "NSG2");
+        sSouth.setLatitude(17.38);
+        sSouth.setLongitude(78.50);
+
+        when(tsRepo.findByStationCodesWithDetails(anyCollection())).thenReturn(List.of(
+                mkTs(mkTrain("47218", "Secunderabad - Falaknuma MMTS", "Suburban", "DAILY"), sSc, 1, LocalTime.of(18, 30), LocalTime.of(18, 35))
+        ));
+        when(stRepo.findByStationCodeIn(anyCollection())).thenReturn(List.of(sSc, sNorth, sSouth));
+
+        // 1) MMTS train originating at SC -> badge "MMTS", pinned AT SC (pos 2.0), "Starting at SECUNDERABAD"
+        // 2) Opposite-direction train heading NORTH -> SOUTH (KZJ -> KCG) -> geo vector dot < 0 => CROSSING (-1)
+        when(stationService.getStationLiveBoard(eq("SC"), eq(2), eq("ALL"))).thenReturn(List.of(
+                new StationBoardTrainDto("47218", "Secunderabad - Falaknuma MMTS", "Suburban", "DAILY", "SC", "KCG",
+                        LocalTime.of(18, 30), LocalTime.of(18, 35), null, null, 0, "STOPPING", true, "UPCOMING", 1, 1, "2", "TRAINSET"),
+                new StationBoardTrainDto("17012", "Kazipet - Kacheguda Exp", "Mail/Express", "DAILY", "KZJ", "KCG",
+                        LocalTime.of(18, 40), LocalTime.of(18, 45), null, null, 10, "STOPPING", true, "UPCOMING", 1, 1, "4", "ICF")
+        ));
+
+        TrainCorridorService svc = new TrainCorridorService(trainService, stationService, tsRepo, cacheManager, null, stRepo);
+        TrainCorridorDto dto = svc.getTrainCorridor("12760", "KQD", 4, null, LocalDate.of(2026, 12, 25), LocalTime.of(18, 12));
+
+        CorridorTrainDto mmts = dto.trains().stream().filter(t -> t.trainNumber().equals("47218")).findFirst().orElseThrow();
+        assertEquals("MMTS", mmts.categoryBadge());
+        assertEquals(2.0, mmts.corridorPos(), 0.01);
+        assertTrue(mmts.locationLabel().startsWith("Starting at "));
+
+        CorridorTrainDto opp = dto.trains().stream().filter(t -> t.trainNumber().equals("17012")).findFirst().orElseThrow();
+        assertEquals(-1, opp.directionSign());
+        assertEquals("CROSSING", opp.relation());
+        assertFalse(opp.locationLabel().contains("KHAIRATABAD"), "Unconfirmed adjacent stop must not be invented");
+
+        // Verify Suburban fallback badge
+        assertEquals("SUB", TrainCorridorService.toCategoryBadge("Suburban", "City Local"));
+    }
 }

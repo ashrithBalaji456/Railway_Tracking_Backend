@@ -2,6 +2,7 @@ package com.example.railtracker.controller;
 
 import com.example.railtracker.dto.TrainLiveStatusDto;
 import com.example.railtracker.service.TrainService;
+import jakarta.servlet.http.HttpServletResponse;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.http.MediaType;
@@ -28,8 +29,13 @@ public class LiveUpdatesController {
     @GetMapping(value = "/{trainNumber}", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
     public SseEmitter streamLiveUpdates(
             @PathVariable String trainNumber,
-            @RequestParam(value = "journeyDate", required = false) String journeyDate) {
+            @RequestParam(value = "journeyDate", required = false) String journeyDate,
+            HttpServletResponse response) {
         logger.info("Client connected to stream live updates for train: {} with journeyDate: {}", trainNumber, journeyDate);
+        if (response != null) {
+            response.setHeader("X-Accel-Buffering", "no");
+            response.setHeader("Cache-Control", "no-cache, no-transform");
+        }
         
         // Timeout set to 5 minutes (300,000 ms)
         SseEmitter emitter = new SseEmitter(300000L);

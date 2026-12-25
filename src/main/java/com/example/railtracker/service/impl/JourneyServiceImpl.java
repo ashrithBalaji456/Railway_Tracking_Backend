@@ -261,15 +261,13 @@ public class JourneyServiceImpl implements JourneyService {
                         );
 
                         double dist = Math.abs((dHalt.getDistance() != null ? dHalt.getDistance() : 0.0) - (sHalt.getDistance() != null ? sHalt.getDistance() : 0.0));
-                        if (dist <= 0) {
-                            dist = Math.round((duration / 60.0) * 55.0 * 10.0) / 10.0;
-                        }
+                        Double realDist = dist > 0.0 ? Math.round(dist * 10.0) / 10.0 : null;
 
                         seenTrainKeys.add(sHalt.getTrain().getTrainNumber());
                         options.add(new JourneyOptionDto(
                                 true,
                                 sHalt.getTrain().getTrainNumber(),
-                                sHalt.getTrain().getTrainName(),
+                                normalizeTrainName(sHalt.getTrain().getTrainName()),
                                 src,
                                 sHalt.getStation().getStationName(),
                                 sHalt.getDepartureTime(),
@@ -281,9 +279,9 @@ public class JourneyServiceImpl implements JourneyService {
                                 duration,
                                 trainRunDays,
                                 null,
-                                dist,
+                                realDist,
                                 null,
-                                dist,
+                                realDist,
                                 null, null, null, null, null, null,
                                 originDate1 != null ? originDate1.toString() : null,
                                 null
@@ -483,11 +481,10 @@ public class JourneyServiceImpl implements JourneyService {
 
                         ScoredOption existing = trainDeduplicationMap.get(t.trainNumber());
                         if (existing == null || score > existing.score()) {
-                            double dist = Math.round((t.durationMinutes() / 60.0) * 55.0 * 10.0) / 10.0;
                             JourneyOptionDto opt = new JourneyOptionDto(
                                     true,
                                     t.trainNumber(),
-                                    t.trainName(),
+                                    normalizeTrainName(t.trainName()),
                                     sCode,
                                     fromName,
                                     t.departureTime(),
@@ -499,9 +496,9 @@ public class JourneyServiceImpl implements JourneyService {
                                     t.durationMinutes(),
                                     t.runningDays(),
                                     null,
-                                    dist,
                                     null,
-                                    dist
+                                    null,
+                                    null
                             );
                             trainDeduplicationMap.put(t.trainNumber(), new ScoredOption(opt, score));
                         }
@@ -570,6 +567,23 @@ public class JourneyServiceImpl implements JourneyService {
             return options;
         }
         try {
+            // Build real observed rail-distance map per (origin, destination) pair so trains missing
+            // distance inherit the real rail distance of that exact corridor instead of fake 55 km/h.
+            Map<String, List<Double>> realDistsByPair = new HashMap<>();
+            for (JourneyOptionDto opt : options) {
+                if (opt.direct() && opt.totalDistanceKm() != null && opt.totalDistanceKm() > 0.0
+                        && opt.originStationCode() != null && opt.destinationStationCode() != null) {
+                    String pk = opt.originStationCode().trim().toUpperCase() + "|" + opt.destinationStationCode().trim().toUpperCase();
+                    realDistsByPair.computeIfAbsent(pk, k -> new ArrayList<>()).add(opt.totalDistanceKm());
+                }
+            }
+            Map<String, Double> medianDistByPair = new HashMap<>();
+            for (Map.Entry<String, List<Double>> e : realDistsByPair.entrySet()) {
+                List<Double> vals = e.getValue();
+                Collections.sort(vals);
+                medianDistByPair.put(e.getKey(), vals.get(vals.size() / 2));
+            }
+
             Map<String, String> rakeByNum = new HashMap<>();
             if (trainRepository != null) {
                 Set<String> nums = new HashSet<>();
@@ -656,6 +670,20 @@ public class JourneyServiceImpl implements JourneyService {
                 String d2Status = dis2 != null ? dis2.status() : opt.secondTrainDisruptionStatus();
                 String d2Msg = dis2 != null ? dis2.message() : opt.secondTrainDisruptionMessage();
 
+                String normName1 = normalizeTrainName(opt.firstTrainName());
+                String normName2 = normalizeTrainName(opt.secondTrainName());
+                Double firstDist = opt.firstLegDistanceKm();
+                Double totalDist = opt.totalDistanceKm();
+                if (opt.direct() && (totalDist == null || totalDist <= 0.0)
+                        && opt.originStationCode() != null && opt.destinationStationCode() != null) {
+                    String pk = opt.originStationCode().trim().toUpperCase() + "|" + opt.destinationStationCode().trim().toUpperCase();
+                    Double realPairDist = medianDistByPair.get(pk);
+                    if (realPairDist != null && realPairDist > 0.0) {
+                        firstDist = realPairDist;
+                        totalDist = realPairDist;
+                    }
+                }
+
                 if (Objects.equals(finalR1, opt.firstTrainRakeType())
                         && Objects.equals(finalR2, opt.secondTrainRakeType())
                         && Objects.equals(d1Status, opt.firstTrainDisruptionStatus())
@@ -663,19 +691,22 @@ public class JourneyServiceImpl implements JourneyService {
                         && Objects.equals(d2Status, opt.secondTrainDisruptionStatus())
                         && Objects.equals(d2Msg, opt.secondTrainDisruptionMessage())
                         && Objects.equals(resolvedJDate1, opt.firstTrainJourneyDate())
-                        && Objects.equals(resolvedJDate2, opt.secondTrainJourneyDate())) {
+                        && Objects.equals(resolvedJDate2, opt.secondTrainJourneyDate())
+                        && Objects.equals(normName1, opt.firstTrainName())
+                        && Objects.equals(normName2, opt.secondTrainName())
+                        && Objects.equals(totalDist, opt.totalDistanceKm())) {
                     return opt;
                 }
 
                 return new JourneyOptionDto(
-                        opt.direct(), opt.firstTrainNumber(), opt.firstTrainName(),
+                        opt.direct(), opt.firstTrainNumber(), normName1,
                         opt.originStationCode(), opt.originStationName(), opt.originDepartureTime(),
                         opt.destinationStationCode(), opt.destinationStationName(), opt.destinationArrivalTime(),
-                        opt.secondTrainNumber(), opt.secondTrainName(),
+                        opt.secondTrainNumber(), normName2,
                         opt.transferStationCode(), opt.transferStationName(), opt.transferArrivalTime(), opt.transferDepartureTime(),
                         opt.layoverMinutes(), opt.layoverWarning(), opt.totalDurationMinutes(),
                         opt.firstTrainRunDays(), opt.secondTrainRunDays(),
-                        opt.firstLegDistanceKm(), opt.secondLegDistanceKm(), opt.totalDistanceKm(),
+                        firstDist, opt.secondLegDistanceKm(), totalDist,
                         finalR1, finalR2, d1Status, d1Msg, d2Status, d2Msg,
                         resolvedJDate1, resolvedJDate2
                 );
@@ -684,6 +715,11 @@ public class JourneyServiceImpl implements JourneyService {
             logger.debug("Skipped DB rakeType/disruption enrichment for journey options: {}", e.getMessage());
             return options;
         }
+    }
+
+    private static String normalizeTrainName(String name) {
+        if (name == null) return null;
+        return name.trim().replaceFirst("(?i)^da-gama\\b", "Vasco-da-Gama");
     }
 
     /**

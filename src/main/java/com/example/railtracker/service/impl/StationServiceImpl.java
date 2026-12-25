@@ -47,6 +47,10 @@ import org.springframework.transaction.annotation.Transactional;
 
 import org.springframework.cache.annotation.Cacheable;
 
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.time.LocalDateTime;
 
 import java.time.LocalTime;
@@ -142,6 +146,12 @@ public class StationServiceImpl implements StationService {
     private static final long CANCELLED_BOARD_RETENTION_MINUTES = 60L;
 
     private static final long CLEARED_PAST_TRAIN_TTL_MS = 12L * 60L * 60L * 1000L;
+
+    private final ExecutorService liveProbeExecutor = Executors.newFixedThreadPool(4, r -> {
+        Thread t = new Thread(r, "station-live-probe");
+        t.setDaemon(true);
+        return t;
+    });
 
     private final ConcurrentHashMap<String, ConcurrentHashMap<String, SnapshotTrainEntry>> stationSnapshotLedger = new ConcurrentHashMap<>();
 
@@ -477,23 +487,41 @@ public class StationServiceImpl implements StationService {
         probes.sort(Comparator.comparingInt(PendingLiveProbe::priority)
                 .thenComparingLong(PendingLiveProbe::distanceMinutes));
 
-        int lookupsRemaining = maxProbes;
+        // Pick top eligible probes up to maxProbes, then run upstream live fetches in parallel
+        // (cuts busy-junction SC board latency from 8x2.5s ~20s down to ~3-5s with identical quota).
+        List<PendingLiveProbe> selected = new ArrayList<>(maxProbes);
         for (PendingLiveProbe probe : probes) {
-            if (lookupsRemaining <= 0) {
-                break;
-            }
-            if (presentTrainKeys.contains(probe.compKey()) || presentTrainKeys.contains(probe.jKey())) {
-                continue;
-            }
+            if (selected.size() >= maxProbes) break;
+            if (presentTrainKeys.contains(probe.compKey()) || presentTrainKeys.contains(probe.jKey())) continue;
+            selected.add(probe);
+        }
+        if (selected.isEmpty()) return;
+
+        List<CompletableFuture<TrainLiveStatusDto>> futures = new ArrayList<>(selected.size());
+        for (PendingLiveProbe probe : selected) {
+            String normNum = probe.sbt().trainNumber().trim().toUpperCase();
+            futures.add(CompletableFuture.supplyAsync(() -> {
+                try {
+                    return trainService.getTrainLiveStatus(normNum, probe.journeyStartDate());
+                } catch (Exception ex) {
+                    logger.debug("Priority past-candidate lookup for train {} failed: {}", normNum, ex.getMessage());
+                    return null;
+                }
+            }, liveProbeExecutor));
+        }
+
+        for (int i = 0; i < selected.size(); i++) {
+            PendingLiveProbe probe = selected.get(i);
             String normNum = probe.sbt().trainNumber().trim().toUpperCase();
             TrainLiveStatusDto probedLive = null;
             try {
-                probedLive = trainService.getTrainLiveStatus(normNum, probe.journeyStartDate());
-                lookupsRemaining--;
-                logger.info("Priority past-candidate lookup for train {} ({}) at {}: succeeded",
-                        normNum, probe.sbt().trainName(), stationCode);
+                probedLive = futures.get(i).get(8, TimeUnit.SECONDS);
+                if (probedLive != null) {
+                    logger.info("Priority past-candidate lookup for train {} ({}) at {}: succeeded",
+                            normNum, probe.sbt().trainName(), stationCode);
+                }
             } catch (Exception ex) {
-                logger.debug("Priority past-candidate lookup for train {} failed: {}", normNum, ex.getMessage());
+                logger.debug("Priority past-candidate lookup timed out/failed for {}: {}", normNum, ex.getMessage());
             }
 
             LiveStationBoardResponse.LiveStationBoardTrain candTrain = tryBuildScheduledCandidate(

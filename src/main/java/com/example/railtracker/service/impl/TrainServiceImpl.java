@@ -650,6 +650,9 @@ public class TrainServiceImpl implements TrainService {
         return loadTrainRoute(trainNumber);
     }
 
+    private static final long CORRUPT_ROUTE_RETRY_COOLDOWN_MS = 60 * 60 * 1000L;
+    private final Map<String, Long> corruptRouteRetryAfterMs = new ConcurrentHashMap<>();
+
     private TrainRouteDto loadTrainRoute(String trainNumber) {
         logger.debug("Retrieving route for train: {}", trainNumber);
 
@@ -664,6 +667,33 @@ public class TrainServiceImpl implements TrainService {
         List<TrainStation> cachedRoute = trainStationRepository.findByTrainNumberWithStationsOrderBySequenceNumberAsc(trainNumber);
 
         if (!cachedRoute.isEmpty()) {
+            boolean corrupted = isCorruptedOrStubRoute(train, cachedRoute);
+            long now = System.currentTimeMillis();
+            if (corrupted && now >= corruptRouteRetryAfterMs.getOrDefault(trainNumber, 0L)) {
+                corruptRouteRetryAfterMs.put(trainNumber, now + CORRUPT_ROUTE_RETRY_COOLDOWN_MS);
+                try {
+                    logger.info("Detected stale/stub DB route for {} ({} stops, dest={}); refreshing from provider.",
+                            trainNumber, cachedRoute.size(), train.getDestinationStation());
+                    TrainRouteDto refreshed = railwayDataProvider.getTrainRoute(trainNumber);
+                    if (refreshed != null && refreshed.stations() != null && !refreshed.stations().isEmpty()) {
+                        double newLastDist = refreshed.stations().get(refreshed.stations().size() - 1).distance() != null
+                                ? refreshed.stations().get(refreshed.stations().size() - 1).distance() : 0.0;
+                        if (refreshed.stations().size() > cachedRoute.size() || newLastDist > 0.0) {
+                            trainStationRepository.deleteAll(cachedRoute);
+                            if (entityManager != null) entityManager.flush();
+                            persistRouteStationsBatched(train, refreshed.stations());
+                            if (newLastDist > 0.0 && (train.getDistance() == null || train.getDistance() <= 0)) {
+                                train.setDistance((int) Math.round(newLastDist));
+                                trainRepository.save(train);
+                            }
+                            return refreshed;
+                        }
+                    }
+                } catch (Exception e) {
+                    logger.warn("Failed refreshing stub DB route for {}: {}", trainNumber, e.getMessage());
+                }
+            }
+
             logger.debug("Serving cached route for train {}", trainNumber);
             List<RouteStationDto> stations = cachedRoute.stream()
                     .map(ts -> new RouteStationDto(
@@ -686,7 +716,7 @@ public class TrainServiceImpl implements TrainService {
 
             return new TrainRouteDto(
                     train.getTrainNumber(),
-                    train.getTrainName(),
+                    normalizeTrainName(train.getTrainName()),
                     train.getTrainType(),
                     train.getSourceStation(),
                     train.getDestinationStation(),
@@ -704,6 +734,23 @@ public class TrainServiceImpl implements TrainService {
             persistRouteStationsBatched(train, externalRoute.stations());
         }
         return externalRoute;
+    }
+
+    private static boolean isCorruptedOrStubRoute(Train train, List<TrainStation> cachedRoute) {
+        if (cachedRoute == null || cachedRoute.size() < 2) return true;
+        TrainStation last = cachedRoute.get(cachedRoute.size() - 1);
+        double lastDist = last.getDistance() != null ? last.getDistance() : 0.0;
+        if (lastDist <= 0.0) return true;
+        String destCode = train.getDestinationStation() != null ? train.getDestinationStation().trim().toUpperCase() : "";
+        String lastCode = (last.getStation() != null && last.getStation().getStationCode() != null)
+                ? last.getStation().getStationCode().trim().toUpperCase() : "";
+        return cachedRoute.size() <= 15 && !destCode.isEmpty() && !destCode.contains(" ")
+                && !lastCode.isEmpty() && !destCode.equals(lastCode);
+    }
+
+    private static String normalizeTrainName(String name) {
+        if (name == null) return null;
+        return name.trim().replaceFirst("(?i)^da-gama\\b", "Vasco-da-Gama");
     }
 
     private void persistRouteStationsBatched(Train train, List<RouteStationDto> stationDtos) {
