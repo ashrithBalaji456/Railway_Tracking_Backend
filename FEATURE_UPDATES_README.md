@@ -40,6 +40,7 @@
 - **P3 — Formatting, Rake-Date Labels & Minor UI Polish:**
   - Added affected `Rake: <dd MMM>` badges/prefixes on `TrainsBetweenStations` (direct & connecting legs) and `LocalAndMetroPage`; formatted `LocalAndMetroPage` `lineTag` arrivals and `DisruptionsPage` alt-train times in `12h AM/PM` (`Xh Ym` durations); delegated `formatTimeToAMPM` to `formatClock12hWithDelay`; fixed `RailAiWidget` `"18:30 PM"`/`"23:30 PM"`/`"15:50 PM"`/`"21:15 PM"` text; switched `Favorites` and `TrainFullDelay` off green for neutral/on-time states; updated `formatDelayVerbose` to show `"Xh Ym early"` for negative delays; and fixed nested `<button>` inside `<div role="button">` on nearest metro cards.
 - **Schedule Fallback Preserved:** Live Station Board reconciliation (`StationServiceImpl`), Regional Live Radar (`RadarService.buildScheduledSectorFallback`), and `Near / Crossings` (`SCHEDULE_EST`) remain fully intact.
+- **RailAI 14-Tool Expansion (`01:43 AM IST`):** Expanded RailAI from **7 → 14 backend tools** (`get_train_disruptions`, `get_corridor_and_crossings`, `get_coach_composition`, `get_train_delay_report`, `get_train_fare`, `get_local_and_memu_trains`, `get_station_platform_info`), added `journey_date` + `platform` + disruption fields + `12h AM/PM` & `Xh Ym` formatting across tool outputs, system prompt, and fallback rules, and updated `RailAiWidget.tsx` to forward `journeyDate` from the URL. Honest scope notes: never guesses fares/platforms/PNR berth status, and guides riders to `/local-metro` and **Food / Facilities** for client-only datasets.
 
 ---
 

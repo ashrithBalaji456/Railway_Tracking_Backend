@@ -19,13 +19,17 @@ public class RailAiToolRegistry {
 
         tools.add(buildTool(
             "get_train_live_status",
-            "Get the current live running status of a train including delay, position, speed, and station-by-station progress. Use this when the user asks about train delays, current position, or running status.",
+            "Get the current live running status of a train including delay, position, speed, platform, disruption status, and station-by-station progress. Optionally pass journey_date (YYYY-MM-DD) for a specific rake.",
             Map.of(
                 "type", "object",
                 "properties", Map.of(
                     "train_number", Map.of(
                         "type", "string",
                         "description", "The train number (e.g., '12760', '22222')"
+                    ),
+                    "journey_date", Map.of(
+                        "type", "string",
+                        "description", "Optional rake start date in YYYY-MM-DD format (IST)"
                     )
                 ),
                 "required", List.of("train_number")
@@ -134,6 +138,145 @@ public class RailAiToolRegistry {
                         "type", "string",
                         "description", "Filter type: 'arrival', 'departure', or 'all'",
                         "enum", List.of("arrival", "departure", "all")
+                    )
+                ),
+                "required", List.of("station_code")
+            )
+        ));
+
+        tools.add(buildTool(
+            "get_train_disruptions",
+            "Look up cancelled, partially cancelled, short-terminated, short-originated, diverted, or rescheduled trains (summary counts, filtered list by date/type, or exact lookup for one train number).",
+            Map.of(
+                "type", "object",
+                "properties", Map.of(
+                    "train_number", Map.of(
+                        "type", "string",
+                        "description", "Optional train number to check disruption for that specific train"
+                    ),
+                    "type", Map.of(
+                        "type", "string",
+                        "description", "Optional filter: 'ALL', 'CANCELLED', 'PARTIAL', 'DIVERTED', or 'RESCHEDULED'"
+                    ),
+                    "date", Map.of(
+                        "type", "string",
+                        "description", "Optional date in YYYY-MM-DD format (IST)"
+                    )
+                )
+            )
+        ));
+
+        tools.add(buildTool(
+            "get_corridor_and_crossings",
+            "Get nearby trains ahead, behind, crossing, or crossed around a running train (Near / Crossings view), including verified/auto-expanding station platform counts and OSM physical track counts (1 to 4 tracks).",
+            Map.of(
+                "type", "object",
+                "properties", Map.of(
+                    "train_number", Map.of(
+                        "type", "string",
+                        "description", "The train number (e.g., '12760')"
+                    ),
+                    "center_station", Map.of(
+                        "type", "string",
+                        "description", "Optional station code to center the corridor around"
+                    ),
+                    "journey_date", Map.of(
+                        "type", "string",
+                        "description", "Optional rake start date in YYYY-MM-DD format (IST)"
+                    )
+                ),
+                "required", List.of("train_number")
+            )
+        ));
+
+        tools.add(buildTool(
+            "get_coach_composition",
+            "Get rake type (LHB, ICF, or TRAINSET), total coaches, coach formation string (for Seat Finder / platform alignment), class summary, and optional station platform/reversal info.",
+            Map.of(
+                "type", "object",
+                "properties", Map.of(
+                    "train_number", Map.of(
+                        "type", "string",
+                        "description", "The train number (e.g., '12760')"
+                    ),
+                    "station_code", Map.of(
+                        "type", "string",
+                        "description", "Optional station code to get platform-specific coach order and reversal flag"
+                    )
+                ),
+                "required", List.of("train_number")
+            )
+        ));
+
+        tools.add(buildTool(
+            "get_train_delay_report",
+            "Get historical punctuality grade, on-time percentage, average delay, and worst-delayed stations for a train.",
+            Map.of(
+                "type", "object",
+                "properties", Map.of(
+                    "train_number", Map.of(
+                        "type", "string",
+                        "description", "The train number (e.g., '12760')"
+                    )
+                ),
+                "required", List.of("train_number")
+            )
+        ));
+
+        tools.add(buildTool(
+            "get_train_fare",
+            "Get class-wise ticket fares (base and total fare in INR) and distance between two stations for a specific train. Never guess fares if unavailable.",
+            Map.of(
+                "type", "object",
+                "properties", Map.of(
+                    "train_number", Map.of(
+                        "type", "string",
+                        "description", "The train number (e.g., '12760')"
+                    ),
+                    "source", Map.of(
+                        "type", "string",
+                        "description", "Boarding station code (e.g., 'SC')"
+                    ),
+                    "destination", Map.of(
+                        "type", "string",
+                        "description", "Alighting station code (e.g., 'MAS')"
+                    )
+                ),
+                "required", List.of("train_number", "source", "destination")
+            )
+        ));
+
+        tools.add(buildTool(
+            "get_local_and_memu_trains",
+            "Find suburban local, MMTS, EMU, DEMU, MEMU, or passenger trains either for a major city ('Mumbai', 'Kolkata', 'Chennai', 'Hyderabad') or for any Indian station code.",
+            Map.of(
+                "type", "object",
+                "properties", Map.of(
+                    "city", Map.of(
+                        "type", "string",
+                        "description", "Optional suburban city name ('Mumbai', 'Kolkata', 'Chennai', 'Hyderabad')"
+                    ),
+                    "station_code", Map.of(
+                        "type", "string",
+                        "description", "Optional Indian Railways station code (e.g., 'SC', 'WL', 'KPD')"
+                    ),
+                    "query", Map.of(
+                        "type", "string",
+                        "description", "Optional search filter text"
+                    )
+                )
+            )
+        ));
+
+        tools.add(buildTool(
+            "get_station_platform_info",
+            "Get the verified platform count for a major Indian Railways junction, terminal, or central station (returns verified count or honestly notes unlisted stations use AUTO dynamic expansion).",
+            Map.of(
+                "type", "object",
+                "properties", Map.of(
+                    "station_code", Map.of(
+                        "type", "string",
+                        "description", "Station code (e.g., 'SC', 'HWH', 'NDLS', 'CSMT', 'BZA')"
                     )
                 ),
                 "required", List.of("station_code")

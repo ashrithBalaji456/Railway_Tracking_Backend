@@ -6,10 +6,15 @@ package com.example.railtracker.dto;
 public record RailAiRequest(
     String prompt,
     String trainNumber,
-    String conversationId  // Optional: for maintaining conversation context
+    String conversationId,  // Optional: for maintaining conversation context
+    String journeyDate      // Optional: ISO YYYY-MM-DD rake start date
 ) {
-    // Backward-compatible constructor for existing callers
+    // Backward-compatible constructors for existing callers
     public RailAiRequest(String prompt, String trainNumber) {
-        this(prompt, trainNumber, null);
+        this(prompt, trainNumber, null, null);
+    }
+
+    public RailAiRequest(String prompt, String trainNumber, String conversationId) {
+        this(prompt, trainNumber, conversationId, null);
     }
 }

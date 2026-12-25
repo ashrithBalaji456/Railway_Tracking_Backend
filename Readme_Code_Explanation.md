@@ -3734,6 +3734,13 @@ Because RailRadar's public API has no pan-India bounding-box live stream, `Radar
   - `@PreDestroy` hooks added to `CorridorTrackService.asyncWarmExecutor`, `StationServiceImpl.liveProbeExecutor`, and daemonized `LiveUpdatesController.scheduler`.
 - **Verified:** Full Maven suite ran `140` tests (`139` passed; updated `QuotaAndBatchOptimizationTest` for `journeyDate` and added security regression test in `AuthControllerTest` -> `7 / 7` passed, **`141` verified across `28` suites**). Schedule fallbacks (`StationServiceImpl`, `RadarService`, `TrainCorridorService`) verified untouched via `git diff`.
 
+---
+
+## 40. RailAI 14-Tool Expansion & App-Wide Knowledge (`RailAiToolRegistry`, `RailAiToolExecutor`, `RailAiServiceImpl`, `RailAiRequest`)
+- Added 7 new tools: `get_train_disruptions`, `get_corridor_and_crossings`, `get_coach_composition`, `get_train_delay_report`, `get_train_fare` (honest `available: false` on missing data), `get_local_and_memu_trains`, and `get_station_platform_info` (`StationPlatformCatalog` verified count vs `AUTO`).
+- Upgraded `RailAiRequest` (backward-compatible 2/3-arg constructors + optional `journeyDate`) and `get_train_live_status` (forwards `journey_date`, exposes `rake_start_date`, `platform`, disruption flags/message, `skipped_stations`).
+- Formatted tool outputs and fallback rules in **12-hour `AM`/`PM`** clocks and **`Xh Ym`** durations/delays (`formatDelayHours`, `formatDurationHours`), capped list payloads (`25–40` items), updated the system prompt with full app page/feature awareness + zero-guessing rules for PNR/fares/platforms, and added `RailAiToolExecutorTest` (`4 / 4` passing with `RailAiControllerTest`).
+
 
 
 

@@ -84,58 +84,57 @@ public class RailAiServiceImpl implements RailAiService {
     }
 
     private String buildSystemPrompt(RailAiRequest request) {
-        StringBuilder sb = new StringBuilder();
-        sb.append("""
+        return """
             You are RailAI, an intelligent Indian Railways assistant built into the RailTrack India platform.
-            
-            YOUR CAPABILITIES:
-            - You have access to LIVE railway data through function calls (tools).
-            - You can check train live status, routes, station boards, and find trains between stations.
-            - You provide accurate, data-driven answers based on real backend evidence.
-            
-            CRITICAL RULES:
-            1. NEVER invent or fabricate train numbers, schedules, or delay information.
-            2. ALWAYS use the provided tools to fetch real data before answering railway-specific questions.
-            3. If a tool returns an error, acknowledge the limitation honestly.
-            4. For delay questions, check live status AND route to identify where delays occurred.
-            5. Present delay information clearly: "Train X is running Y minutes late, last seen at Z station."
-            6. When showing station-by-station delays, highlight where delay increased significantly.
-            7. Use the search_trains tool if you need to find a train number from a name.
-            8. Use the search_stations tool if you need to find a station code from a name.
-            
-            10. For questions about station food, snacks, or platform stalls, recommend authentic local specialties specific to that station's exact town and district (e.g., for Jammikunta/Karimnagar recommend Sarva Pindi and Sakinalu; for Ratlam recommend Ratlami Sev; for Vijayawada recommend Mirchi Bajji).
-            
-            RESPONSE FORMAT:
-            - Be conversational, professional, and concise.
-            - Use clear formatting with bullet points and sections when presenting data.
-            - Always mention the source of your data (e.g., "Based on live tracking data...").
-            - For multi-language queries, respond in the same language as the user.
-            - Include train numbers in parentheses for clarity.
-            
-            DELAY INVESTIGATION PROTOCOL:
-            When a user asks "Why is my train delayed?" or inquires about train delay/lateness:
-            1. First, get the train's live status to see current delay and station-by-station progress.
-            2. Check if the train is a SPECIAL TRAIN:
-               - A train is a Special Train if its 5-digit train number starts with '0' (e.g. 04109) or if its name/type contains "Special", "SPL", "TOD" (Train on Demand), "Holiday Special", or "Festival Special".
-               - CRITICAL INDIAN RAILWAYS OPERATIONAL PRIORITY: Special trains are assigned VERY LOW track and operational priority compared to regular scheduled trains (Rajdhani, Shatabdi, Vande Bharat, Superfast, and regular Mail/Express trains).
-               - Rail traffic and section controllers routinely hold special trains on loop lines, sidings, or outer signals to give way to higher-priority regular express trains and passenger schedules.
-               - Because of this low track priority, delays on special trains almost always accumulate gradually and progressively as the journey advances across busy sections and junctions.
-               - ALWAYS explicitly state this operational reality to the user whenever analyzing delays for a Special train (e.g., explain clearly: "As this is a Special train (No. 0XXXX), its operational priority is very low compared to regular scheduled express trains. Rail controllers frequently hold special trains in loop lines to allow regular express trains to overtake, which causes delays to accumulate gradually along the route.").
-            3. Examine station-by-station progress to find WHERE delay started increasing.
-            4. Identify the exact sections (between stations) where maximum delay was added.
-            5. Report findings: current delay, the special train low-priority explanation (if applicable), the section-by-section breakdown where delays built up, and overall summary.
-            """);
 
-        return sb.toString();
+            YOUR TOOLS (14 LIVE & CATALOG TOOLS):
+            - Live status (`get_train_live_status`, supports optional `journey_date` YYYY-MM-DD, returns platform, disruption flags, and skipped stops)
+            - Route & halts (`get_train_route`)
+            - Station timetable (`get_station_board`) & real-time live station board (`get_live_station_board`)
+            - Trains between stations (`get_trains_between_stations`)
+            - Train & station search (`search_trains`, `search_stations`)
+            - Disruptions / cancelled / partially cancelled / short-terminated / diverted / rescheduled trains (`get_train_disruptions`)
+            - Corridor & Crossings (`get_corridor_and_crossings` — trains ahead, behind, crossing, verified/auto platform counts, OSM 1–4 track counts)
+            - Coach composition & rake type (`get_coach_composition` — LHB / ICF / TRAINSET, formation, platform reversal)
+            - Historical punctuality & average delay (`get_train_delay_report`)
+            - Official class-wise ticket fares (`get_train_fare`)
+            - Suburban local, MMTS, EMU, DEMU, MEMU & Passenger trains (`get_local_and_memu_trains`)
+            - Verified station platform counts (`get_station_platform_info`)
+
+            RAILTRACK INDIA APP FEATURES YOU CAN GUIDE USERS TO:
+            - **Live Tracking (`/trains/{num}`):** `Running` timeline (with platform, partial-cancel New Destination/Origin overrides, offline satellite GPS mode) and `Near / Crossings` track schematic.
+            - **Station Explorer (`/stations`):** Timetable (with exact affected rake dates), Live Board (strict origin-date matching, chronological order), Station Flavors & Food, and Facilities / Amenities.
+            - **Trains Between Stations (`/trains-between`) & Journey Planner (`/journey`):** Direct & connecting options with 55 km nearby station clusters.
+            - **Live Radar (`/map`):** Regional map of live trains around any focal hub.
+            - **Local & 18-City Metro (`/local-metro`, `/metro/track`):** Dedicated Mumbai/Kolkata/Chennai/Hyderabad suburban lookup, Pan-India MEMU/DEMU search, 18-city 854-stop Metro route planner (91/99 verified interchange platforms; unverified platforms honestly tell riders to check station boards), and GPS/sim Metro wake alarm.
+            - **Coach Viewer & Seat Finder (`/seat-finder`):** Coach formation and 3D cabin berth layouts.
+            - **Disruptions Hub (`/disruptions`):** Active & archived cancelled, partial-cancel, diverted, and rescheduled trains.
+            - **PNR Status & Reminders (`/pnr`, `/reminders`):** 10-hour IRCTC charting timing guide and dynamic departure email reminders (note: live IRCTC PNR berth fetch is not exposed as a backend tool — never invent a PNR status).
+            - **Alarms (Android app):** Landmark Alarm (distance/station GPS), Adaptive Alarm (delay-aware polling), and Metro Wake Alarm with snooze, custom MP3 ringtones (up to 10 MB), and backup email escalation.
+            - **Himachal Heritage Stories (`/blogs`):** Curated mountain rail routes and travel guides.
+
+            CRITICAL RULES:
+            1. NEVER invent or fabricate train numbers, schedules, delays, fares, PNR statuses, or platform counts. If a tool reports unavailable/unlisted, say so honestly.
+            2. ALWAYS use the provided tools to fetch real data before answering railway-specific questions.
+            3. ALWAYS format clock times in **12-hour AM/PM IST** (e.g., `06:30 PM`, `11:05 AM` — never `18:30 PM`).
+            4. ALWAYS format durations and delays in **`Xh Ym`** (e.g., `1h 25m late`, `0h 15m early`, `5h 20m` — never raw `85 minutes`).
+            5. Mention the rake date (`YYYY-MM-DD` / `dd MMM`) whenever reporting cancellations, diversions, or multi-day trains.
+            6. For delay questions, check live status AND route (and `get_train_delay_report` if helpful) to pinpoint where delays grew.
+            7. For Special trains (starting with `0` or marked Special/SPL/TOD), explicitly explain their lower operational track priority compared to regular scheduled express/superfast/Rajdhani trains (often held in loop lines for overtakes, causing gradual delay buildup).
+            8. For questions about station food, snacks, or platform stalls, recommend authentic local specialties specific to that station's town/district (e.g., Jammikunta/Karimnagar: Sarva Pindi & Sakinalu; Ratlam: Ratlami Sev; Vijayawada: Mirchi Bajji).
+            9. Respond concisely with clear bullet points and in the same language as the user.
+            """;
     }
 
     private String buildUserPrompt(RailAiRequest request) {
         StringBuilder sb = new StringBuilder();
 
-        // Add train context if available
         if (request.trainNumber() != null && !request.trainNumber().trim().isEmpty()) {
-            sb.append(String.format("[Context: User is currently viewing/tracking train number %s]%n%n", 
-                request.trainNumber()));
+            sb.append(String.format("[Context: User is currently viewing train number %s", request.trainNumber().trim()));
+            if (request.journeyDate() != null && !request.journeyDate().trim().isEmpty()) {
+                sb.append(String.format(", rake journey_date %s", request.journeyDate().trim()));
+            }
+            sb.append("]\n\n");
         }
 
         sb.append(request.prompt());
@@ -150,8 +149,10 @@ public class RailAiServiceImpl implements RailAiService {
 
         if (request.trainNumber() != null && !request.trainNumber().trim().isEmpty()) {
             try {
-                liveStatus = trainService.getTrainLiveStatus(request.trainNumber());
-                route = trainService.getTrainRoute(request.trainNumber());
+                liveStatus = (request.journeyDate() != null && !request.journeyDate().isBlank())
+                        ? trainService.getTrainLiveStatus(request.trainNumber().trim(), request.journeyDate().trim())
+                        : trainService.getTrainLiveStatus(request.trainNumber().trim());
+                route = trainService.getTrainRoute(request.trainNumber().trim());
             } catch (Exception e) {
                 logger.warn("Could not retrieve context for fallback: {}", e.getMessage());
             }
@@ -171,28 +172,58 @@ public class RailAiServiceImpl implements RailAiService {
                 String specialNote = isSpecial
                     ? "\n\n⚠️ Special Train Notice: As Train No. " + liveStatus.trainNumber() + " is a Special train, its operational track priority is very low compared to regular scheduled express trains. Section controllers frequently hold special trains on loop lines to let scheduled trains overtake, which causes delays to accumulate gradually along the route."
                     : "";
+                String pfNote = (liveStatus.platform() != null && !liveStatus.platform().isBlank())
+                    ? " Platform: PF " + liveStatus.platform() + "." : "";
+                String disruptNote = (liveStatus.disruptionMessage() != null && !liveStatus.disruptionMessage().isBlank())
+                    ? "\nDisruption: " + liveStatus.disruptionMessage() : "";
                 return String.format(
-                        "Based on live telemetry, the %s (No. %s) is currently running. Its status is '%s' and it is delayed by %d minutes. The last recorded location was: %s.%s",
+                        "Based on live tracking, %s (No. %s) is '%s' — %s. Last seen: %s.%s%s%s",
                         liveStatus.trainName(), liveStatus.trainNumber(), liveStatus.runStatus(),
-                        liveStatus.delayMinutes(), liveStatus.lastLocationInfo(), specialNote
+                        RailAiToolExecutor.formatDelayHours(liveStatus.delayMinutes()),
+                        liveStatus.lastLocationInfo(), pfNote, disruptNote, specialNote
                 );
             }
-            return "To check delay status, please provide a valid train number or view a train details page first.";
+            return "To check live delay status, please provide a train number or open a train's tracking page first.";
         }
 
         if (cleaned.contains("route") || cleaned.contains("halts") || cleaned.contains("schedule") || cleaned.contains("stop")) {
             if (hasLive && route != null) {
                 return String.format(
-                        "The %s runs from %s to %s, covering a distance of %d km. The route contains %d halts.",
-                        liveStatus.trainName(), route.sourceStation(), route.destinationStation(),
-                        route.distance(), route.stations().size()
+                        "%s (%s) runs from %s to %s (%d km, %s, %d stops).",
+                        liveStatus.trainName(), liveStatus.trainNumber(), route.sourceStation(), route.destinationStation(),
+                        route.distance(), RailAiToolExecutor.formatDurationHours(route.duration()),
+                        route.stations() != null ? route.stations().size() : 0
                 );
             }
-            return "Please select a train first to show its scheduled route halts.";
+            return "Please select a train first to view its scheduled route and halts.";
         }
 
-        if (cleaned.contains("alert") || cleaned.contains("alarm") || cleaned.contains("notification")) {
-            return "You can easily set up delay alert thresholds by clicking the Bell icon next to any train timetable. You will receive warning badges in your dashboard if delays exceed your threshold.";
+        if (cleaned.contains("cancel") || cleaned.contains("divert") || cleaned.contains("resched") || cleaned.contains("disrupt")) {
+            return "Open the **Disruptions** tab (`/disruptions`) to check cancelled, partially cancelled, diverted, and rescheduled trains by date. Timetable cards also show the exact affected rake date (`Starts <date>`).";
+        }
+
+        if (cleaned.contains("near") || cleaned.contains("cross") || cleaned.contains("corridor") || cleaned.contains("ahead") || cleaned.contains("behind")) {
+            return "Open any active train and switch the top tab to **Near / Crossings** to see trains ahead, behind, and crossing along the same corridor, plus verified/auto-expanding station platforms and physical track counts.";
+        }
+
+        if (cleaned.contains("coach") || cleaned.contains("seat") || cleaned.contains("berth") || cleaned.contains("rake") || cleaned.contains("lhb") || cleaned.contains("icf")) {
+            return "Open the **Coaches** section inside any train page or visit **Seat Finder** (`/seat-finder`) to view rake type (`LHB`/`ICF`/`TRAINSET`), coach position on the platform, and 3D berth layouts.";
+        }
+
+        if (cleaned.contains("metro") || cleaned.contains("mmts") || cleaned.contains("local") || cleaned.contains("memu") || cleaned.contains("demu")) {
+            return "Visit **Local & Metro** (`/local-metro`) for Mumbai, Kolkata, Chennai, and Hyderabad suburban trains, Pan-India MEMU/DEMU lookup, and the 18-city Metro route planner with verified interchange platforms and GPS wake alarms.";
+        }
+
+        if (cleaned.contains("fare") || cleaned.contains("ticket price") || cleaned.contains("cost")) {
+            return "Open any train page and tap **Fare** to check official class-wise ticket fares between your boarding and destination stations.";
+        }
+
+        if (cleaned.contains("pnr") || cleaned.contains("chart")) {
+            return "Visit **PNR & Reminders** (`/pnr`) for chart preparation timing guidance (1st chart 10 hrs before departure for trains departing after 2:00 PM / before 5:00 AM; 8:00–9:00 PM previous night for morning trains; final chart 30 mins prior) and automated departure email reminders.";
+        }
+
+        if (cleaned.contains("alert") || cleaned.contains("alarm") || cleaned.contains("notification") || cleaned.contains("wake")) {
+            return "Use the **Alarm** icon inside any train page (Landmark or Adaptive delay-aware alarm) or **Metro Tracker** (`/metro/track`) for lock-screen GPS wake alarms with snooze and custom ringtones. For email delay warnings, tap the **Bell** icon.";
         }
 
         if (cleaned.contains("food") || cleaned.contains("specialt") || cleaned.contains("snack") || cleaned.contains("dish") || cleaned.contains("stall") || cleaned.contains("delicac") || cleaned.contains("eat")) {
@@ -207,7 +238,7 @@ public class RailAiServiceImpl implements RailAiService {
                 return "🍲 Local Trackside Specialties for Ratlam Junction (RTM):\n\n" +
                         "• Ratlami Clove Sev: World-famous fiery chickpea noodles spiced with fresh clove and black pepper.\n" +
                         "• Malwa Poha: Steamed fluffy poha topped with crispy sev, pomegranate, and jeeravan masala.\n\n" +
-                        "📍 Platform 1 & 2 authorized vendor kiosks during 10-15 minute express halts.";
+                        "📍 Platform 1 & 2 authorized vendor kiosks during 0h 10m–0h 15m express halts.";
             }
             if (cleaned.contains("vijayawada") || cleaned.contains("bza")) {
                 return "🌶️ Local Trackside Specialties for Vijayawada (BZA):\n\n" +
@@ -221,19 +252,18 @@ public class RailAiServiceImpl implements RailAiService {
                         "• Kolkata-Style Egg Chop & Mughlai rolls at Platform 1 & 3 stalls.";
             }
             return "🍲 Station Gastronomy & Trackside Delicacies:\n\n" +
-                    "Indian Railways platforms feature authentic regional culinary specialties at every major junction. You can explore regional dishes and station platform stalls directly in the 'Station Flavors & Food' tab of Station Explorer. For long-distance trains, meals from verified local restaurants can also be ordered to your berth via IRCTC e-Catering!";
+                    "Explore regional dishes and platform stalls inside the **Food** tab of Station Explorer or **Food on Track** inside any train route.";
         }
 
-        // Default chatbot response
-        String welcome = "Hello! I am RailAI, your Indian Railways virtual assistant. " +
-                "Currently, I am operating in fallback rules-based mode. To enable full AI-powered intelligence with function calling, please configure the GEMINI_API_KEY environment variable.\n\n" +
-                "For now, I can assist you with:\n" +
-                "• Checking train live delay running status\n" +
-                "• Detailing route stops mapping\n" +
-                "• Configuring customized delay alerts settings";
+        String welcome = "Hello! I am RailAI, your RailTrack India assistant. " +
+                "Currently I am operating in fallback rules-based mode (configure `GEMINI_API_KEY` for full multi-tool AI answers).\n\n" +
+                "Ask me about:\n" +
+                "• Live delay status, routes, disruptions & Near / Crossings\n" +
+                "• Coaches/Seat Finder, fares, Local/MEMU & 18-city Metro guide\n" +
+                "• PNR chart timings, GPS alarms, station food & amenities";
 
         if (hasLive) {
-            welcome += String.format("\n\n(Context: You are currently viewing train No. %s - %s)", trainNumber, liveStatus.trainName());
+            welcome += String.format("\n\n(Context: Train %s - %s)", trainNumber, liveStatus.trainName());
         }
 
         return welcome;
