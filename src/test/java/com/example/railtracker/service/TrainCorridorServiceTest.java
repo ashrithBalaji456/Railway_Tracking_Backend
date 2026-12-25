@@ -465,4 +465,64 @@ class TrainCorridorServiceTest {
         assertTrue(cancelledDto.trains().isEmpty());
         verify(stationService, never()).getStationLiveBoard(anyString(), anyInt(), anyString());
     }
+
+    @Test
+    void skipsHubBoardForNotStartedFutureRescheduledShortTerminatedAndOffRouteDivertedRakes() {
+        TrainService trainService = mock(TrainService.class);
+        StationService stationService = mock(StationService.class);
+        TrainStationRepository tsRepo = mock(TrainStationRepository.class);
+        ConcurrentMapCacheManager cacheManager = new ConcurrentMapCacheManager("train:live");
+
+        List<RouteStationDto> stops = List.of(
+                new RouteStationDto("SRC", "Source", 1, LocalTime.of(14, 0), LocalTime.of(14, 0), 1, 1, 0, "STOPPING", true, 17.39, 78.50, 0.0, 60.0),
+                new RouteStationDto("MID", "Middle", 2, LocalTime.of(16, 0), LocalTime.of(16, 5), 1, 1, 5, "STOPPING", true, 17.44, 78.60, 100.0, 60.0),
+                new RouteStationDto("DST", "Dest", 3, LocalTime.of(18, 0), LocalTime.of(18, 0), 1, 1, 0, "STOPPING", true, 17.50, 78.70, 200.0, 0.0)
+        );
+        when(trainService.getTrainRoute(eq("12999"), anyString())).thenReturn(new TrainRouteDto(
+                "12999", "Edge Exp", "EXPRESS", "SRC", "DST", 200, 240, "DAILY", null, stops
+        ));
+        TrainCorridorService svc = new TrainCorridorService(trainService, stationService, tsRepo, cacheManager);
+
+        // 1) Starts at 2:00 PM, checked at 10:00 AM -> 0 hub calls
+        cacheManager.getCache("train:live").put("12999_2026-12-25", new TrainLiveStatusDto(
+                "12999", "Edge Exp", "NOT_STARTED", "SRC", "Source", "MID", "Middle", 0,
+                17.39, 78.50, 0.0, 0.0, 0.0, "Yet to start", LocalDateTime.now(),
+                List.of(new TrainLiveStatusDto.StationStatusDto("SRC", "Source", 1, "14:00", "14:00", null, null, 0, "UPCOMING", true, "1", null, "14:00", true))
+        ));
+        assertTrue(svc.getTrainCorridor("12999", "SRC", 4, "2026-12-25", LocalDate.of(2026, 12, 25), LocalTime.of(10, 0)).trains().isEmpty());
+
+        // 2) Starts tomorrow (2026-12-26) -> 0 hub calls
+        assertTrue(svc.getTrainCorridor("12999", "SRC", 4, "2026-12-26", LocalDate.of(2026, 12, 25), LocalTime.of(10, 0)).trains().isEmpty());
+
+        // 3) Rescheduled 14:00 -> 18:30, checked at 14:30 -> 0 hub calls
+        cacheManager.getCache("train:live").put("12999_2026-12-25", new TrainLiveStatusDto(
+                "12999", "Edge Exp", "SCHEDULED", "SRC", "Source", "MID", "Middle", 270,
+                17.39, 78.50, 0.0, 0.0, 0.0, "Rescheduled", LocalDateTime.now(),
+                List.of(new TrainLiveStatusDto.StationStatusDto("SRC", "Source", 1, "14:00", "14:00", null, null, 270, "UPCOMING", true, "1", null, "18:30", true)),
+                false, false, true, "Rescheduled to 18:30", List.of(), "2026-12-25"
+        ));
+        assertTrue(svc.getTrainCorridor("12999", "SRC", 4, "2026-12-25", LocalDate.of(2026, 12, 25), LocalTime.of(14, 30)).trains().isEmpty());
+
+        // 4) Short-terminated at MID (DST skipped), actual arrival confirmed at MID -> 0 hub calls
+        cacheManager.getCache("train:live").put("12999_2026-12-25", new TrainLiveStatusDto(
+                "12999", "Edge Exp", "RUNNING", "MID", "Middle", null, null, 0,
+                17.44, 78.60, 0.0, 0.0, 100.0, "At Middle", LocalDateTime.now(),
+                List.of(new TrainLiveStatusDto.StationStatusDto("MID", "Middle", 2, "16:00", "16:05", "16:02", null, 2, "ARRIVED", true, "2")),
+                false, false, false, "Partially Cancelled between MID and DST", List.of("DST"), "2026-12-25"
+        ));
+        TrainCorridorDto shortTermDto = svc.getTrainCorridor("12999", "MID", 4, "2026-12-25", LocalDate.of(2026, 12, 25), LocalTime.of(17, 0));
+        assertTrue(shortTermDto.trains().isEmpty());
+        assertEquals("MID", shortTermDto.currentStationCode());
+
+        // 5) Diverted and currently at off-route station NDL -> 0 hub calls
+        cacheManager.getCache("train:live").put("12999_2026-12-25", new TrainLiveStatusDto(
+                "12999", "Edge Exp", "RUNNING", "NDL", "Nandalur", "KOU", "Koduru", 30,
+                14.27, 79.12, 65.0, 0.0, 120.0, "At Nandalur", LocalDateTime.now(),
+                List.of(new TrainLiveStatusDto.StationStatusDto("NDL", "Nandalur", 2, "16:30", "16:32", "17:00", null, 30, "AT_STATION", true, "1")),
+                false, true, false, "Diverted via NDL", List.of(), "2026-12-25"
+        ));
+        assertTrue(svc.getTrainCorridor("12999", "NDL", 4, "2026-12-25", LocalDate.of(2026, 12, 25), LocalTime.of(17, 5)).trains().isEmpty());
+
+        verify(stationService, never()).getStationLiveBoard(anyString(), anyInt(), anyString());
+    }
 }

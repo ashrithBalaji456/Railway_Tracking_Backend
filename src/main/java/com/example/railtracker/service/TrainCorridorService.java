@@ -139,18 +139,23 @@ public class TrainCorridorService {
             }
         }
 
-        List<RouteStationDto> allStops = route.stations();
-        // Skip hub live-board calls (0 quota) for completed/reached-destination or cancelled rakes
-        if (isOwnTrainCompletedOrCancelled(ownLive, allStops)) {
-            RouteStationDto lastStop = allStops.get(allStops.size() - 1);
-            String destCode = norm(lastStop.stationCode());
-            String destName = lastStop.stationName() != null ? lastStop.stationName() : destCode;
+        List<RouteStationDto> allStops = trimCancelledStops(route.stations(), ownLive);
+        // Skip hub live-board calls (0 quota) for completed/short-terminated, cancelled, future,
+        // not-started/rescheduled-waiting, or currently off-route diverted rakes.
+        if (isOwnTrainCompletedOrCancelled(ownLive, allStops)
+                || isOwnTrainNotStartedOrFuture(ownLive, allStops, journeyDate, todayIst, nowIst)
+                || isOwnTrainCurrentlyDiverted(ownLive, allStops)) {
+            RouteStationDto anchorStop = isOwnTrainCompletedOrCancelled(ownLive, allStops)
+                    ? allStops.get(allStops.size() - 1)
+                    : allStops.get(0);
+            String anchorCode = norm(anchorStop.stationCode());
+            String anchorName = anchorStop.stationName() != null ? anchorStop.stationName() : anchorCode;
             return new TrainCorridorDto(
                     trainNumber,
                     normalizeTrainName(route.trainName() != null ? route.trainName() : ("Train " + trainNumber)),
                     route.trainType(),
-                    destCode,
-                    destName,
+                    anchorCode,
+                    anchorName,
                     null,
                     null,
                     true,
@@ -1225,6 +1230,119 @@ public class TrainCorridorService {
 
     private static String stationLabel(RouteStationDto s) {
         return s.stationName() != null && !s.stationName().isBlank() ? s.stationName().toUpperCase() : norm(s.stationCode());
+    }
+
+    private static List<RouteStationDto> trimCancelledStops(List<RouteStationDto> originalStops, TrainLiveStatusDto ownLive) {
+        if (originalStops == null || originalStops.size() < 2 || ownLive == null
+                || ownLive.skippedStations() == null || ownLive.skippedStations().isEmpty()) {
+            return originalStops;
+        }
+        Set<String> skipped = new HashSet<>();
+        for (String code : ownLive.skippedStations()) {
+            if (code != null && !code.isBlank()) skipped.add(norm(code));
+        }
+        if (skipped.isEmpty()) return originalStops;
+        List<RouteStationDto> active = new ArrayList<>(originalStops.size());
+        for (RouteStationDto s : originalStops) {
+            if (!skipped.contains(norm(s.stationCode()))) {
+                active.add(s);
+            }
+        }
+        return active.size() >= 2 ? active : originalStops;
+    }
+
+    private static boolean isOwnTrainNotStartedOrFuture(
+            TrainLiveStatusDto ownLive,
+            List<RouteStationDto> activeStops,
+            String requestedJourneyDate,
+            LocalDate todayIst,
+            LocalTime nowIst
+    ) {
+        if (activeStops == null || activeStops.isEmpty()) return false;
+        String dateRaw = firstNonBlank(
+                ownLive != null ? ownLive.startDate() : null,
+                requestedJourneyDate
+        );
+        LocalDate startDate = null;
+        if (dateRaw != null && dateRaw.length() >= 10) {
+            try { startDate = LocalDate.parse(dateRaw.substring(0, 10)); } catch (Exception ignored) {}
+        }
+        if (startDate != null && startDate.isAfter(todayIst)) {
+            return true;
+        }
+        if (ownLive == null) return false;
+
+        // Check whether any active stop has confirmed departure/arrival yet
+        boolean anyConfirmed = false;
+        if (ownLive.stations() != null) {
+            for (TrainLiveStatusDto.StationStatusDto ls : ownLive.stations()) {
+                String st = normalizeStatus(ls.status());
+                if ("DEPARTED".equals(st) || "AT_STATION".equals(st) || "ARRIVED".equals(st)) {
+                    if (!Boolean.TRUE.equals(ls.isPredicted())) {
+                        anyConfirmed = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (anyConfirmed) return false;
+
+        String normRun = ownLive.runStatus() != null
+                ? ownLive.runStatus().trim().toUpperCase().replace('-', '_').replace(' ', '_')
+                : "";
+        if ("NOT_STARTED".equals(normRun) || "YET_TO_START".equals(normRun) || "SCHEDULED".equals(normRun)) {
+            // Allow corridor view within 15 min of departure so boarding passengers see live platform traffic
+            return isFirstDepartureMoreThan15mAway(ownLive, activeStops.get(0), startDate, todayIst, nowIst, true);
+        }
+        return isFirstDepartureMoreThan15mAway(ownLive, activeStops.get(0), startDate, todayIst, nowIst, false);
+    }
+
+    private static boolean isFirstDepartureMoreThan15mAway(
+            TrainLiveStatusDto ownLive,
+            RouteStationDto firstActiveStop,
+            LocalDate startDate,
+            LocalDate todayIst,
+            LocalTime nowIst,
+            boolean defaultIfUnknown
+    ) {
+        String firstCode = norm(firstActiveStop.stationCode());
+        String depStr = null;
+        if (ownLive.stations() != null) {
+            for (TrainLiveStatusDto.StationStatusDto ls : ownLive.stations()) {
+                if (norm(ls.stationCode()).equals(firstCode)) {
+                    depStr = firstNonBlank(ls.expectedDeparture(), ls.scheduledDeparture(), ls.expectedArrival(), ls.scheduledArrival());
+                    break;
+                }
+            }
+        }
+        if (depStr == null) {
+            depStr = firstNonBlank(formatLocalTime(firstActiveStop.departureTime()), formatLocalTime(firstActiveStop.arrivalTime()));
+        }
+        Integer depMin = parseClockMinutes(depStr);
+        if (depMin == null) return defaultIfUnknown;
+
+        LocalDate effDate = startDate != null ? startDate : todayIst;
+        int dayOffset = firstActiveStop.departureDay() != null && firstActiveStop.departureDay() > 1
+                ? firstActiveStop.departureDay() - 1
+                : 0;
+        LocalDate depDate = effDate.plusDays(dayOffset);
+        if (depDate.isAfter(todayIst)) return true;
+        if (depDate.isBefore(todayIst)) return false;
+
+        int nowMin = nowIst.getHour() * 60 + nowIst.getMinute();
+        return (depMin - nowMin) > 15;
+    }
+
+    private static boolean isOwnTrainCurrentlyDiverted(TrainLiveStatusDto ownLive, List<RouteStationDto> activeStops) {
+        if (ownLive == null || !Boolean.TRUE.equals(ownLive.isDiverted()) || activeStops == null || activeStops.isEmpty()) {
+            return false;
+        }
+        String curr = norm(ownLive.currentStationCode());
+        if (curr.isEmpty() || curr.equals("-")) return false;
+        for (RouteStationDto s : activeStops) {
+            if (norm(s.stationCode()).equals(curr)) return false;
+        }
+        return true;
     }
 
     private static boolean isOwnTrainCompletedOrCancelled(TrainLiveStatusDto ownLive, List<RouteStationDto> allStops) {
