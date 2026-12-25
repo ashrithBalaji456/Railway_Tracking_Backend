@@ -16,8 +16,34 @@ public record TrainCorridorDto(
         boolean hubCacheHit,
         long fetchedAtMs,
         List<CorridorStationDto> stations,
-        List<CorridorTrainDto> trains
+        List<CorridorTrainDto> trains,
+        List<CorridorSegmentDto> segments
 ) {
+    /** Backward-compatible 11-arg constructor. */
+    public TrainCorridorDto(
+            String trainNumber,
+            String trainName,
+            String trainType,
+            String currentStationCode,
+            String currentStationName,
+            String focalHubCode,
+            String focalHubName,
+            boolean hubCacheHit,
+            long fetchedAtMs,
+            List<CorridorStationDto> stations,
+            List<CorridorTrainDto> trains
+    ) {
+        this(trainNumber, trainName, trainType, currentStationCode, currentStationName,
+                focalHubCode, focalHubName, hubCacheHit, fetchedAtMs, stations, trains, List.of());
+    }
+
+    public record CorridorSegmentDto(
+            String fromCode,
+            String toCode,
+            int trackCount,     // 1, 2, 3, or 4
+            String trackSource  // OSM | LIVE_EXPANDED | AUTO
+    ) {}
+
     public record CorridorStationDto(
             String stationCode,
             String stationName,

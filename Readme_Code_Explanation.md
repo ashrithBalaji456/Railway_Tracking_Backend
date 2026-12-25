@@ -3675,7 +3675,7 @@ Because RailRadar's public API has no pan-India bounding-box live stream, `Radar
   - Raised `DisruptionLookupHelper.buildConciseMessage(...)` truncation cap from `160` to `320` characters with clean word-boundary trimming so partial-cancellation and diversion notices keep full station names.
 - **Backward-Compatible Manual `?refresh=true` Live Bypass (`TrainService.java`, `TrainServiceImpl.java`, `TrainController.java`):**
   - Added default overload on `TrainService` plus `?refresh=true` query flag on `GET /api/v1/trains/{trainNumber}/live` to bypass read cache on explicit user refresh, write the fresh payload into `train:live`, and call `crossWarmLiveCache(...)` while leaving background alarm/scheduler polling cached.
-- **Verified Test Coverage:** Full Maven suite (`mvn test -q`) passed **`127` tests, `0` failures, `0` errors, `0` skipped** across **`27` suites** (including `RailRadarClientLiveStatusMappingTest`, `StationServiceRegressionAndQuotaTest` `test15`/`test16`, `BoardAndJourneyDisruptionEnrichmentTest`, and `TrainCorridorServiceTest`).
+- **Verified Test Coverage:** Full Maven suite (`mvn test -q`) passed **`133` tests, `0` failures, `0` errors, `0` skipped** across **`28` suites** (including `RailRadarClientLiveStatusMappingTest`, `StationServiceRegressionAndQuotaTest` `test15`/`test16`, `BoardAndJourneyDisruptionEnrichmentTest`, `TrainCorridorServiceTest`, and `CorridorTrackServiceTest`).
 
 ---
 
@@ -3690,7 +3690,13 @@ Because RailRadar's public API has no pan-India bounding-box live stream, `Radar
 - **Verified & Auto-Expanding Platforms (`StationPlatformCatalog.java`):**
   - Maps **58** Wikipedia-verified major junctions, terminals, and centrals (`HWH` 24, `SDAH` 21, `CSMT` 18, `MAS` 17, `NDLS`/`DLI` 16, `SC`/`BZA`/`SBC`/`CNB`/`PRYJ` 10, `CHZ` 9, `WL` 4, `KZJ` 3, `KMT` 2).
   - Unlisted stations default to `AUTO` (double track) and auto-expand whenever real assigned `PF > 2` appears from the focal hub board, `ownLive`, or warm nearby `train:live` entries.
-- **Verified by `TrainCorridorServiceTest.java`** (`detectsAheadBehindCrossingUsesWarmCacheAndAutoExpandsPlatforms` and `skipsCancelledAndAlreadyExitedCachedTrainsAndUsesElapsedDepartureProgress`).
+- **India-Wide OSM Physical Track Counts (`CorridorTrackService.java`, `CorridorTrackSegment.java`, `CorridorTrackSegmentRepository.java`, `TrainCorridorDto.java`):**
+  - Added `CorridorSegmentDto(fromCode, toCode, trackCount, trackSource)` (`OSM | AUTO | LIVE_EXPANDED`) with backward-compatible 11-arg `TrainCorridorDto` constructor.
+  - `CorridorTrackService` queries OpenStreetMap Overpass (`usage=main|branch`, non-`service`) with **0 RailRadar quota**: 3-cut perpendicular bisector at `35% / 50% / 65%`, `1.8 m` split-way deduplication, mirror fallback (`overpass-api.de` → `overpass.kumi.systems`), `6s` request timeout, and `5m` error cooldown.
+  - Uses a single compact bbox when missing segments span `<= 1.25°`, and automatically switches to **Overpass union sample-box queries** (`fetchOverpassRailWaysUnion`, up to 18 boxes / 6 segments per HTTP call, max 2 calls, `1 / cos(lat)` longitude scaling) for wide corridors or long non-stop gaps (`> ~138 km`).
+  - Uses a distance-scaled curve-snap radius `min(6.0 km, max(2.5 km, 12% × segment length))` so short city hops stay tight while curved ghat/bypass hops snap cleanly.
+  - Persists canonical `min|max` bidirectional rows in PostgreSQL `corridor_track_segments` with a **`180`-day in-place refresh** (preserving row `id`, falling back to stale cached counts if Overpass fails). `TrainCorridorService.resolveCorridorSegments(...)` enforces a live-evidence floor (`LIVE_EXPANDED`) so opposing or 3–4 simultaneous live trains never render on too few rails.
+- **Verified by `TrainCorridorServiceTest.java` & `CorridorTrackServiceTest.java`** (`countsOneTwoThreeAndFourParallelTracksAccuratelyWithSplitDeduplication`, `usesPermanentDbCacheWithoutCallingOverpassAndCanonicalizesDirection`, `gracefullyFallsBackToAutoTwoTracksWhenOverpassFails`, `wideNonStopCorridorExceedingSpanCapUsesUnionSampleBoxesInsteadOfSkipping`, `scaledCurveSnapCatchesLongCurvedGhatTracksButStaysTightOnShortCityHops`, and `staleCacheRefreshesInPlaceAndKeepsStaleValueWhenOverpassFails`).
 
 
 

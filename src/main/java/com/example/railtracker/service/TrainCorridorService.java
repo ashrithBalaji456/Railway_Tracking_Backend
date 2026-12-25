@@ -45,6 +45,7 @@ public class TrainCorridorService {
     private final StationService stationService;
     private final TrainStationRepository trainStationRepository;
     private final CacheManager cacheManager;
+    private final CorridorTrackService corridorTrackService;
 
     private record CachedHubBoard(List<StationBoardTrainDto> trains, long fetchedAtMs, boolean errorEntry) {
         boolean isExpired() {
@@ -59,11 +60,22 @@ public class TrainCorridorService {
             TrainService trainService,
             StationService stationService,
             TrainStationRepository trainStationRepository,
-            @Autowired(required = false) CacheManager cacheManager) {
+            CacheManager cacheManager) {
+        this(trainService, stationService, trainStationRepository, cacheManager, null);
+    }
+
+    @Autowired
+    public TrainCorridorService(
+            TrainService trainService,
+            StationService stationService,
+            TrainStationRepository trainStationRepository,
+            @Autowired(required = false) CacheManager cacheManager,
+            @Autowired(required = false) CorridorTrackService corridorTrackService) {
         this.trainService = trainService;
         this.stationService = stationService;
         this.trainStationRepository = trainStationRepository;
         this.cacheManager = cacheManager;
+        this.corridorTrackService = corridorTrackService;
     }
 
     public TrainCorridorDto getTrainCorridor(
@@ -339,6 +351,9 @@ public class TrainCorridorService {
             resultTrains.add(nearby.get(i));
         }
 
+        // 8. Resolve India-wide real block-section track counts (OSM permanently cached in DB) + live-evidence floor
+        List<TrainCorridorDto.CorridorSegmentDto> segments = resolveCorridorSegments(windowStops, resultTrains);
+
         return new TrainCorridorDto(
                 trainNumber,
                 route.trainName() != null ? route.trainName() : ("Train " + trainNumber),
@@ -350,8 +365,55 @@ public class TrainCorridorService {
                 hubCacheHit,
                 fetchedAt,
                 corridorStations,
-                resultTrains
+                resultTrains,
+                segments
         );
+    }
+
+    private List<TrainCorridorDto.CorridorSegmentDto> resolveCorridorSegments(
+            List<RouteStationDto> windowStops,
+            List<CorridorTrainDto> trains
+    ) {
+        if (windowStops.size() < 2) return List.of();
+        List<TrainCorridorDto.CorridorSegmentDto> base;
+        if (corridorTrackService != null) {
+            base = corridorTrackService.resolveSegments(windowStops);
+        } else {
+            base = new ArrayList<>(windowStops.size() - 1);
+            for (int i = 0; i < windowStops.size() - 1; i++) {
+                base.add(new TrainCorridorDto.CorridorSegmentDto(
+                        norm(windowStops.get(i).stationCode()),
+                        norm(windowStops.get(i + 1).stationCode()),
+                        2,
+                        "AUTO"));
+            }
+        }
+        // Live-evidence floor: never draw fewer tracks than live trains actively occupying the open section simultaneously
+        List<TrainCorridorDto.CorridorSegmentDto> out = new ArrayList<>(base.size());
+        for (int i = 0; i < base.size(); i++) {
+            TrainCorridorDto.CorridorSegmentDto seg = base.get(i);
+            int liveInside = 0;
+            boolean hasUp = false, hasDown = false;
+            for (CorridorTrainDto t : trains) {
+                if ("SCHEDULE_EST".equals(t.dataSource())) continue;
+                if (t.corridorPos() > i + 0.08 && t.corridorPos() < i + 0.92) {
+                    liveInside++;
+                    if (t.directionSign() < 0) hasDown = true;
+                    else hasUp = true;
+                }
+            }
+            int minByEvidence = 1;
+            if (hasUp && hasDown) minByEvidence = 2;
+            if (liveInside >= 3) minByEvidence = Math.max(minByEvidence, 3);
+            if (liveInside >= 4) minByEvidence = Math.max(minByEvidence, 4);
+
+            if (minByEvidence > seg.trackCount()) {
+                out.add(new TrainCorridorDto.CorridorSegmentDto(seg.fromCode(), seg.toCode(), Math.min(4, minByEvidence), "LIVE_EXPANDED"));
+            } else {
+                out.add(seg);
+            }
+        }
+        return out;
     }
 
     private CorridorTrainDto buildNearbyTrainDto(
