@@ -2248,7 +2248,18 @@ public class RailRadarClient {
     private String locationInfo(String currentCode, String currentName, String status, String previousName, String nextName) {
         if (currentName != null || currentCode != null) {
             String place = currentName != null ? currentName : currentCode;
-            return (status != null ? status : "Located") + " at " + place;
+            String raw = status != null ? status.trim() : "";
+            String lower = raw.toLowerCase(java.util.Locale.ROOT);
+            if (lower.contains("depart")) {
+                return "Departed from " + place;
+            }
+            if (lower.contains("passed") || lower.contains("cross")) {
+                return "Passed " + place;
+            }
+            if (lower.contains("at-station") || lower.contains("at_station") || lower.contains("at station") || lower.equals("arrived") || lower.isEmpty() || lower.equals("located")) {
+                return "At " + place;
+            }
+            return raw + " — " + place;
         }
         if (previousName != null && nextName != null) return "Between " + previousName + " and " + nextName;
         if (nextName != null) return "Approaching " + nextName;

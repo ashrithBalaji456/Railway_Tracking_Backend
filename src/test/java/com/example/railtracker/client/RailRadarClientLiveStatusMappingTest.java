@@ -392,4 +392,48 @@ class RailRadarClientLiveStatusMappingTest {
         assertNull(kzj.actualDeparture(), "Estimated provenance must never be promoted to confirmed actualDeparture");
         assertEquals("22:03", kzj.expectedDeparture());
     }
+
+    @Test
+    void departedStatusFormatsNaturalHeadlineWithoutDepartedAtBug() throws Exception {
+        RailRadarClient client = clientWithFixedIstClock("2026-12-25T20:34:00Z"); // 02:04 IST
+        String json = """
+            {
+              "startDate": "2026-12-25",
+              "data": {
+                "trainNumber": "22075",
+                "trainName": "Charlapalli - Gorakhpur Amrit Bharat Express",
+                "runStatus": "running",
+                "delayMinutes": 132,
+                "currentLocation": {
+                  "stationCode": "KZJ",
+                  "stationName": "Kazipet Jn",
+                  "status": "departed",
+                  "speed": 0
+                },
+                "route": [
+                  {
+                    "sequence": 16,
+                    "stationCode": "KZJ",
+                    "stationName": "Kazipet Jn",
+                    "isHalt": true,
+                    "scheduledArrival": "2026-12-25T23:28:00+05:30",
+                    "actualArrival": "2026-12-26T01:40:16+05:30",
+                    "scheduledDeparture": "2026-12-25T23:30:00+05:30",
+                    "status": "departed"
+                  },
+                  {
+                    "sequence": 17,
+                    "stationCode": "HSP",
+                    "stationName": "Hasanparti Road",
+                    "isHalt": false,
+                    "status": "upcoming"
+                  }
+                ]
+              }
+            }
+            """;
+
+        RailRadarTrainLiveStatus parsed = client.parseLiveStatusForTest("22075", mapper.readTree(json));
+        assertEquals("Departed from Kazipet Jn", parsed.lastLocationInfo());
+    }
 }
