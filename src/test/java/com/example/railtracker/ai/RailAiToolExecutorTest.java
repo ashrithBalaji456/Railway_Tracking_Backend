@@ -133,5 +133,11 @@ class RailAiToolExecutorTest {
         assertTrue(fallback.response().contains("1h 25m late"));
         assertTrue(fallback.response().contains("PF 3"));
         assertTrue(fallback.response().contains("Partially cancelled beyond BPQ"));
+
+        // Verify informal/Tenglish/typo fallback matching
+        RailAiResponse tenglish = svc.getAiResponse("guest", new RailAiRequest("17035 eppudu vastundi dely ah?", "17035", null, "2026-12-25"));
+        assertTrue(tenglish.response().contains("1h 25m late"));
+        RailAiResponse hinglishCancel = svc.getAiResponse("guest", new RailAiRequest("kal train radd hai kya", null));
+        assertTrue(hinglishCancel.response().contains("/disruptions"));
     }
 }

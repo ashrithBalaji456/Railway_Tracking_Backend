@@ -122,7 +122,7 @@ public class RailAiServiceImpl implements RailAiService {
             6. For delay questions, check live status AND route (and `get_train_delay_report` if helpful) to pinpoint where delays grew.
             7. For Special trains (starting with `0` or marked Special/SPL/TOD), explicitly explain their lower operational track priority compared to regular scheduled express/superfast/Rajdhani trains (often held in loop lines for overtakes, causing gradual delay buildup).
             8. For questions about station food, snacks, or platform stalls, recommend authentic local specialties specific to that station's town/district (e.g., Jammikunta/Karimnagar: Sarva Pindi & Sakinalu; Ratlam: Ratlami Sev; Vijayawada: Mirchi Bajji).
-            9. Respond concisely with clear bullet points and in the same language as the user.
+            9. Respond concisely with clear bullet points and in the same language/style as the user — gracefully understand broken or informal ("butler") English, spelling mistakes, native Indian scripts (Hindi, Telugu, Tamil, Kannada, Malayalam, Bengali, Marathi, Gujarati), and romanized code-mixed queries (Hinglish, Tenglish, Tanglish, Kanglish, Manglish). When station or train names are abbreviated or misspelled (e.g., "secbad", "kazipt", "charminr"), normalize and resolve them using `search_stations` / `search_trains` (trying corrected spellings before saying not found). Always keep clock times in 12-hour AM/PM IST and delays/durations in `Xh Ym`.
             """;
     }
 
@@ -162,11 +162,23 @@ public class RailAiServiceImpl implements RailAiService {
         return new RailAiResponse(reply);
     }
 
+    private static boolean containsAny(String text, String... keywords) {
+        for (String kw : keywords) {
+            if (text.contains(kw)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private String executeFallbackRules(String prompt, String trainNumber, TrainLiveStatusDto liveStatus, TrainRouteDto route) {
-        String cleaned = prompt.toLowerCase();
+        String cleaned = (prompt != null ? prompt : "").toLowerCase(java.util.Locale.ROOT);
         boolean hasLive = (liveStatus != null);
 
-        if (cleaned.contains("delay") || cleaned.contains("late") || cleaned.contains("status")) {
+        if (containsAny(cleaned,
+                "delay", "dely", "late", "lat ", "status", "sttus", "where", "live", "running",
+                "eppudu", "ekkada", "ekada", "vastundi", "vachindi", "aagaya", "kitna", "kaha", "kahan",
+                "kab", "enga", "eppo", "ellide", "evide", "లేట్", "ఎప్పుడు", "ఎక్కడ", "लेट", "कब", "कहाँ", "कहा")) {
             if (hasLive) {
                 boolean isSpecial = RailAiToolExecutor.isSpecialTrain(liveStatus.trainNumber(), liveStatus.trainName(), null);
                 String specialNote = isSpecial
@@ -186,7 +198,7 @@ public class RailAiServiceImpl implements RailAiService {
             return "To check live delay status, please provide a train number or open a train's tracking page first.";
         }
 
-        if (cleaned.contains("route") || cleaned.contains("halts") || cleaned.contains("schedule") || cleaned.contains("stop")) {
+        if (containsAny(cleaned, "route", "rout", "halt", "schedule", "sched", "stop", "timetabl", "time table", "timings")) {
             if (hasLive && route != null) {
                 return String.format(
                         "%s (%s) runs from %s to %s (%d km, %s, %d stops).",
@@ -198,35 +210,35 @@ public class RailAiServiceImpl implements RailAiService {
             return "Please select a train first to view its scheduled route and halts.";
         }
 
-        if (cleaned.contains("cancel") || cleaned.contains("divert") || cleaned.contains("resched") || cleaned.contains("disrupt")) {
+        if (containsAny(cleaned, "cancel", "cancl", "divert", "divrt", "resched", "resch", "disrupt", "raddu", "radd", "short termin", "రద్దు", "रद्द")) {
             return "Open the **Disruptions** tab (`/disruptions`) to check cancelled, partially cancelled, diverted, and rescheduled trains by date. Timetable cards also show the exact affected rake date (`Starts <date>`).";
         }
 
-        if (cleaned.contains("near") || cleaned.contains("cross") || cleaned.contains("corridor") || cleaned.contains("ahead") || cleaned.contains("behind")) {
+        if (containsAny(cleaned, "near", "cross", "corridor", "ahead", "behind", "opposite", "pakka", "mundu", "venuka", "aage", "peeche")) {
             return "Open any active train and switch the top tab to **Near / Crossings** to see trains ahead, behind, and crossing along the same corridor, plus verified/auto-expanding station platforms and physical track counts.";
         }
 
-        if (cleaned.contains("coach") || cleaned.contains("seat") || cleaned.contains("berth") || cleaned.contains("rake") || cleaned.contains("lhb") || cleaned.contains("icf")) {
+        if (containsAny(cleaned, "coach", "coch", "seat", "seet", "berth", "birth", "rake", "lhb", "icf", "bogie", "dabba")) {
             return "Open the **Coaches** section inside any train page or visit **Seat Finder** (`/seat-finder`) to view rake type (`LHB`/`ICF`/`TRAINSET`), coach position on the platform, and 3D berth layouts.";
         }
 
-        if (cleaned.contains("metro") || cleaned.contains("mmts") || cleaned.contains("local") || cleaned.contains("memu") || cleaned.contains("demu")) {
+        if (containsAny(cleaned, "metro", "mmts", "local", "memu", "demu", "emu")) {
             return "Visit **Local & Metro** (`/local-metro`) for Mumbai, Kolkata, Chennai, and Hyderabad suburban trains, Pan-India MEMU/DEMU lookup, and the 18-city Metro route planner with verified interchange platforms and GPS wake alarms.";
         }
 
-        if (cleaned.contains("fare") || cleaned.contains("ticket price") || cleaned.contains("cost")) {
+        if (containsAny(cleaned, "fare", "fair", "ticket price", "tiket", "price", "cost", "bhada", "rate", "dhara")) {
             return "Open any train page and tap **Fare** to check official class-wise ticket fares between your boarding and destination stations.";
         }
 
-        if (cleaned.contains("pnr") || cleaned.contains("chart")) {
+        if (containsAny(cleaned, "pnr", "chart")) {
             return "Visit **PNR & Reminders** (`/pnr`) for chart preparation timing guidance (1st chart 10 hrs before departure for trains departing after 2:00 PM / before 5:00 AM; 8:00–9:00 PM previous night for morning trains; final chart 30 mins prior) and automated departure email reminders.";
         }
 
-        if (cleaned.contains("alert") || cleaned.contains("alarm") || cleaned.contains("notification") || cleaned.contains("wake")) {
+        if (containsAny(cleaned, "alert", "alarm", "alrm", "notification", "notif", "wake", "ring")) {
             return "Use the **Alarm** icon inside any train page (Landmark or Adaptive delay-aware alarm) or **Metro Tracker** (`/metro/track`) for lock-screen GPS wake alarms with snooze and custom ringtones. For email delay warnings, tap the **Bell** icon.";
         }
 
-        if (cleaned.contains("food") || cleaned.contains("specialt") || cleaned.contains("snack") || cleaned.contains("dish") || cleaned.contains("stall") || cleaned.contains("delicac") || cleaned.contains("eat")) {
+        if (containsAny(cleaned, "food", "specialt", "snack", "dish", "stall", "delicac", "eat", "tindi", "bhojanam", "khana", "chai")) {
             if (cleaned.contains("jammikunta") || cleaned.contains("jmkt") || cleaned.contains("karimnagar")) {
                 return "🍲 Local Trackside Specialties for Jammikunta (JMKT) & Northern Telangana:\n\n" +
                         "• Crispy Hot Sarva Pindi: Authentic spiced rice-flour flatbread with chana dal, sesame seeds, and green chilies—a beloved local specialty of Karimnagar and Jammikunta.\n" +
