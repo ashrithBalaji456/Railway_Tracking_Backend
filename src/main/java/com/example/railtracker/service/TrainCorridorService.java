@@ -40,6 +40,8 @@ public class TrainCorridorService {
     private static final long HUB_CACHE_TTL_MS = 5 * 60 * 1000L;
     private static final long ERROR_COOLDOWN_MS = 60 * 1000L;
     private static final int MAX_CORRIDOR_TRAINS = 12;
+    private static final int HUB_LOOKBACK_MINS = 35;
+    private static final int HUB_LOOKAHEAD_MINS = 75;
     private static final int SCHEDULE_LOOKBACK_MINS = 45;
     private static final int SCHEDULE_LOOKAHEAD_MINS = 90;
 
@@ -346,7 +348,7 @@ public class TrainCorridorService {
         List<CorridorTrainDto> resultTrains = new ArrayList<>();
         resultTrains.add(new CorridorTrainDto(
                 trainNumber,
-                route.trainName() != null ? route.trainName() : ("Train " + trainNumber),
+                normalizeTrainName(route.trainName() != null ? route.trainName() : ("Train " + trainNumber)),
                 route.trainType(),
                 toCategoryBadge(route.trainType(), route.trainName()),
                 "CURRENT",
@@ -513,12 +515,12 @@ public class TrainCorridorService {
             int nowMin
     ) {
         Train trainEntity = !sharedStops.isEmpty() ? sharedStops.get(0).getTrain() : null;
-        String trainName = firstNonBlank(
+        String trainName = normalizeTrainName(firstNonBlank(
                 cachedLive != null ? cachedLive.trainName() : null,
                 hubRow != null ? hubRow.trainName() : null,
                 trainEntity != null ? trainEntity.getTrainName() : null,
                 "Train " + candNum
-        );
+        ));
         String trainType = firstNonBlank(
                 hubRow != null ? hubRow.trainType() : null,
                 trainEntity != null ? trainEntity.getTrainType() : null,
@@ -584,6 +586,17 @@ public class TrainCorridorService {
             int signedDiffMin = refMin - nowMin;
             if (signedDiffMin < -720) signedDiffMin += 1440;
             if (signedDiffMin > 720) signedDiffMin -= 1440;
+
+            // Strict near-now horizon on HUB_LIVE (RailRadar /live omits hours= cap, so 10:40 PM / 3:50 AM / 8:40 AM
+            // trains can appear on a hub board hours early even though they are hundreds of km away!).
+            boolean currentlyAtHub = "AT_STATION".equals(normStatus) || "ARRIVED".equals(normStatus);
+            if (!currentlyAtHub && tRef != null) {
+                if ("DEPARTED".equals(normStatus)) {
+                    if (signedDiffMin < -HUB_LOOKBACK_MINS) return null;
+                } else if (signedDiffMin < -HUB_LOOKBACK_MINS || signedDiffMin > HUB_LOOKAHEAD_MINS) {
+                    return null;
+                }
+            }
 
             double offset = 0.0;
             String nextCode = null;
@@ -1192,6 +1205,11 @@ public class TrainCorridorService {
 
     private static String stationLabel(RouteStationDto s) {
         return s.stationName() != null && !s.stationName().isBlank() ? s.stationName().toUpperCase() : norm(s.stationCode());
+    }
+
+    private static String normalizeTrainName(String name) {
+        if (name == null) return null;
+        return name.trim().replaceFirst("(?i)^da-gama\\b", "Vasco-da-Gama");
     }
 
     private static String norm(String s) {

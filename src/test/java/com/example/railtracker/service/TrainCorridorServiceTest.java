@@ -371,4 +371,57 @@ class TrainCorridorServiceTest {
         CorridorStationDto jet = dto.stations().stream().filter(s -> s.stationCode().equals("JET")).findFirst().orElseThrow();
         assertEquals("Exp 19:00", jet.actualOrExpectedTime());
     }
+
+    @Test
+    void filtersOutFarFutureHubLiveTrainsAndNormalizesTruncatedTrainName() {
+        TrainService trainService = mock(TrainService.class);
+        StationService stationService = mock(StationService.class);
+        TrainStationRepository tsRepo = mock(TrainStationRepository.class);
+        com.example.railtracker.repository.StationRepository stRepo = mock(com.example.railtracker.repository.StationRepository.class);
+        ConcurrentMapCacheManager cacheManager = new ConcurrentMapCacheManager("train:live");
+
+        List<RouteStationDto> stops = List.of(
+                new RouteStationDto("BN", "Bibinagar", 1, LocalTime.of(19, 20), LocalTime.of(19, 22), 1, 1, 2, "STOPPING", true, 17.46, 78.79, 0.0, 60.0),
+                new RouteStationDto("BG", "Bhongir", 2, LocalTime.of(19, 35), LocalTime.of(19, 37), 1, 1, 2, "STOPPING", true, 17.51, 78.89, 13.0, 60.0)
+        );
+        when(trainService.getTrainRoute("12760")).thenReturn(new TrainRouteDto(
+                "12760", "Charminar SF", "Superfast", "HYB", "TBM", 821, 800, "DAILY", null, stops
+        ));
+        cacheManager.getCache("train:live").put("12760_current", new TrainLiveStatusDto(
+                "12760", "Charminar SF", "RUNNING", "BN", "Bibinagar", "BG", "Bhongir", 5,
+                17.46, 78.79, 60.0, 0.0, 13.0, "At Bibinagar", LocalDateTime.now(),
+                List.of(new TrainLiveStatusDto.StationStatusDto("BN", "Bibinagar", 1, "19:20", "19:22", "19:25", null, 5, "AT_STATION", true, "2"))
+        ));
+
+        Station sBg = mkStation("BG", "Bhongir", "NSG3");
+        when(tsRepo.findByStationCodesWithDetails(anyCollection())).thenReturn(List.of(
+                mkTs(mkTrain("17321", "da-Gama - Jasidih Weekly Express", "Mail/Express", "DAILY"), sBg, 1, LocalTime.of(19, 50), LocalTime.of(19, 52))
+        ));
+        when(stRepo.findByStationCodeIn(anyCollection())).thenReturn(List.of());
+
+        // Now is 19:25 (7:25 PM):
+        // - 17321 at 19:50 (+25m) -> KEEP & normalize name to "Vasco-da-Gama - Jasidih Weekly Express"
+        // - 12720 Raipur SF at 22:40 (+195m) -> DROP (too far ahead!)
+        // - 17434 delayed to 03:50 AM (+505m) -> DROP (too far ahead!)
+        // - 12799 departed at 18:10 (-75m) -> DROP (departed > 35m ago!)
+        when(stationService.getStationLiveBoard(eq("BG"), eq(2), eq("ALL"))).thenReturn(List.of(
+                new StationBoardTrainDto("17321", "da-Gama - Jasidih Weekly Express", "Mail/Express", "DAILY", "VSG", "JSME",
+                        LocalTime.of(19, 50), LocalTime.of(19, 52), null, null, 0, "STOPPING", true, "UPCOMING", 1, 1, "1", "LHB"),
+                new StationBoardTrainDto("12720", "Raipur SF Express", "Superfast", "DAILY", "HYB", "R",
+                        LocalTime.of(22, 40), LocalTime.of(22, 42), null, null, 0, "STOPPING", true, "UPCOMING", 1, 1, "2", "LHB"),
+                new StationBoardTrainDto("17434", "Tirupati Weekly Express", "Mail/Express", "DAILY", "TPTY", "SC",
+                        LocalTime.of(17, 54), LocalTime.of(17, 56), null, null, 596, "STOPPING", true, "UPCOMING", 1, 1, "2", "ICF"),
+                new StationBoardTrainDto("12799", "Old Departed Exp", "Mail/Express", "DAILY", "SC", "KZJ",
+                        LocalTime.of(18, 8), LocalTime.of(18, 10), LocalTime.of(18, 8), LocalTime.of(18, 10), 0, "STOPPING", true, "DEPARTED", 1, 1, "1", "ICF")
+        ));
+
+        TrainCorridorService svc = new TrainCorridorService(trainService, stationService, tsRepo, cacheManager, null, stRepo);
+        TrainCorridorDto dto = svc.getTrainCorridor("12760", "BN", 4, null, LocalDate.of(2026, 12, 25), LocalTime.of(19, 25));
+
+        CorridorTrainDto kept = dto.trains().stream().filter(t -> t.trainNumber().equals("17321")).findFirst().orElseThrow();
+        assertEquals("Vasco-da-Gama - Jasidih Weekly Express", kept.trainName());
+        assertTrue(dto.trains().stream().noneMatch(t -> t.trainNumber().equals("12720")));
+        assertTrue(dto.trains().stream().noneMatch(t -> t.trainNumber().equals("17434")));
+        assertTrue(dto.trains().stream().noneMatch(t -> t.trainNumber().equals("12799")));
+    }
 }
