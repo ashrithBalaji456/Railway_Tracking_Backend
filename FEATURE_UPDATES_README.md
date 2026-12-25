@@ -10,7 +10,7 @@
 
 | Milestone Range | What Changed for Passengers |
 | :--- | :--- |
-| **Dec 13 – Dec 25, 2026** | Stale-Departure & Cancelled-Board Accuracy, Deeply Delayed Stopping Probes, Smooth Mainline/Metro GPS Hysteresis, Direct In-Service Locked-Screen Alarms, Full Partial-Cancel Text, `91 / 99` Verified Metro Interchange Platforms, Redesigned Stopping/Passing Live Board Cards, `MEMU`/`EMU`/`DEMU` `TRAINSET` Classification & Multi-Day Origin Date Tracking, Rescheduled `(HH:MM hrs. late)` Live Board Recovery, Multi-User Clock-Aligned Sync & Live Cache Cross-Warming, Zero-Duplicate Scheduler/Alert Caching & DB N+1 Batching, Diverted Skipped Stops & Off-Route Cabin Snapping, Smart Diversion Train-Icon Pin & Timeline Progression, Full-Screen Mobile Modals & Edge-to-Edge UI, Unified Back Gesture & Live Board Back-Return (0 Extra APIs), Strict `Xh Ym` Delay/Duration Formatting & Non-Green Delay Colors, Permission-free Metro Sim & Android 15/16 service hardening, Cross-board Cancel/Reschedule badges, Auto-shifting Rescheduled slots, Lock-screen Metro Wake Alarm & `0.5x` Sim, 3D LHB/ICF Coach Viewer & Seat Finder |
+| **Dec 13 – Dec 25, 2026** | `Near / Crossings` Live Corridor Schematic & Verified/Auto-Expanding Platforms, Stale-Departure & Cancelled-Board Accuracy, Deeply Delayed Stopping Probes, Smooth Mainline/Metro GPS Hysteresis, Direct In-Service Locked-Screen Alarms, Full Partial-Cancel Text, `91 / 99` Verified Metro Interchange Platforms, Redesigned Stopping/Passing Live Board Cards, `MEMU`/`EMU`/`DEMU` `TRAINSET` Classification & Multi-Day Origin Date Tracking, Rescheduled `(HH:MM hrs. late)` Live Board Recovery, Multi-User Clock-Aligned Sync & Live Cache Cross-Warming, Zero-Duplicate Scheduler/Alert Caching & DB N+1 Batching, Diverted Skipped Stops & Off-Route Cabin Snapping, Smart Diversion Train-Icon Pin & Timeline Progression, Full-Screen Mobile Modals & Edge-to-Edge UI, Unified Back Gesture & Live Board Back-Return (0 Extra APIs), Strict `Xh Ym` Delay/Duration Formatting & Non-Green Delay Colors, Permission-free Metro Sim & Android 15/16 service hardening, Cross-board Cancel/Reschedule badges, Auto-shifting Rescheduled slots, Lock-screen Metro Wake Alarm & `0.5x` Sim, 3D LHB/ICF Coach Viewer & Seat Finder |
 | **Dec 03 – Dec 11, 2026** | 18-City 854-Stop Metro Guide, Live Metro Companion, Regional Live Radar Map, Offline Satellite GPS Tracking, Partial-Cancellation Detection & 0-API Doze Alarms |
 | **Nov 17 – Nov 18, 2026** | 20 Himachal Heritage Rail Stories in 4K Photography, Seamless Email Deep Links & Story-Aware RailAI |
 | **Nov 10 – Nov 12, 2026** | Physical Station Milestone & Non-Stop Waypoint Alarms, Telemetry Dashboard, 10,768 Trains & 10,794 Stations Directory, 55 km Nearby Bypass Clusters |
@@ -21,6 +21,26 @@
 ---
 
 ## 🗓️ Detailed Chronological Updates (Newest First)
+
+---
+
+### 0f. `Near / Crossings` Live Corridor Schematic & Auto-Expanding Junction Platforms
+**Date & Time:** Dec 25, 2026 • 05:15 PM IST
+
+- **Before the Update:**
+  Opening a train's live status showed only that single train's timetable and map—there was no quick track-schematic view showing which trains were running **ahead**, **behind**, or **crossing** in the opposite direction along the same corridor, or visually depicting multi-platform junctions and terminals.
+- **After the Update:**
+  - **Top `Running` | `Near / Crossings` Switcher (`TrainDetails.tsx`, `TrainCorridorNearView.tsx`):** Added a clean segmented tab right in the Train Details header (`Running` remains the default, keeping the timeline mounted for instant **0-extra-API** switching back).
+  - **Quota-Safe Corridor Crossing Engine (`GET /api/v1/trains/{trainNumber}/corridor`, `TrainCorridorService`):**
+    - Loads the **`±4` station window** and overlapping trains from PostgreSQL in **1 batch `JOIN FETCH`** (`TrainStationRepository.findByStationCodesWithDetails`, zero N+1), determines exact direction (`AHEAD`, `BEHIND`, `CROSSING`, `CROSSED`) from shared sequence order, peeks warm 2-minute `train:live` cache entries (**0 extra calls**), and fetches at most **1 cached 5-minute live board** for the corridor's focal hub (`<= 1` RailRadar call).
+    - Skips cancelled cached trains and trains that already exited the corridor window, prefers stop-specific delays, computes real elapsed departure progress for your `CURRENT` train (with midnight rollover & `> 130 km/h` speed guard), and caps output cleanly at **12 nearby trains + your train (`13` cards)**.
+  - **Verified & Auto-Expanding Station Platforms (`StationPlatformCatalog.java`):**
+    - Ships **58** Wikipedia-verified major junction/terminal/central platform counts (`HWH` 24, `SDAH` 21, `CSMT` 18, `MAS` 17, `NDLS`/`DLI` 16, `SC`/`BZA`/`SBC` 10, `CHZ` 9, `WL` 4, `KZJ` 3, `KMT` 2).
+    - Unlisted stations never guess a fixed count: they default to `AUTO` double-track rails and **auto-expand** dynamically whenever a real assigned `PF > 2` appears on the focal hub board, your train's live status, or warm nearby `train:live` cache entries.
+  - **Collision-Free Vertical SVG Track Schematic (`TrainCorridorNearView.tsx`):**
+    - Distance-proportional station gaps (`sqrt`-scaled `92–200 px` with `km` labels), curved turnout loops expanding up to 6 visual tracks, directional arrow pins (`▲` same direction, `▼` crossing) that shift sideways cleanly when 2–3+ trains share a station, top-clamped card de-overlapping so **10–12+ clustered trains never clip**, clickable cards navigating straight to `/trains/{num}`, honest **`LIVE`** vs **`EST`** badges, 12-hour `AM`/`PM` clocks, `Xh Ym` delays, and non-green delay colors.
+- **Real-World Example:**
+  On **Train `12760` (Charminar Express)** at **Ghatkesar (`GT`)**, tap **`Near / Crossings`** to see **Charlapalli (`CHZ`, `9 PF` verified)**, **`GT` (`4+ PF` auto-expanded when PF 4 is assigned)**, **`12764` Padmavathi SF (`AHEAD`, `LIVE`)**, and opposite-direction **`17012` (`CROSSING`, `▼`)** with zero quota spikes.
 
 ---
 

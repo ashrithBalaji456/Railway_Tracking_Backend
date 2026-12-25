@@ -137,6 +137,7 @@ This document is engineered for software engineers, systems architects, students
 35. [Multi-Day Origin Journey-Date Propagation, `MEMU`/`EMU`/`DEMU` `TRAINSET` Classification & Batch Query Elimination](#35-multi-day-origin-journey-date-propagation-memuemudemu-trainset-classification--batch-query-elimination-traincategoryhelper-journeyoptiondto-journeyserviceimpl)
 36. [Gzip Wire Compression, Upstream Decoding & Log Overhead Reduction](#36-gzip-wire-compression-upstream-decoding--log-overhead-reduction-applicationyml-railradarclient)
 37. [Stale-Departure Provenance Guard, Cancelled Board Retention, Pass 2C Delayed Stopping Probes & Manual Refresh Bypass](#37-stale-departure-provenance-guard-cancelled-board-retention-pass-2c-delayed-stopping-probes--manual-refresh-bypass-railradarclient-stationserviceimpl-traindisruptionserviceimpl-disruptionlookuphelper-traincontroller-trainserviceimpl)
+38. [`Near / Crossings` Live Corridor Schematic & Auto-Expanding Junction Platforms (`TrainCorridorService`, `StationPlatformCatalog`, `TrainCorridorDto`, `TrainStationRepository`)](#38-near--crossings-live-corridor-schematic--auto-expanding-junction-platforms-traincorridorservice-stationplatformcatalog-traincorridordto-trainstationrepository)
 
 ## 1. High-Level Architecture & Request Flow
 
@@ -3674,7 +3675,22 @@ Because RailRadar's public API has no pan-India bounding-box live stream, `Radar
   - Raised `DisruptionLookupHelper.buildConciseMessage(...)` truncation cap from `160` to `320` characters with clean word-boundary trimming so partial-cancellation and diversion notices keep full station names.
 - **Backward-Compatible Manual `?refresh=true` Live Bypass (`TrainService.java`, `TrainServiceImpl.java`, `TrainController.java`):**
   - Added default overload on `TrainService` plus `?refresh=true` query flag on `GET /api/v1/trains/{trainNumber}/live` to bypass read cache on explicit user refresh, write the fresh payload into `train:live`, and call `crossWarmLiveCache(...)` while leaving background alarm/scheduler polling cached.
-- **Verified Test Coverage:** Full Maven suite (`mvn test -q`) passed **`125` tests, `0` failures, `0` errors, `0` skipped** across **`26` suites** (including `RailRadarClientLiveStatusMappingTest`, `StationServiceRegressionAndQuotaTest` `test15`/`test16`, and `BoardAndJourneyDisruptionEnrichmentTest`).
+- **Verified Test Coverage:** Full Maven suite (`mvn test -q`) passed **`127` tests, `0` failures, `0` errors, `0` skipped** across **`27` suites** (including `RailRadarClientLiveStatusMappingTest`, `StationServiceRegressionAndQuotaTest` `test15`/`test16`, `BoardAndJourneyDisruptionEnrichmentTest`, and `TrainCorridorServiceTest`).
+
+---
+
+## 38. `Near / Crossings` Live Corridor Schematic & Auto-Expanding Junction Platforms (`TrainCorridorService`, `StationPlatformCatalog`, `TrainCorridorDto`, `TrainStationRepository`)
+
+- **Endpoint & Contracts (`TrainController.java`, `TrainCorridorDto.java`):**
+  - Exposed `GET /api/v1/trains/{trainNumber}/corridor?centerStation=&radius=4&journeyDate=` returning `CorridorStationDto` (`platformCount`, `platformSource`: `VERIFIED | EXPANDED | AUTO`, `assignedPlatformForCurrent`) and `CorridorTrainDto` (`relation`: `CURRENT | AHEAD | BEHIND | CROSSING | CROSSED`, `dataSource`: `CURRENT_LIVE | LIVE_CACHE | HUB_LIVE | SCHEDULE_EST`).
+- **Single-Query Corridor Discovery & Quota Guard (`TrainStationRepository.java`, `TrainCorridorService.java`):**
+  - `findByStationCodesWithDetails(...)` loads all overlapping trains touching the `±4` corridor window in **1 `JOIN FETCH` SQL query** (zero N+1).
+  - Peeks warm 2-minute `train:live` cache entries (`0` extra calls) — filtering out cancelled or already-exited trains via `hasAnyConfirmedStopOutsideWindow(...)` and global sequence comparisons, preferring stop-specific `delayMinutes`, and computing real elapsed own-train departure progress (`computeElapsedSegmentFraction` with midnight rollover and `> 130 km/h` guard).
+  - Fetches at most **1 cached 5-minute live board** for the corridor's focal hub (`NSG` tier + proximity), determines exact direction (`+1`/`-1`) from shared sequence order, falls back honestly to `SCHEDULE_EST` (`[-45m .. +90m]` running today incl. multi-day origin weekday shifts), and caps display at `MAX_CORRIDOR_TRAINS = 12` nearby trains (`13` cards total).
+- **Verified & Auto-Expanding Platforms (`StationPlatformCatalog.java`):**
+  - Maps **58** Wikipedia-verified major junctions, terminals, and centrals (`HWH` 24, `SDAH` 21, `CSMT` 18, `MAS` 17, `NDLS`/`DLI` 16, `SC`/`BZA`/`SBC`/`CNB`/`PRYJ` 10, `CHZ` 9, `WL` 4, `KZJ` 3, `KMT` 2).
+  - Unlisted stations default to `AUTO` (double track) and auto-expand whenever real assigned `PF > 2` appears from the focal hub board, `ownLive`, or warm nearby `train:live` entries.
+- **Verified by `TrainCorridorServiceTest.java`** (`detectsAheadBehindCrossingUsesWarmCacheAndAutoExpandsPlatforms` and `skipsCancelledAndAlreadyExitedCachedTrainsAndUsesElapsedDepartureProgress`).
 
 
 

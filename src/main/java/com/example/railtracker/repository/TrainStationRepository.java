@@ -25,4 +25,7 @@ public interface TrainStationRepository extends JpaRepository<TrainStation, Long
 
     @Query("SELECT ts FROM TrainStation ts JOIN FETCH ts.train JOIN FETCH ts.station WHERE ts.station.stationCode = :stationCode")
     List<TrainStation> findByStationCodeWithDetails(@Param("stationCode") String stationCode);
+
+    @Query("SELECT ts FROM TrainStation ts JOIN FETCH ts.train JOIN FETCH ts.station WHERE ts.station.stationCode IN :stationCodes")
+    List<TrainStation> findByStationCodesWithDetails(@Param("stationCodes") java.util.Collection<String> stationCodes);
 }

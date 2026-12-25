@@ -23,6 +23,7 @@ public class TrainController {
     private final com.example.railtracker.service.BrevoEmailService brevoEmailService;
     private final TrainCatalogSyncService trainCatalogSyncService;
     private final SuburbanTrainService suburbanTrainService;
+    private final com.example.railtracker.service.TrainCorridorService trainCorridorService;
 
     public TrainController(
             TrainService trainService,
@@ -31,7 +32,18 @@ public class TrainController {
             DataInitializer dataInitializer,
             com.example.railtracker.service.BrevoEmailService brevoEmailService,
             TrainCatalogSyncService trainCatalogSyncService) {
-        this(trainService, trainRepository, stationRepository, dataInitializer, brevoEmailService, trainCatalogSyncService, null);
+        this(trainService, trainRepository, stationRepository, dataInitializer, brevoEmailService, trainCatalogSyncService, null, null);
+    }
+
+    public TrainController(
+            TrainService trainService,
+            TrainRepository trainRepository,
+            StationRepository stationRepository,
+            DataInitializer dataInitializer,
+            com.example.railtracker.service.BrevoEmailService brevoEmailService,
+            TrainCatalogSyncService trainCatalogSyncService,
+            SuburbanTrainService suburbanTrainService) {
+        this(trainService, trainRepository, stationRepository, dataInitializer, brevoEmailService, trainCatalogSyncService, suburbanTrainService, null);
     }
 
     @org.springframework.beans.factory.annotation.Autowired
@@ -42,7 +54,8 @@ public class TrainController {
             @org.springframework.beans.factory.annotation.Autowired(required = false) DataInitializer dataInitializer,
             com.example.railtracker.service.BrevoEmailService brevoEmailService,
             @org.springframework.beans.factory.annotation.Autowired(required = false) TrainCatalogSyncService trainCatalogSyncService,
-            @org.springframework.beans.factory.annotation.Autowired(required = false) SuburbanTrainService suburbanTrainService) {
+            @org.springframework.beans.factory.annotation.Autowired(required = false) SuburbanTrainService suburbanTrainService,
+            @org.springframework.beans.factory.annotation.Autowired(required = false) com.example.railtracker.service.TrainCorridorService trainCorridorService) {
         this.trainService = trainService;
         this.trainRepository = trainRepository;
         this.stationRepository = stationRepository;
@@ -50,6 +63,7 @@ public class TrainController {
         this.brevoEmailService = brevoEmailService;
         this.trainCatalogSyncService = trainCatalogSyncService;
         this.suburbanTrainService = suburbanTrainService;
+        this.trainCorridorService = trainCorridorService;
     }
 
     @GetMapping("/count")
@@ -189,6 +203,19 @@ public class TrainController {
                         ? trainService.getTrainLiveStatus(trainNumber)
                         : trainService.getTrainLiveStatus(trainNumber, effectiveDate));
         return ResponseEntity.ok(ApiResponse.success("Live train status retrieved successfully", liveStatus));
+    }
+
+    @GetMapping("/{trainNumber}/corridor")
+    public ResponseEntity<ApiResponse<TrainCorridorDto>> getTrainCorridor(
+            @PathVariable("trainNumber") String trainNumber,
+            @RequestParam(value = "centerStation", required = false) String centerStation,
+            @RequestParam(value = "radius", defaultValue = "4") int radius,
+            @RequestParam(value = "journeyDate", required = false) String journeyDate) {
+        TrainCorridorDto data = trainCorridorService != null
+                ? trainCorridorService.getTrainCorridor(trainNumber, centerStation, radius, journeyDate)
+                : new TrainCorridorDto(trainNumber, "Train " + trainNumber, null, centerStation, centerStation,
+                        null, null, true, System.currentTimeMillis(), List.of(), List.of());
+        return ResponseEntity.ok(ApiResponse.success("Corridor crossing view retrieved successfully", data));
     }
 
     @GetMapping("/{trainNumber}/delay")
