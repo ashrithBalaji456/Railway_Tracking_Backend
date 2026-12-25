@@ -77,18 +77,95 @@ class BoardAndJourneyDisruptionEnrichmentTest {
 
         LiveStationBoardResponse res = service.getLiveStationBoardDetails("MCI", 8);
         assertEquals(2, res.trains().size());
-        // Active running/upcoming train (17034) ranks ahead of fully cancelled train (12724)
+        // Chronological order: 12724 (now+1h, CANCELLED) stays at its true time slot ahead of 17034 (now+2h, UPCOMING)
         var t12724 = res.trains().stream().filter(t -> "12724".equals(t.trainNumber())).findFirst().orElseThrow();
         var t17034 = res.trains().stream().filter(t -> "17034".equals(t.trainNumber())).findFirst().orElseThrow();
-        assertEquals("17034", res.trains().get(0).trainNumber());
+        assertEquals("12724", res.trains().get(0).trainNumber());
         assertEquals("CANCELLED", t12724.disruptionStatus());
         assertEquals(StationTrainLiveStatus.STATUS_UNAVAILABLE, t12724.liveStatus());
+        assertNull(t12724.expectedArrival(), "Cancelled train must not keep stale expectedArrival");
+        assertNull(t12724.expectedDeparture(), "Cancelled train must not keep stale expectedDeparture");
+        assertNull(t12724.delayMinutes(), "Cancelled train must not report a delay");
+        assertNull(t12724.platform(), "Cancelled train must not display a platform");
         assertTrue(t12724.disruptionMessage().contains("track maintenance"));
         assertEquals("PARTIALLY_CANCELLED", t17034.disruptionStatus());
         assertTrue(t17034.disruptionMessage().contains("Short terminated at MCI"));
 
         // Single batch lookup for all trains on the board
         verify(disruptionService, times(1)).getExceptions("ALL", null, false);
+    }
+
+    @Test
+    void overnightTrainDoesNotInheritTomorrowsCancellationAndDivertedSortsChronologically() {
+        // Simulate 17035 Balharshah Exp: Day 1 KZJ 22:50 -> Day 2 MCI 00:39.
+        // Running tonight's rake (origin = today) vs tomorrow's cancelled rake (origin = tomorrow).
+        java.time.ZonedDateTime nowIst = java.time.ZonedDateTime.now(IST);
+        String today = nowIst.toLocalDate().toString();
+        String tomorrow = nowIst.toLocalDate().plusDays(1).toString();
+        String tCancelSlotStr = nowIst.plusMinutes(45).format(java.time.format.DateTimeFormatter.ofPattern("HH:mm"));
+        String tCancelSlotIso = nowIst.plusMinutes(45).format(java.time.format.DateTimeFormatter.ISO_OFFSET_DATE_TIME);
+        String tDivertSchStr = nowIst.plusMinutes(70).format(java.time.format.DateTimeFormatter.ofPattern("HH:mm"));
+        String tDivertExpIso = nowIst.plusMinutes(190).format(java.time.format.DateTimeFormatter.ISO_OFFSET_DATE_TIME);
+        String tUpcStr = nowIst.plusMinutes(210).format(java.time.format.DateTimeFormatter.ofPattern("HH:mm"));
+        String tUpcIso = nowIst.plusMinutes(230).format(java.time.format.DateTimeFormatter.ISO_OFFSET_DATE_TIME);
+
+        TrainDisruptionService disruptionService = Mockito.mock(TrainDisruptionService.class);
+        when(disruptionService.getExceptions("ALL", null, false)).thenReturn(List.of(
+                new TrainExceptionDTO("17035", "Balharshah Express", "MAIL", tomorrow, "KZJ", "Kazipet Jn", "BPQ", "Balharshah",
+                        "CANCELLED", "CANCELLED", "Train is Cancelled", List.of(), null),
+                new TrainExceptionDTO("22075", "Amrit Bharat", "SF", today, "CHZ", "Charlapalli", "GKP", "Gorakhpur",
+                        "DIVERTED", "DIVERTED", "Diverted via ET-CNB", List.of(), null)
+        ));
+        DisruptionLookupHelper helper = new DisruptionLookupHelper(disruptionService);
+
+        RailwayDataProvider provider = Mockito.mock(RailwayDataProvider.class);
+        LiveStationBoardResponse rawBoard = new LiveStationBoardResponse(
+                new LiveStationBoardResponse.StationInfo("MCI", "Mancherial", "Mancherial", 18.87, 79.44),
+                new LiveStationBoardResponse.WindowInfo("23:45", "03:45", 4),
+                List.of(
+                        new LiveStationBoardResponse.LiveStationBoardTrain(
+                                "17035", "Balharshah Express", "MAIL",
+                                new LiveStationBoardResponse.StationCodeName("KZJ", "Kazipet Jn"),
+                                new LiveStationBoardResponse.StationCodeName("BPQ", "Balharshah"),
+                                StationPassType.STOPPING, tCancelSlotStr, tCancelSlotStr, tCancelSlotIso, tCancelSlotIso,
+                                21, "1", StationTrainLiveStatus.UPCOMING, "Daily", null, null, today),
+                        new LiveStationBoardResponse.LiveStationBoardTrain(
+                                "22075", "Amrit Bharat", "SF",
+                                new LiveStationBoardResponse.StationCodeName("CHZ", "Charlapalli"),
+                                new LiveStationBoardResponse.StationCodeName("GKP", "Gorakhpur"),
+                                StationPassType.STOPPING, tDivertSchStr, tDivertSchStr, tDivertExpIso, tDivertExpIso,
+                                120, "3", StationTrainLiveStatus.SCHEDULED, "Fri", null, null, today),
+                        new LiveStationBoardResponse.LiveStationBoardTrain(
+                                "12792", "Upcoming SF", "SF",
+                                new LiveStationBoardResponse.StationCodeName("SC", "Secunderabad"),
+                                new LiveStationBoardResponse.StationCodeName("DNR", "Danapur"),
+                                StationPassType.STOPPING, tUpcStr, tUpcStr, tUpcIso, tUpcIso,
+                                20, "1", StationTrainLiveStatus.UPCOMING, "Daily", null, null, today)
+                )
+        );
+        when(provider.getLiveStationBoardDetails("MCI", 4)).thenReturn(rawBoard);
+        when(provider.getStationBoard("MCI", true)).thenReturn(List.of());
+
+        StationRepository stationRepo = Mockito.mock(StationRepository.class);
+        TrainStationRepository tsRepo = Mockito.mock(TrainStationRepository.class);
+        TrainRepository trainRepo = Mockito.mock(TrainRepository.class);
+        when(trainRepo.findByTrainNumberIn(anyCollection())).thenReturn(List.of());
+
+        StationServiceImpl service = new StationServiceImpl(stationRepo, provider, tsRepo, trainRepo, null);
+        ReflectionTestUtils.setField(service, "disruptionLookupHelper", helper);
+
+        LiveStationBoardResponse res = service.getLiveStationBoardDetails("MCI", 4);
+        assertEquals(3, res.trains().size());
+
+        // Strict origin-date match: 17035 running today's rake must NOT inherit tomorrow's cancellation
+        var t17035 = res.trains().stream().filter(t -> "17035".equals(t.trainNumber())).findFirst().orElseThrow();
+        assertNull(t17035.disruptionStatus());
+        assertEquals(StationTrainLiveStatus.UPCOMING, t17035.liveStatus());
+        assertEquals(21, t17035.delayMinutes());
+
+        // Chronological order: 17035 (+45m) -> 22075 DIVERTED SCHEDULED (+190m) -> 12792 UPCOMING (+230m)
+        assertEquals(List.of("17035", "22075", "12792"),
+                res.trains().stream().map(LiveStationBoardResponse.LiveStationBoardTrain::trainNumber).toList());
     }
 
     @Test

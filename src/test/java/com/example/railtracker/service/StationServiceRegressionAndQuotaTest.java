@@ -566,11 +566,13 @@ class StationServiceRegressionAndQuotaTest {
 
     void test9_DelayedTrainEnteringWindow_IsIncluded() {
 
-        LocalTime now = LocalTime.now(ZoneId.of("Asia/Kolkata"));
+        ZonedDateTime nowDt = ZonedDateTime.now(ZoneId.of("Asia/Kolkata"));
 
-        // Scheduled 15 minutes before now (outside [now, now+4h] without delay)
+        // Scheduled 15 minutes before now (outside [now, now+4h] without delay; midnight-safe origin date)
 
-        LocalTime schArr = now.minusMinutes(15);
+        ZonedDateTime schDt = nowDt.minusMinutes(15);
+
+        LocalTime schArr = schDt.toLocalTime();
 
         LocalTime schDep = schArr.plusMinutes(5);
 
@@ -580,7 +582,7 @@ class StationServiceRegressionAndQuotaTest {
 
 
 
-        String today = LocalDate.now(ZoneId.of("Asia/Kolkata")).toString();
+        String originDate = schDt.toLocalDate().toString();
 
         TrainLiveStatusDto.StationStatusDto stop = new TrainLiveStatusDto.StationStatusDto(
 
@@ -600,11 +602,11 @@ class StationServiceRegressionAndQuotaTest {
 
                 35, 17.9, 79.5, 60.0, 45.0, 0.5, "Running",
 
-                LocalDateTime.now(), List.of(stop), false, false, false, null, null, today
+                LocalDateTime.now(), List.of(stop), false, false, false, null, null, originDate
 
         );
 
-        when(trainLiveCache.get("12345_" + today)).thenReturn(() -> cachedLive);
+        when(trainLiveCache.get("12345_" + originDate)).thenReturn(() -> cachedLive);
 
 
 
@@ -1325,7 +1327,7 @@ class StationServiceRegressionAndQuotaTest {
                 List.of(), nowIst.toString(), "DAILY", 80, 120, List.of()
         );
         when(helper.loadActiveIndex()).thenReturn(java.util.Map.of("66043", List.of(exc)));
-        when(helper.resolve(anyMap(), eq("66043"), anyString(), eq(true)))
+        when(helper.resolve(anyMap(), eq("66043"), anyString(), eq(false)))
                 .thenReturn(new DisruptionLookupHelper.ResolvedDisruption("CANCELLED", "Train is Cancelled", cancelDate));
         ReflectionTestUtils.setField(stationServiceImpl, "disruptionLookupHelper", helper);
 

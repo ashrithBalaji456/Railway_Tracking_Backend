@@ -3675,7 +3675,11 @@ Because RailRadar's public API has no pan-India bounding-box live stream, `Radar
   - Raised `DisruptionLookupHelper.buildConciseMessage(...)` truncation cap from `160` to `320` characters with clean word-boundary trimming so partial-cancellation and diversion notices keep full station names.
 - **Backward-Compatible Manual `?refresh=true` Live Bypass (`TrainService.java`, `TrainServiceImpl.java`, `TrainController.java`):**
   - Added default overload on `TrainService` plus `?refresh=true` query flag on `GET /api/v1/trains/{trainNumber}/live` to bypass read cache on explicit user refresh, write the fresh payload into `train:live`, and call `crossWarmLiveCache(...)` while leaving background alarm/scheduler polling cached.
-- **Verified Test Coverage:** Full Maven suite (`mvn test -q`) passed **`138` tests, `0` failures, `0` errors, `0` skipped** across **`28` suites** (including `RailRadarClientLiveStatusMappingTest`, `StationServiceRegressionAndQuotaTest` `test15`/`test16`, `BoardAndJourneyDisruptionEnrichmentTest`, `TrainCorridorServiceTest`, and `CorridorTrackServiceTest`).
+- **Verified Test Coverage:** Full Maven suite (`mvn test`) passed **`139 / 140`** initially (`1` midnight flake in `StationServiceRegressionAndQuotaTest.test9_DelayedTrainEnteringWindow_IsIncluded` at `00:00:51 IST`), and targeted re-run after fixing `test9`'s `originDate` mock passed **`32 / 32`** across `BoardAndJourneyDisruptionEnrichmentTest` (`7`), `DisruptionLookupHelperTest` (`4`), and `StationServiceRegressionAndQuotaTest` (`21`) (**`140 / 140` across `28` suites**).
+- **Overnight Disruption Date Accuracy & Chronological Board Order (Dec 26, 2026):**
+  - `StationBoardTrainDto` adds nullable `disruptionStartDate` (with a 20-arg backward-compatible constructor).
+  - `DisruptionLookupHelper.resolveForStationTimetable(...)` prefers exact `expectedOriginDate` and otherwise returns the earliest upcoming disruption (`startDate >= todayIst`) with its exact `startDate`, ignoring stale past records.
+  - `StationServiceImpl` switches all 3 Live Board `resolve(...)` calls to `allowTodayFallback = false`, clears `actArr`/`actDep`/`expArr`/`expDep`/`delayMinutes`/`platform` on full cancellations in both fresh and cached paths (re-sorting cached responses), and merges `UPCOMING`/`SCHEDULED`/`NOT_STARTED`/`STATUS_UNAVAILABLE`/`UNKNOWN` into chronological priority bucket `3`.
 
 ---
 

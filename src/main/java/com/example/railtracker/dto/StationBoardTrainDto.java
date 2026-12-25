@@ -22,8 +22,36 @@ public record StationBoardTrainDto(
     String platform,
     String rakeType,
     String disruptionStatus,
-    String disruptionMessage
+    String disruptionMessage,
+    String disruptionStartDate
 ) {
+    public StationBoardTrainDto(
+        String trainNumber,
+        String trainName,
+        String trainType,
+        String runningDays,
+        String sourceStation,
+        String destinationStation,
+        LocalTime scheduledArrival,
+        LocalTime scheduledDeparture,
+        LocalTime actualArrival,
+        LocalTime actualDeparture,
+        Integer delayMinutes,
+        String stopType,
+        Boolean isHalt,
+        String currentStatus,
+        Integer arrivalDay,
+        Integer departureDay,
+        String platform,
+        String rakeType,
+        String disruptionStatus,
+        String disruptionMessage
+    ) {
+        this(trainNumber, trainName, trainType, runningDays, sourceStation, destinationStation,
+             scheduledArrival, scheduledDeparture, actualArrival, actualDeparture, delayMinutes,
+             stopType, isHalt, currentStatus, arrivalDay, departureDay, platform, rakeType,
+             disruptionStatus, disruptionMessage, null);
+    }
     public StationBoardTrainDto(
         String trainNumber,
         String trainName,

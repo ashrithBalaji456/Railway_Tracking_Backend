@@ -188,6 +188,60 @@ public class DisruptionLookupHelper {
         return new ResolvedDisruption(status, msg, matched.startDate());
     }
 
+    /**
+     * Resolves the most relevant disruption for a station Timetable row while preserving its exact
+     * origin startDate so the UI can tie the badge/message strictly to the affected rake date
+     * (never mislabeling a running overnight rake with tomorrow's cancellation).
+     * Prefers an exact match for today's arriving origin date; otherwise picks the earliest
+     * upcoming disruption starting on or after todayIst.
+     */
+    public ResolvedDisruption resolveForStationTimetable(
+            Map<String, List<TrainExceptionDTO>> index,
+            String trainNumber,
+            String expectedOriginDate,
+            String todayIst
+    ) {
+        if (index == null || index.isEmpty() || trainNumber == null || trainNumber.isBlank()) {
+            return null;
+        }
+        List<TrainExceptionDTO> candidates = index.get(trainNumber.trim().toUpperCase());
+        if (candidates == null || candidates.isEmpty()) {
+            return null;
+        }
+
+        String targetDigits = normalizeDateDigits(expectedOriginDate);
+        if (!targetDigits.isEmpty()) {
+            for (TrainExceptionDTO dto : candidates) {
+                if (targetDigits.equals(normalizeDateDigits(dto.startDate()))) {
+                    String status = classifyException(dto);
+                    return new ResolvedDisruption(status, buildConciseMessage(dto, status), dto.startDate());
+                }
+            }
+        }
+
+        String todayIso = normalizeIsoDate(todayIst);
+        if (todayIso == null) {
+            todayIso = todayIst();
+        }
+        TrainExceptionDTO earliestUpcoming = null;
+        String earliestIso = null;
+        for (TrainExceptionDTO dto : candidates) {
+            String dtoIso = normalizeIsoDate(dto.startDate());
+            if (dtoIso == null || dtoIso.compareTo(todayIso) < 0) {
+                continue;
+            }
+            if (earliestIso == null || dtoIso.compareTo(earliestIso) < 0) {
+                earliestIso = dtoIso;
+                earliestUpcoming = dto;
+            }
+        }
+        if (earliestUpcoming == null) {
+            return null;
+        }
+        String status = classifyException(earliestUpcoming);
+        return new ResolvedDisruption(status, buildConciseMessage(earliestUpcoming, status), earliestUpcoming.startDate());
+    }
+
     public static Integer resolveRescheduledDelayMinutes(ResolvedDisruption dis, LocalTime scheduledTime) {
         if (dis == null || dis.status() == null || !dis.status().equalsIgnoreCase("RESCHEDULED")) {
             return null;

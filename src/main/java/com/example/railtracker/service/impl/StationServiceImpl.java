@@ -1815,7 +1815,7 @@ public class StationServiceImpl implements StationService {
                     DisruptionLookupHelper.ResolvedDisruption dis = null;
                     Integer reschedDelay = null;
                     if (!liveDisruptionIdx.isEmpty() && disruptionLookupHelper != null) {
-                        dis = disruptionLookupHelper.resolve(liveDisruptionIdx, normNum, expectedJourneyDate, true);
+                        dis = disruptionLookupHelper.resolve(liveDisruptionIdx, normNum, expectedJourneyDate, false);
                         reschedDelay = DisruptionLookupHelper.resolveRescheduledDelayMinutes(dis, schedTime);
                     }
 
@@ -2091,7 +2091,7 @@ public class StationServiceImpl implements StationService {
                     DisruptionLookupHelper.ResolvedDisruption resolvedDis = null;
                     if (!liveDisruptionIdx.isEmpty() && disruptionLookupHelper != null && t.trainNumber() != null) {
                         resolvedDis = disruptionLookupHelper.resolve(
-                                liveDisruptionIdx, t.trainNumber().trim(), effectiveJourneyDate, true);
+                                liveDisruptionIdx, t.trainNumber().trim(), effectiveJourneyDate, false);
                         if (resolvedDis != null) {
                             resolvedDisStatus = resolvedDis.status();
                             resolvedDisMsg = resolvedDis.message();
@@ -2119,7 +2119,10 @@ public class StationServiceImpl implements StationService {
                         resolvedStatus = StationTrainLiveStatus.STATUS_UNAVAILABLE;
                         actArr = null;
                         actDep = null;
+                        expArr = null;
+                        expDep = null;
                         delay = null;
+                        platform = null;
                     }
 
                     // Precedence 1: Confirmed departure telemetry -> DEPARTED
@@ -2969,7 +2972,7 @@ public class StationServiceImpl implements StationService {
     private int getLiveStatusPriority(com.example.railtracker.dto.StationTrainLiveStatus status) {
 
         if (status == null)
-            return 6;
+            return 4;
 
         switch (status) {
 
@@ -2982,18 +2985,18 @@ public class StationServiceImpl implements StationService {
                 return 2;
 
             case UPCOMING:
-                return 3;
 
             case SCHEDULED:
 
             case NOT_STARTED:
-                return 4;
 
             case STATUS_UNAVAILABLE:
-                return 5;
+
+            case UNKNOWN:
+                return 3;
 
             default:
-                return 6;
+                return 4;
 
         }
 
@@ -3872,16 +3875,18 @@ public class StationServiceImpl implements StationService {
                             ? t.departureDay()
                             : t.arrivalDay();
                     String expectedOrigin = DisruptionLookupHelper.computeOriginDate(todayIst, dayOffset);
-                    dis = disruptionLookupHelper.resolve(disIdx, normNum, expectedOrigin, true);
+                    dis = disruptionLookupHelper.resolveForStationTimetable(disIdx, normNum, expectedOrigin, todayIst);
                 }
                 String resolvedRake = rake != null ? rake
                         : (t.rakeType() != null ? t.rakeType()
                         : TrainCategoryHelper.inferGuaranteedBoardRakeType(t.trainName(), t.trainType()));
                 String resolvedDisStatus = dis != null ? dis.status() : t.disruptionStatus();
                 String resolvedDisMsg = dis != null ? dis.message() : t.disruptionMessage();
+                String resolvedDisStartDate = dis != null ? dis.startDate() : t.disruptionStartDate();
                 if (Objects.equals(resolvedRake, t.rakeType())
                         && Objects.equals(resolvedDisStatus, t.disruptionStatus())
-                        && Objects.equals(resolvedDisMsg, t.disruptionMessage())) {
+                        && Objects.equals(resolvedDisMsg, t.disruptionMessage())
+                        && Objects.equals(resolvedDisStartDate, t.disruptionStartDate())) {
                     return t;
                 }
                 return new StationBoardTrainDto(
@@ -3891,7 +3896,7 @@ public class StationServiceImpl implements StationService {
                         t.actualArrival(), t.actualDeparture(),
                         t.delayMinutes(), t.stopType(), t.isHalt(), t.currentStatus(),
                         t.arrivalDay(), t.departureDay(), t.platform(),
-                        resolvedRake, resolvedDisStatus, resolvedDisMsg);
+                        resolvedRake, resolvedDisStatus, resolvedDisMsg, resolvedDisStartDate);
             }).collect(Collectors.toList());
         } catch (Exception e) {
             logger.debug("Skipped DB rakeType/disruption enrichment for station board: {}", e.getMessage());
@@ -3929,30 +3934,57 @@ public class StationServiceImpl implements StationService {
                     ? disruptionLookupHelper.loadActiveIndex()
                     : Map.of();
 
+            ZonedDateTime sortRefNow = ZonedDateTime.now(IST_ZONE);
             List<LiveStationBoardResponse.LiveStationBoardTrain> enriched = response.trains().stream().map(t -> {
                 String normNum = t.trainNumber() != null ? t.trainNumber().trim() : null;
                 String rake = normNum != null ? rakeByNum.get(normNum) : null;
                 DisruptionLookupHelper.ResolvedDisruption dis = null;
                 if (normNum != null && !disIdx.isEmpty() && disruptionLookupHelper != null) {
-                    dis = disruptionLookupHelper.resolve(disIdx, normNum, t.journeyDate(), true);
+                    dis = disruptionLookupHelper.resolve(disIdx, normNum, t.journeyDate(), false);
                 }
                 String resolvedRake = rake != null ? rake
                         : (t.rakeType() != null ? t.rakeType()
                         : TrainCategoryHelper.inferGuaranteedBoardRakeType(t.trainName(), t.trainType()));
                 String resolvedDisStatus = dis != null ? dis.status() : t.disruptionStatus();
                 String resolvedDisMsg = dis != null ? dis.message() : t.disruptionMessage();
+                boolean isFullCancel = resolvedDisStatus != null
+                        && resolvedDisStatus.toUpperCase().contains("CANCEL")
+                        && !resolvedDisStatus.toUpperCase().contains("PARTIAL");
+
+                StationTrainLiveStatus resolvedLiveStatus = isFullCancel ? StationTrainLiveStatus.STATUS_UNAVAILABLE : t.liveStatus();
+                String resolvedExpArr = isFullCancel ? null : t.expectedArrival();
+                String resolvedExpDep = isFullCancel ? null : t.expectedDeparture();
+                String resolvedActArr = isFullCancel ? null : t.actualArrival();
+                String resolvedActDep = isFullCancel ? null : t.actualDeparture();
+                Integer resolvedDelay = isFullCancel ? null : t.delayMinutes();
+                String resolvedPlatform = isFullCancel ? null : t.platform();
+
                 if (Objects.equals(resolvedRake, t.rakeType())
                         && Objects.equals(resolvedDisStatus, t.disruptionStatus())
-                        && Objects.equals(resolvedDisMsg, t.disruptionMessage())) {
+                        && Objects.equals(resolvedDisMsg, t.disruptionMessage())
+                        && Objects.equals(resolvedLiveStatus, t.liveStatus())
+                        && Objects.equals(resolvedExpArr, t.expectedArrival())
+                        && Objects.equals(resolvedExpDep, t.expectedDeparture())
+                        && Objects.equals(resolvedActArr, t.actualArrival())
+                        && Objects.equals(resolvedActDep, t.actualDeparture())
+                        && Objects.equals(resolvedDelay, t.delayMinutes())
+                        && Objects.equals(resolvedPlatform, t.platform())) {
                     return t;
                 }
                 return new LiveStationBoardResponse.LiveStationBoardTrain(
                         t.trainNumber(), t.trainName(), t.trainType(), t.source(), t.destination(),
                         t.passType(), t.scheduledArrival(), t.scheduledDeparture(),
-                        t.expectedArrival(), t.expectedDeparture(), t.delayMinutes(),
-                        t.platform(), t.liveStatus(), t.runningDays(),
-                        t.actualArrival(), t.actualDeparture(), t.journeyDate(),
+                        resolvedExpArr, resolvedExpDep, resolvedDelay,
+                        resolvedPlatform, resolvedLiveStatus, t.runningDays(),
+                        resolvedActArr, resolvedActDep, t.journeyDate(),
                         resolvedRake, resolvedDisStatus, resolvedDisMsg);
+            }).sorted((t1, t2) -> {
+                int p1 = getLiveStatusPriority(t1.liveStatus());
+                int p2 = getLiveStatusPriority(t2.liveStatus());
+                if (p1 != p2) {
+                    return Integer.compare(p1, p2);
+                }
+                return resolvePassageDateTime(t1, sortRefNow).compareTo(resolvePassageDateTime(t2, sortRefNow));
             }).collect(Collectors.toList());
 
             return new LiveStationBoardResponse(response.station(), response.window(), enriched);

@@ -100,4 +100,35 @@ class DisruptionLookupHelperTest {
         assertEquals(120, DisruptionLookupHelper.parseRescheduledDelayMinutes(
                 "Train rescheduled to 15:00", java.time.LocalTime.of(13, 0)));
     }
+
+    @Test
+    void timetableResolverPreservesExactUpcomingStartDateAndIgnoresStalePastDisruption() {
+        TrainDisruptionService disruptionService = Mockito.mock(TrainDisruptionService.class);
+        String today = LocalDate.now(IST).toString();
+        String yesterday = LocalDate.now(IST).minusDays(1).toString();
+        String tomorrow = LocalDate.now(IST).plusDays(1).toString();
+
+        when(disruptionService.getExceptions("ALL", null, false)).thenReturn(List.of(
+                exception("17035", tomorrow, "CANCELLED", "Train is Cancelled"),
+                exception("12724", yesterday, "CANCELLED", "Old yesterday cancel")
+        ));
+
+        DisruptionLookupHelper helper = new DisruptionLookupHelper(disruptionService);
+        Map<String, List<TrainExceptionDTO>> idx = helper.loadActiveIndex();
+
+        // 17035 at MCI has arrivalDay=2 -> today's expectedOrigin is yesterday (not cancelled).
+        // Timetable resolver surfaces tomorrow's cancellation with startDate=tomorrow so the UI
+        // flags strictly the 27 Dec (day+1) arrival rather than the running overnight rake.
+        var dis17035 = helper.resolveForStationTimetable(idx, "17035", yesterday, today);
+        assertNotNull(dis17035);
+        assertEquals("CANCELLED", dis17035.status());
+        assertEquals(tomorrow, dis17035.startDate());
+
+        // Strict resolve with allowTodayFallback=false returns null for yesterday's/today's origin
+        assertNull(helper.resolve(idx, "17035", yesterday, false));
+        assertNull(helper.resolve(idx, "17035", today, false));
+
+        // If a train only had a stale past disruption that doesn't match expectedOrigin, skip it
+        assertNull(helper.resolveForStationTimetable(idx, "12724", today, today));
+    }
 }
