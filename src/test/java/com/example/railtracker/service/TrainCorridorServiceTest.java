@@ -424,4 +424,45 @@ class TrainCorridorServiceTest {
         assertTrue(dto.trains().stream().noneMatch(t -> t.trainNumber().equals("17434")));
         assertTrue(dto.trains().stream().noneMatch(t -> t.trainNumber().equals("12799")));
     }
+
+    @Test
+    void skipsHubBoardWhenOwnTrainAlreadyCompletedOrCancelled() {
+        TrainService trainService = mock(TrainService.class);
+        StationService stationService = mock(StationService.class);
+        TrainStationRepository tsRepo = mock(TrainStationRepository.class);
+        ConcurrentMapCacheManager cacheManager = new ConcurrentMapCacheManager("train:live");
+
+        List<RouteStationDto> stops = List.of(
+                new RouteStationDto("KCG", "Kacheguda", 1, LocalTime.of(5, 0), LocalTime.of(5, 5), 1, 1, 5, "STOPPING", true, 17.39, 78.50, 0.0, 60.0),
+                new RouteStationDto("SC", "Secunderabad Jn", 2, LocalTime.of(8, 30), LocalTime.of(8, 30), 1, 1, 0, "STOPPING", true, 17.44, 78.50, 120.0, 0.0)
+        );
+        when(trainService.getTrainRoute(eq("12701"), anyString())).thenReturn(new TrainRouteDto(
+                "12701", "Morning Exp", "EXPRESS", "KCG", "SC", 120, 210, "DAILY", null, stops
+        ));
+
+        // Completed rake that already arrived at SC this morning
+        cacheManager.getCache("train:live").put("12701_2026-12-25", new TrainLiveStatusDto(
+                "12701", "Morning Exp", "COMPLETED", "SC", "Secunderabad Jn", null, null, 0,
+                17.44, 78.50, 0.0, 0.0, 120.0, "Reached SC", LocalDateTime.now(),
+                List.of(new TrainLiveStatusDto.StationStatusDto("SC", "Secunderabad Jn", 2, "08:30", null, "08:32", null, 2, "ARRIVED", true, "4"))
+        ));
+
+        TrainCorridorService svc = new TrainCorridorService(trainService, stationService, tsRepo, cacheManager);
+        TrainCorridorDto completedDto = svc.getTrainCorridor("12701", "SC", 4, "2026-12-25", LocalDate.of(2026, 12, 25), LocalTime.of(20, 0));
+        assertTrue(completedDto.stations().isEmpty());
+        assertTrue(completedDto.trains().isEmpty());
+        assertEquals("SC", completedDto.currentStationCode());
+        verify(stationService, never()).getStationLiveBoard(anyString(), anyInt(), anyString());
+
+        // Cancelled rake -> also 0 hub board calls
+        cacheManager.getCache("train:live").put("12701_2026-12-24", new TrainLiveStatusDto(
+                "12701", "Morning Exp", "CANCELLED", "KCG", "Kacheguda", null, null, 0,
+                17.39, 78.50, 0.0, 0.0, 0.0, "Cancelled", LocalDateTime.now(),
+                List.of(), true, false, false, "Train Cancelled", List.of()
+        ));
+        TrainCorridorDto cancelledDto = svc.getTrainCorridor("12701", "KCG", 4, "2026-12-24", LocalDate.of(2026, 12, 25), LocalTime.of(20, 0));
+        assertTrue(cancelledDto.stations().isEmpty());
+        assertTrue(cancelledDto.trains().isEmpty());
+        verify(stationService, never()).getStationLiveBoard(anyString(), anyInt(), anyString());
+    }
 }

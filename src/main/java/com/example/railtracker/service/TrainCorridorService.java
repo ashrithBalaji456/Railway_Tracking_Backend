@@ -140,6 +140,26 @@ public class TrainCorridorService {
         }
 
         List<RouteStationDto> allStops = route.stations();
+        // Skip hub live-board calls (0 quota) for completed/reached-destination or cancelled rakes
+        if (isOwnTrainCompletedOrCancelled(ownLive, allStops)) {
+            RouteStationDto lastStop = allStops.get(allStops.size() - 1);
+            String destCode = norm(lastStop.stationCode());
+            String destName = lastStop.stationName() != null ? lastStop.stationName() : destCode;
+            return new TrainCorridorDto(
+                    trainNumber,
+                    normalizeTrainName(route.trainName() != null ? route.trainName() : ("Train " + trainNumber)),
+                    route.trainType(),
+                    destCode,
+                    destName,
+                    null,
+                    null,
+                    true,
+                    System.currentTimeMillis(),
+                    List.of(),
+                    List.of(),
+                    List.of()
+            );
+        }
         Map<String, Integer> routeIdxByCode = new HashMap<>();
         for (int i = 0; i < allStops.size(); i++) {
             String code = norm(allStops.get(i).stationCode());
@@ -1205,6 +1225,36 @@ public class TrainCorridorService {
 
     private static String stationLabel(RouteStationDto s) {
         return s.stationName() != null && !s.stationName().isBlank() ? s.stationName().toUpperCase() : norm(s.stationCode());
+    }
+
+    private static boolean isOwnTrainCompletedOrCancelled(TrainLiveStatusDto ownLive, List<RouteStationDto> allStops) {
+        if (ownLive == null) return false;
+        String runUpper = ownLive.runStatus() != null ? ownLive.runStatus().trim().toUpperCase() : "";
+        if (Boolean.TRUE.equals(ownLive.isCancelled()) || (runUpper.contains("CANCEL") && !runUpper.contains("PARTIAL"))) {
+            return true;
+        }
+        String normRun = runUpper.replace('-', '_').replace(' ', '_');
+        if (normRun.equals("COMPLETED") || normRun.equals("REACHED") || normRun.equals("REACHED_DESTINATION")
+                || normRun.equals("TERMINATED") || normRun.equals("FINISHED")) {
+            return true;
+        }
+        if (allStops != null && allStops.size() >= 2 && ownLive.stations() != null && !ownLive.stations().isEmpty()) {
+            String destCode = norm(allStops.get(allStops.size() - 1).stationCode());
+            if (!destCode.isEmpty()) {
+                for (TrainLiveStatusDto.StationStatusDto ls : ownLive.stations()) {
+                    String stNorm = normalizeStatus(ls.status());
+                    if (norm(ls.stationCode()).equals(destCode)
+                            && !"UPCOMING".equals(stNorm)
+                            && !"SCHEDULED".equals(stNorm)
+                            && !Boolean.TRUE.equals(ls.isPredicted())
+                            && ls.actualArrival() != null && !ls.actualArrival().isBlank()
+                            && !ls.actualArrival().equals("-")) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
     }
 
     private static String normalizeTrainName(String name) {
