@@ -368,7 +368,8 @@ class BoardAndJourneyDisruptionEnrichmentTest {
         String origTimeStr = origPassage.format(java.time.format.DateTimeFormatter.ofPattern("HH:mm"));
         LocalTime origLocal = origPassage.toLocalTime();
         String originDate = origPassage.toLocalDate().minusDays(1).toString();
-        int arrivalDay = origPassage.toLocalDate().equals(nowIst.toLocalDate()) ? 2 : 1;
+        // Always Day 2 at MCI relative to originDate (even between 12:00 AM and 2:15 AM IST when origPassage is yesterday)
+        int arrivalDay = 2;
 
         TrainDisruptionService disruptionService = Mockito.mock(TrainDisruptionService.class);
         when(disruptionService.getExceptions("ALL", null, false)).thenReturn(List.of(

@@ -1134,6 +1134,79 @@ class TrainCorridorServiceTest {
         verify(stationService, times(1)).getStationLiveBoard(eq("S16"), eq(2), eq("ALL"));
     }
 
+    @Test
+    void dropsFinishedTerminatingTrainAndIncludesYesterdayLateNightTrainAfterMidnight() {
+        // Reproduce 12745 screenshot at 12:30 AM Sun (2026-12-27):
+        // 1) 22151 (Pune -> KZJ) already reached its final stop KZJ with RailRadar marking status=DEPARTED
+        //    -> MUST be dropped (never projected onto KAZIPET JN – PINDLAI!).
+        // 2) 12710 (23:53 Sat -> 00:30 Sun, yesterday = todayIst.minusDays(1)) has NO reschedule notice
+        //    -> MUST NOT be skipped by the midnight candDate guard!
+        TrainService trainService = mock(TrainService.class);
+        StationService stationService = mock(StationService.class);
+        TrainStationRepository tsRepo = mock(TrainStationRepository.class);
+        com.example.railtracker.repository.StationRepository stRepo = mock(com.example.railtracker.repository.StationRepository.class);
+        ConcurrentMapCacheManager cacheManager = new ConcurrentMapCacheManager("train:live");
+
+        LocalDate sunToday = LocalDate.of(2026, 12, 27);
+        List<RouteStationDto> stops = List.of(
+                new RouteStationDto("SC", "Secunderabad Jn", 1, LocalTime.of(23, 45), LocalTime.of(23, 45), 1, 1, 1, "STOPPING", true, 17.43, 78.50, 0.0, 60.0),
+                new RouteStationDto("MLY", "Maula Ali", 2, LocalTime.of(23, 54), LocalTime.of(23, 55), 1, 1, 1, "STOPPING", true, 17.46, 78.55, 6.0, 60.0),
+                new RouteStationDto("CHZ", "Charlapalli", 3, LocalTime.of(0, 2), LocalTime.of(0, 3), 2, 2, 2, "STOPPING", true, 17.47, 78.60, 12.0, 60.0),
+                new RouteStationDto("PQL", "Pindlai", 4, LocalTime.of(1, 20), LocalTime.of(1, 21), 2, 2, 2, "STOPPING", true, 17.95, 79.44, 120.0, 60.0),
+                new RouteStationDto("KZJ", "Kazipet Jn", 5, LocalTime.of(1, 39), LocalTime.of(1, 40), 2, 2, 2, "STOPPING", true, 17.98, 79.51, 132.0, 60.0)
+        );
+        when(trainService.getTrainRoute("12745")).thenReturn(new TrainRouteDto(
+                "12745", "Manuguru SF Express", "Superfast", "SC", "MUGR", 300, 320, "DAILY", null, stops
+        ));
+        cacheManager.getCache("train:live").put("12745_current", new TrainLiveStatusDto(
+                "12745", "Manuguru SF Express", "RUNNING", "MLY", "Maula Ali", "CHZ", "Charlapalli", 34,
+                17.46, 78.55, 0.0, 0.0, 6.0, "At Maula Ali", LocalDateTime.now(),
+                List.of(new TrainLiveStatusDto.StationStatusDto("MLY", "Maula Ali", 2, "23:54", "23:55", "00:28", null, 34, "AT_STATION", true, "2"))
+        ));
+
+        Station sPql = mkStation("PQL", "Pindlai", "NSG6");
+        Station sKzj = mkStation("KZJ", "Kazipet Jn", "NSG2");
+        Station sChz = mkStation("CHZ", "Charlapalli", "NSG3");
+        Train t22151 = mkTrain("22151", "Kazipet Weekly SF Express", "Superfast", "DAILY");
+        Train t12710 = mkTrain("12710", "Simhapuri SF Express", "Superfast", "DAILY");
+        when(tsRepo.findByStationCodesWithDetails(anyCollection())).thenReturn(List.of(
+                mkTs(t22151, sPql, 1, LocalTime.of(19, 10), LocalTime.of(19, 10)),
+                mkTs(t22151, sKzj, 2, LocalTime.of(19, 20), null),
+                mkTs(t12710, sChz, 1, LocalTime.of(23, 53), LocalTime.of(23, 55)),
+                mkTs(t12710, sKzj, 2, LocalTime.of(1, 10), LocalTime.of(1, 12))
+        ));
+
+        // 22151 already arrived at its FINAL stop KZJ, but RailRadar left runStatus="RUNNING" and marked KZJ DEPARTED
+        cacheManager.getCache("train:live").put("22151_current", new TrainLiveStatusDto(
+                "22151", "Kazipet Weekly SF Express", "RUNNING", "KZJ", "Kazipet Jn", null, null, 271,
+                17.98, 79.51, 0.0, 0.0, 1100.0, "Departed from Kazipet Jn", LocalDateTime.now(),
+                List.of(
+                        new TrainLiveStatusDto.StationStatusDto("PQL", "Pindlai", 1, "19:10", "19:10", "23:41", "23:41", 271, "DEPARTED", false, null),
+                        new TrainLiveStatusDto.StationStatusDto("KZJ", "Kazipet Jn", 2, "19:20", null, "23:54", null, 274, "DEPARTED", true, "3")
+                )
+        ));
+        when(trainService.getTrainLiveStatus("12710")).thenReturn(new TrainLiveStatusDto(
+                "12710", "Simhapuri SF Express", "RUNNING", "CHZ", "Charlapalli", "KZJ", "Kazipet Jn", 5,
+                17.47, 78.60, 60.0, 0.0, 12.0, "Departed from Charlapalli", LocalDateTime.now(),
+                List.of(
+                        new TrainLiveStatusDto.StationStatusDto("CHZ", "Charlapalli", 1, "23:53", "23:55", "23:58", "00:00", 5, "DEPARTED", true, "2"),
+                        new TrainLiveStatusDto.StationStatusDto("KZJ", "Kazipet Jn", 2, "01:10", "01:12", null, null, 5, "UPCOMING", true, "1", "01:15", "01:17", true)
+                )
+        ));
+        when(stationService.getStationLiveBoard(anyString(), eq(2), eq("ALL"))).thenReturn(List.of());
+        when(stRepo.findByStationCodeIn(anyCollection())).thenReturn(List.of());
+
+        TrainCorridorService svc = new TrainCorridorService(trainService, stationService, tsRepo, cacheManager, null, stRepo);
+        TrainCorridorDto dto = svc.getTrainCorridor("12745", "MLY", 5, null, sunToday, LocalTime.of(0, 30));
+
+        assertTrue(dto.trains().stream().noneMatch(t -> "22151".equals(t.trainNumber())),
+                "Finished terminating train 22151 must NOT be placed on KAZIPET JN - PINDLAI!");
+        CorridorTrainDto simhapuri = dto.trains().stream().filter(t -> "12710".equals(t.trainNumber())).findFirst().orElseThrow();
+        assertEquals("AHEAD", simhapuri.relation());
+        assertEquals("LIVE_CACHE", simhapuri.dataSource());
+        verify(trainService, times(1)).getTrainLiveStatus("12710");
+    }
+
     private static Station sS5Stub(RouteStationDto s) {
         return mkStation(s.stationCode(), s.stationName(), "NSG6");
     }

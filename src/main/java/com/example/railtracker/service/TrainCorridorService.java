@@ -817,10 +817,24 @@ public class TrainCorridorService {
                     && signedDiffMin >= -HUB_DEPARTED_MAX_MINS
                     && signedDiffMin <= 2;
 
-            // Drop all unverified future UPCOMING arrivals (e.g. "Exp 3:06 AM • KAZIPET JN") and stale departures!
-            if (!currentlyAtHub && !recentlyDepartedHub) {
+            // Finished terminating train that already departed its final stop must never be drawn past its terminus
+            if (endsAtHub && recentlyDepartedHub) {
                 return null;
             }
+
+            // Drop all unverified future UPCOMING arrivals (never fake "Exp 3:06 AM • KAZIPET JN" pins) and stale departures;
+            // only fall through to honest timetable EST if the train shares >=2 corridor stops & is roughly on time.
+            boolean canFallThroughToEst = !recentlyDepartedHub
+                    && !"DEPARTED".equals(normStatus)
+                    && isOnCorridor
+                    && Math.abs(hubDelayMin) <= 45;
+            if (!currentlyAtHub && !recentlyDepartedHub) {
+                if (canFallThroughToEst) {
+                    // Fall through to Priority 3 (SCHEDULE_EST) below
+                } else {
+                    return null;
+                }
+            } else {
 
             double offset = 0.0;
             String nextCode = null;
@@ -860,6 +874,7 @@ public class TrainCorridorService {
                     locLabel, normStatus, hubRow.delayMinutes(),
                     cleanPlatform(hubRow.platform()), tLabel, "HUB_LIVE"
             );
+            }
         }
 
         // Priority 3: PostgreSQL scheduled timetable estimate (only if running today & within [-45m .. +90m])
@@ -944,8 +959,15 @@ public class TrainCorridorService {
                 latestLs = ls;
             }
         }
-        // Train already moved past our corridor window — do not pin it at the exit station!
+        // Train already moved past our corridor window OR already reached its final destination stop
+        // (scheduledDeparture blank at final live stop) — never pin a finished terminating train (e.g. 22151 at KZJ) past its terminus!
         if (latestConfirmedWindowIdx < 0 || latestLs == null) {
+            return null;
+        }
+        boolean isRealFinalStop = liveStops.size() >= 2
+                && latestConfirmedGlobalIdx == liveStops.size() - 1
+                && (latestLs.scheduledDeparture() == null || latestLs.scheduledDeparture().isBlank());
+        if (isRealFinalStop) {
             return null;
         }
         // Check whether the latest confirmed stop outside the window is genuinely PAST our corridor exit
@@ -1485,7 +1507,7 @@ public class TrainCorridorService {
                         Integer reschedDelay = dis != null
                                 ? DisruptionLookupHelper.resolveRescheduledDelayMinutes(dis, ref)
                                 : null;
-                        if (candDate.isBefore(todayIst) && (reschedDelay == null || reschedDelay <= 0)) continue;
+                        if (candDate.isBefore(todayIst.minusDays(1)) && (reschedDelay == null || reschedDelay <= 0)) continue;
                         int shiftMins = (reschedDelay != null && reschedDelay > 0) ? reschedDelay : 0;
                         java.time.LocalDateTime effPassage = candDate.atTime(ref).plusMinutes(shiftMins);
                         long diffMins = java.time.Duration.between(nowDt, effPassage).toMinutes();
@@ -1628,7 +1650,7 @@ public class TrainCorridorService {
                                 ? DisruptionLookupHelper.resolveRescheduledDelayMinutes(dis, ref)
                                 : null;
                         // Only scan dates >= 2 days back when a known reschedule shifts it into view (avoids unrelated duplicates)
-                        if (candDate.isBefore(todayIst) && (reschedDelay == null || reschedDelay <= 0)) {
+                        if (candDate.isBefore(todayIst.minusDays(1)) && (reschedDelay == null || reschedDelay <= 0)) {
                             continue;
                         }
                         int shiftMins = (reschedDelay != null && reschedDelay > 0) ? reschedDelay : 0;

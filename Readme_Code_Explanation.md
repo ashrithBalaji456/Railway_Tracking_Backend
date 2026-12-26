@@ -3796,6 +3796,18 @@ Because RailRadar's public API has no pan-India bounding-box live stream, `Radar
   4. Final `chosen` assembly reserves up to `2` per bucket (`AHEAD`, `BEHIND`, `CROSSING`/`CROSSED`) in strict `LIVE_CACHE` → `HUB_LIVE` → `SCHEDULE_EST` priority before filling up to `MAX_CORRIDOR_TRAINS = 12`.
 - **Verified:** `expandsIndependentlyBehindAndAheadEvenWhenTwoCrossedTrainsAlreadyPresent` added; **33/33 passed** (`TrainCorridorServiceTest` `14/14`, `CorridorTrackServiceTest` `6/6`, `BoardAndJourneyDisruptionEnrichmentTest` `9/9`, `DisruptionLookupHelperTest` `4/4`).
 
+## 47. Terminal-Stop Guard, Midnight `today-1` Fix & `UPCOMING` `EST` Fallthrough (`TrainCorridorService`, Dec 27, 2026)
+- **Root Causes (`12745` at `MLY`, `12:29–12:30 AM`):**
+  1. Terminating train `22151` (`Pune → KZJ`) had `status = DEPARTED` at its final stop `KZJ` with `runStatus = RUNNING`, so `locateLiveTrainInWindow` projected it backward onto `KAZIPET JN – PINDLAI`.
+  2. `candDate.isBefore(todayIst)` in `countActiveBucketCandidates` and `selectProbeCandidates` skipped all un-rescheduled `10:30 PM – 11:59 PM` trains between `12:00 AM` and `1:30 AM`.
+  3. `buildNearbyTrainDto` returned `null` for any `hubRow != null` `UPCOMING` train, hiding unprobed corridor trains instead of falling through to honest `EST`.
+- **Fixes (India-wide, zero hardcoded trains/stations):**
+  1. `locateLiveTrainInWindow` returns `null` when `liveStops.size() >= 2 && latestConfirmedGlobalIdx == liveStops.size() - 1 && isBlank(latestLs.scheduledDeparture())`; `HUB_LIVE` returns `null` on `endsAtHub && recentlyDepartedHub`.
+  2. Changed both midnight guards to `candDate.isBefore(todayIst.minusDays(1))`.
+  3. `buildNearbyTrainDto` allows `UPCOMING`/`NOT_STARTED`/`SCHEDULED` trains sharing `>= 2` corridor stops (`Math.abs(hubDelayMin) <= 45`) to fall through to `Priority 3` (`SCHEDULE_EST`) at their real timetable stop.
+  4. Fixed `arrivalDay = 2` midnight edge in `BoardAndJourneyDisruptionEnrichmentTest.rescheduledTrainWithPastOriginalTimeIsProbedLiveAndReplacesOriginDelay`.
+- **Verified:** `dropsFinishedTerminatingTrainAndIncludesYesterdayLateNightTrainAfterMidnight` added; **34/34 passed** (`TrainCorridorServiceTest` `15/15`, `BoardAndJourneyDisruptionEnrichmentTest` `9/9`, `CorridorTrackServiceTest` `6/6`, `DisruptionLookupHelperTest` `4/4`).
+
 
 
 
