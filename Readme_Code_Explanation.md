@@ -3787,6 +3787,15 @@ Because RailRadar's public API has no pan-India bounding-box live stream, `Radar
   2. Live-board reconciliation checks `delayUpdatedFromRaw = !Objects.equals(delay, t.delayMinutes()) && delay != null && delay != 0`; when `expArr` / `expDep` still equals `t.expectedArrival()` / `t.expectedDeparture()` after `delay` updated, it recomputes via `formatDelayedIso(...)` instead of leaving the stale origin-reschedule time in place.
 - **Verified:** `recomputesStalePassThroughExpArrWhenLiveDelayUpdatesAndDropsOutOfWindowDeferredFallback` added; **26/26 passed** (`BoardAndJourneyDisruptionEnrichmentTest` `9/9`, `DisruptionLookupHelperTest` `4/4`, `TrainCorridorServiceTest` `13/13`).
 
+## 46. Independent Asymmetric Corridor Expansion — `>= 2` Ahead / Behind / Opposite (`TrainCorridorService`, Dec 26, 2026 Night)
+- **Root Cause (`07732` at `BPA`):** Old post-hoc expansion checked combined `resultTrains.size() < 3` and stopped at `±8`, so `1` `CURRENT` + `2` `CROSSED` opposite trains suppressed expansion completely even with `0` `AHEAD` and `0` `BEHIND` same-direction trains.
+- **Changes (Option A — `0` extra RailRadar calls, still `<= 2` boards + `<= 8` probes):**
+  1. Keeps dual-hub live boards pinned to the immediate `±5` stops (`initWindowStops`).
+  2. Runs pre-probe independent `startIdx` / `endIdx` DB + warm-cache expansion (`loadCorridorRowsForCodes` with `(train, station)` dedupe + `countActiveBucketCandidates`, `EXPANSION_STEP_STOPS = 4`, `MAX_EXPANSION_RADIUS = 25` per side) until all 3 buckets reach `MIN_BUCKET_TRAINS = 2` (`aheadSame`, `behindSame`, `opposite`) or hit route edge/cap. `locateWarmLiveIdx` resolves skipped stops via `locateLiveTrainInWindow(..., +1 / -1)` returning `LivePlacement`.
+  3. `selectProbeCandidates(...)` reserves up to `2` `aheadSameCorridor` + `2` `behindSameCorridor` + `2` `oppCorridor` (`1st CROSSING` + `1st CROSSED`) first before round-robin fill (`<= 8` probes total, Pass 2C spare slots preserved).
+  4. Final `chosen` assembly reserves up to `2` per bucket (`AHEAD`, `BEHIND`, `CROSSING`/`CROSSED`) in strict `LIVE_CACHE` → `HUB_LIVE` → `SCHEDULE_EST` priority before filling up to `MAX_CORRIDOR_TRAINS = 12`.
+- **Verified:** `expandsIndependentlyBehindAndAheadEvenWhenTwoCrossedTrainsAlreadyPresent` added; **33/33 passed** (`TrainCorridorServiceTest` `14/14`, `CorridorTrackServiceTest` `6/6`, `BoardAndJourneyDisruptionEnrichmentTest` `9/9`, `DisruptionLookupHelperTest` `4/4`).
+
 
 
 

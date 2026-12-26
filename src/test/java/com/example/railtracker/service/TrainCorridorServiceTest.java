@@ -1025,6 +1025,115 @@ class TrainCorridorServiceTest {
         verify(trainService, times(1)).getTrainLiveStatus("12799");
     }
 
+    @Test
+    void expandsIndependentlyBehindAndAheadEvenWhenTwoCrossedTrainsAlreadyPresent() {
+        // Reproduce 07732 screenshot: 2 CROSSED opposite trains inside ±5, 0 AHEAD same-dir, 0 BEHIND same-dir.
+        // Expansion MUST keep widening behind (past -8!) & ahead independently until >=2 AHEAD, >=2 BEHIND, >=2 OPPOSITE
+        // using the SAME <= 2 live boards and <= 8 live probes (0 extra RailRadar quota!).
+        TrainService trainService = mock(TrainService.class);
+        StationService stationService = mock(StationService.class);
+        TrainStationRepository tsRepo = mock(TrainStationRepository.class);
+        com.example.railtracker.repository.StationRepository stRepo = mock(com.example.railtracker.repository.StationRepository.class);
+        ConcurrentMapCacheManager cacheManager = new ConcurrentMapCacheManager("train:live");
+
+        LocalDate today = LocalDate.of(2026, 12, 26);
+        List<RouteStationDto> stops = new java.util.ArrayList<>();
+        // 30-station route (0..29); 07732 is at index 15 (BPA). Initial ±5 is [10..20].
+        for (int i = 0; i < 30; i++) {
+            stops.add(new RouteStationDto("S" + i, "Station " + i, i + 1,
+                    LocalTime.of(20, 0).plusMinutes(i * 10L), LocalTime.of(20, 1).plusMinutes(i * 10L),
+                    1, 1, 1, "STOPPING", true, 18.0 + i * 0.08, 79.4, i * 10.0, 60.0));
+        }
+        when(trainService.getTrainRoute("07732")).thenReturn(new TrainRouteDto(
+                "07732", "Ajmer - Kacheguda Special", "Special", "AII", "KCG", 1800, 2000, "DAILY", null, stops
+        ));
+        cacheManager.getCache("train:live").put("07732_current", new TrainLiveStatusDto(
+                "07732", "Ajmer - Kacheguda Special", "RUNNING", "S15", "Station 15", "S16", "Station 16", 0,
+                19.2, 79.4, 65.0, 0.0, 150.0, "Departed from Station 15", LocalDateTime.now(),
+                List.of(new TrainLiveStatusDto.StationStatusDto("S15", "Station 15", 16, "22:30", "22:31", "22:30", "22:31", 0, "DEPARTED", true, "1"))
+        ));
+
+        // 2 opposite trains inside ±5 (S12..S14)
+        Train t17233 = mkTrain("17233", "Bhagyanagar Express", "Express", "DAILY");
+        Train t12656 = mkTrain("12656", "Navjeevan SF Express", "Superfast", "DAILY");
+        // 2 same-dir trains 10 & 11 stops BEHIND (S4..S5, past old ±8 cap!)
+        Train t16317 = mkTrain("16317", "Himsagar Express", "Express", "DAILY");
+        Train t12722 = mkTrain("12722", "Dakshin SF Express", "Superfast", "DAILY");
+        // 2 same-dir trains 9 & 10 stops AHEAD (S24..S25, past old ±8 cap!)
+        Train t12540 = mkTrain("12540", "Yesvantpur SF Express", "Superfast", "DAILY");
+        Train t12641 = mkTrain("12641", "Thirukkural SF Express", "Superfast", "DAILY");
+
+        when(tsRepo.findByStationCodesWithDetails(anyCollection())).thenAnswer(inv -> {
+            java.util.Collection<String> codes = inv.getArgument(0);
+            List<TrainStation> out = new java.util.ArrayList<>();
+            if (codes.contains("S13") || codes.contains("S14")) {
+                out.add(mkTs(t17233, mkStation("S14", "Station 14", "NSG5"), 1, LocalTime.of(22, 40), LocalTime.of(22, 41)));
+                out.add(mkTs(t17233, mkStation("S13", "Station 13", "NSG5"), 2, LocalTime.of(22, 50), LocalTime.of(22, 51)));
+                out.add(mkTs(t12656, mkStation("S13", "Station 13", "NSG5"), 1, LocalTime.of(22, 42), LocalTime.of(22, 43)));
+                out.add(mkTs(t12656, mkStation("S12", "Station 12", "NSG5"), 2, LocalTime.of(22, 52), LocalTime.of(22, 53)));
+            }
+            if (codes.contains("S4") || codes.contains("S5")) {
+                out.add(mkTs(t16317, mkStation("S4", "Station 4", "NSG5"), 1, LocalTime.of(22, 35), LocalTime.of(22, 36)));
+                out.add(mkTs(t16317, mkStation("S5", "Station 5", "NSG5"), 2, LocalTime.of(22, 45), LocalTime.of(22, 46)));
+            }
+            if (codes.contains("S3") || codes.contains("S4")) {
+                out.add(mkTs(t12722, mkStation("S3", "Station 3", "NSG5"), 1, LocalTime.of(22, 25), LocalTime.of(22, 26)));
+                out.add(mkTs(t12722, mkStation("S4", "Station 4", "NSG5"), 2, LocalTime.of(22, 35), LocalTime.of(22, 36)));
+            }
+            if (codes.contains("S24") || codes.contains("S25")) {
+                out.add(mkTs(t12540, mkStation("S24", "Station 24", "NSG5"), 1, LocalTime.of(22, 30), LocalTime.of(22, 31)));
+                out.add(mkTs(t12540, mkStation("S25", "Station 25", "NSG5"), 2, LocalTime.of(22, 40), LocalTime.of(22, 41)));
+            }
+            if (codes.contains("S25") || codes.contains("S26")) {
+                out.add(mkTs(t12641, mkStation("S25", "Station 25", "NSG5"), 1, LocalTime.of(22, 35), LocalTime.of(22, 36)));
+                out.add(mkTs(t12641, mkStation("S26", "Station 26", "NSG5"), 2, LocalTime.of(22, 45), LocalTime.of(22, 46)));
+            }
+            return out;
+        });
+
+        // Pre-warm all 6 surrounding trains' positions (0 extra calls)
+        cacheManager.getCache("train:live").put("17233_current", new TrainLiveStatusDto(
+                "17233", "Bhagyanagar Express", "RUNNING", "S14", "Station 14", "S13", "Station 13", 133,
+                19.1, 79.4, 55.0, 0.0, 140.0, "Departed from Station 14", LocalDateTime.now(),
+                List.of(new TrainLiveStatusDto.StationStatusDto("S14", "Station 14", 1, "20:27", "20:28", "22:40", "22:41", 133, "DEPARTED", true, "1"))));
+        cacheManager.getCache("train:live").put("12656_current", new TrainLiveStatusDto(
+                "12656", "Navjeevan SF Express", "RUNNING", "S13", "Station 13", "S12", "Station 12", 45,
+                19.0, 79.4, 65.0, 0.0, 130.0, "Departed from Station 13", LocalDateTime.now(),
+                List.of(new TrainLiveStatusDto.StationStatusDto("S13", "Station 13", 1, "21:57", "21:58", "22:42", "22:43", 45, "DEPARTED", true, "1"))));
+        cacheManager.getCache("train:live").put("16317_current", new TrainLiveStatusDto(
+                "16317", "Himsagar Express", "RUNNING", "S4", "Station 4", "S5", "Station 5", 10,
+                18.3, 79.4, 60.0, 0.0, 40.0, "Departed from Station 4", LocalDateTime.now(),
+                List.of(new TrainLiveStatusDto.StationStatusDto("S4", "Station 4", 1, "22:25", "22:26", "22:35", "22:36", 10, "DEPARTED", true, "1"))));
+        cacheManager.getCache("train:live").put("12722_current", new TrainLiveStatusDto(
+                "12722", "Dakshin SF Express", "RUNNING", "S3", "Station 3", "S4", "Station 4", 15,
+                18.2, 79.4, 60.0, 0.0, 30.0, "Departed from Station 3", LocalDateTime.now(),
+                List.of(new TrainLiveStatusDto.StationStatusDto("S3", "Station 3", 1, "22:10", "22:11", "22:25", "22:26", 15, "DEPARTED", true, "1"))));
+        cacheManager.getCache("train:live").put("12540_current", new TrainLiveStatusDto(
+                "12540", "Yesvantpur SF Express", "RUNNING", "S24", "Station 24", "S25", "Station 25", 12,
+                19.9, 79.4, 65.0, 0.0, 240.0, "Departed from Station 24", LocalDateTime.now(),
+                List.of(new TrainLiveStatusDto.StationStatusDto("S24", "Station 24", 1, "22:18", "22:19", "22:30", "22:31", 12, "DEPARTED", true, "1"))));
+        cacheManager.getCache("train:live").put("12641_current", new TrainLiveStatusDto(
+                "12641", "Thirukkural SF Express", "RUNNING", "S25", "Station 25", "S26", "Station 26", 8,
+                20.0, 79.4, 70.0, 0.0, 250.0, "Departed from Station 25", LocalDateTime.now(),
+                List.of(new TrainLiveStatusDto.StationStatusDto("S25", "Station 25", 1, "22:27", "22:28", "22:35", "22:36", 8, "DEPARTED", true, "1"))));
+
+        when(stationService.getStationLiveBoard(anyString(), eq(2), eq("ALL"))).thenReturn(List.of());
+        when(stRepo.findByStationCodeIn(anyCollection())).thenReturn(List.of());
+
+        TrainCorridorService svc = new TrainCorridorService(trainService, stationService, tsRepo, cacheManager, null, stRepo);
+        TrainCorridorDto dto = svc.getTrainCorridor("07732", "S15", 5, null, today, LocalTime.of(22, 45));
+
+        long ahead = dto.trains().stream().filter(t -> "AHEAD".equals(t.relation())).count();
+        long behind = dto.trains().stream().filter(t -> "BEHIND".equals(t.relation())).count();
+        long opp = dto.trains().stream().filter(t -> "CROSSING".equals(t.relation()) || "CROSSED".equals(t.relation())).count();
+        assertTrue(ahead >= 2, "Must expand forward until >=2 AHEAD same-dir trains found, got " + ahead);
+        assertTrue(behind >= 2, "Must expand backward until >=2 BEHIND same-dir trains found, got " + behind);
+        assertTrue(opp >= 2, "Must keep >=2 OPPOSITE trains, got " + opp);
+        // Strictly <= 2 board calls (S14 + S16 right next to S15, NOT distant S3/S25!)
+        verify(stationService, times(1)).getStationLiveBoard(eq("S14"), eq(2), eq("ALL"));
+        verify(stationService, times(1)).getStationLiveBoard(eq("S16"), eq(2), eq("ALL"));
+    }
+
     private static Station sS5Stub(RouteStationDto s) {
         return mkStation(s.stationCode(), s.stationName(), "NSG6");
     }
