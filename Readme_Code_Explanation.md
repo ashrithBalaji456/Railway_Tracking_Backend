@@ -3767,6 +3767,19 @@ Because RailRadar's public API has no pan-India bounding-box live stream, `Radar
 - **`rakeTypeCache` (`StationServiceImpl`):** Bounded `16,000`-entry `6h` TTL map with `""` sentinel for null rake types so warm `station:trains` / `station:live` hits skip `trainRepository.findByTrainNumberIn(...)` completely.
 - **Verified:** **24/24 passed** (`BoardAndJourneyDisruptionEnrichmentTest` `7/7`, `DisruptionLookupHelperTest` `4/4`, `QuotaAndBatchOptimizationTest` `5/5`, `TrainDisruptionServiceDbPersistenceTest` `8/8`). *(Remaining `~0.48–0.8s` RTT floor requires co-locating Render + Neon PostgreSQL + Redis in Singapore/Mumbai and avoiding Free tier `0.1 CPU` throttling.)*
 
+---
+
+## 44. Live-Board `48h` Rescheduled/Delayed Probing, Double-Delay Fix & Corridor Pass 2C (`StationServiceImpl`, `TrainCorridorService`, Dec 26, 2026)
+- **Live-Board Pass 2A & Double-Delay Bug (`StationServiceImpl`):**
+  - Caught `22151 Kazipet Weekly SF` showing origin reschedule `2h 30m` (`7:31 PM`) instead of live `6h 1m` (`11:00 PM`) because `isReschedStillInsideWindow` skipped Pass 2A probing. Now any `RESCHEDULED` train whose *original* `candPassage` is past (`< refStart - 2m`, up to `48h`) is always queued into Pass 2A with deferred origin-fallback re-insertion only if probing fails/caps out.
+  - Widened lookback, Pass 2A, and Pass 2C delayed stopping probes to `48h` (keeping probe caps unchanged).
+  - Fixed `resolvePassageDateTime(...)` double-adding `delayMinutes` onto clock-only non-ISO `expectedArrival`/`actualArrival` strings (`23:14 + 361m` → `05:15 AM` next day, silently dropping delayed trains); delay is now added only on scheduled fallbacks.
+- **Corridor Auto-Expansion, `48h` Reschedules & Spare-Slot Pass 2C (`TrainCorridorService`):**
+  - Quiet-corridor auto-expansion widens `±5 → ±7/±8` when `< 2` other trains are found (reusing the same 2 cached boards).
+  - Optional `DisruptionLookupHelper` skips full-`CANCELLED` probes (`0` waste) and scans `today - 2 .. today + 1` with `48h` lookback for known `RESCHEDULED` trains (`shiftMins > 0`), prioritizing `isReschedPrior` so daily today rakes never shadow prior-day `15h resched + 10h extra = 25h` rakes and probing them with exact `originDate` via `ProbeTarget`.
+  - Extended `peekLiveCache` to `d = 0..3`; added spare-slot Pass 2C (`MAX_SPARE_DELAYED_PROBES = 2`, `91m..12h` un-rescheduled stopping corridor trains when active slots remain) + bounded `30m` `clearedCorridorProbeCache` (`MAX_CLEARED_PROBE_ENTRIES = 1000`); and renamed `"last@"` → `"Past "`.
+- **Verified:** **31/31 passed** (`TrainCorridorServiceTest` `13/13`, `BoardAndJourneyDisruptionEnrichmentTest` `8/8`, `CorridorTrackServiceTest` `6/6`, `DisruptionLookupHelperTest` `4/4`).
+
 
 
 

@@ -357,4 +357,69 @@ class BoardAndJourneyDisruptionEnrichmentTest {
         assertEquals("2026-12-16", opt.firstTrainJourneyDate(),
                 "Tracking date must reflect Wednesday 2026-12-16 origin start date, NOT Friday boarding date");
     }
+
+    @Test
+    void rescheduledTrainWithPastOriginalTimeIsProbedLiveAndReplacesOriginDelay() {
+        java.time.ZonedDateTime nowIst = java.time.ZonedDateTime.now(IST).withSecond(0).withNano(0);
+        // Train 22151 started yesterday (Day 2 at MCI): original scheduled passage was 2h15m ago,
+        // origin rescheduled by +2h30m (so effectivePassage = now + 15m, STILL inside the 4h window!),
+        // while REAL live telemetry shows +6h01m delay (361m)!
+        java.time.ZonedDateTime origPassage = nowIst.minusMinutes(135);
+        String origTimeStr = origPassage.format(java.time.format.DateTimeFormatter.ofPattern("HH:mm"));
+        LocalTime origLocal = origPassage.toLocalTime();
+        String originDate = origPassage.toLocalDate().minusDays(1).toString();
+        int arrivalDay = origPassage.toLocalDate().equals(nowIst.toLocalDate()) ? 2 : 1;
+
+        TrainDisruptionService disruptionService = Mockito.mock(TrainDisruptionService.class);
+        when(disruptionService.getExceptions("ALL", null, false)).thenReturn(List.of(
+                new TrainExceptionDTO("22151", "Kazipet Weekly SF Express", "Superfast", originDate,
+                        "PUNE", "Pune Jn", "KZJ", "Kazipet Jn",
+                        "RESCHEDULED", "RESCHEDULED",
+                        "[Train is Rescheduled, Now it will start from Train Source: PUNE JN(PUNE) at 00:30 (02:30 hrs. late)]",
+                        List.of(), null)
+        ));
+        DisruptionLookupHelper helper = new DisruptionLookupHelper(disruptionService);
+
+        RailwayDataProvider provider = Mockito.mock(RailwayDataProvider.class);
+        when(provider.getLiveStationBoardDetails("MCI", 4)).thenReturn(new LiveStationBoardResponse(
+                new LiveStationBoardResponse.StationInfo("MCI", "Mancherial", "Mancherial", 18.87, 79.44),
+                new LiveStationBoardResponse.WindowInfo("19:00", "23:00", 4),
+                List.of()
+        ));
+        when(provider.getStationBoard("MCI", true)).thenReturn(List.of(
+                new StationBoardTrainDto("22151", "Kazipet Weekly SF Express", "Superfast", "DAILY",
+                        "PUNE", "KZJ", origLocal, origLocal.plusMinutes(1), null, null, 0,
+                        "STOPPING", true, "SCHEDULED", arrivalDay, arrivalDay, null, "ICF")
+        ));
+
+        TrainService trainService = Mockito.mock(TrainService.class);
+        String realExpArr = origPassage.plusMinutes(361).format(java.time.format.DateTimeFormatter.ofPattern("HH:mm"));
+        when(trainService.getTrainLiveStatus("22151", originDate)).thenReturn(new TrainLiveStatusDto(
+                "22151", "Kazipet Weekly SF Express", "RUNNING", "CD", "Chandrapur", "BPQ", "Balharshah", 361,
+                19.95, 79.30, 60.0, 0.0, 800.0, "7 km to Chandrapur", java.time.LocalDateTime.now(),
+                List.of(new TrainLiveStatusDto.StationStatusDto(
+                        "MCI", "Mancherial", 25, origTimeStr, origTimeStr, null, null, 361,
+                        "UPCOMING", true, "2", realExpArr, realExpArr, true
+                )),
+                false, false, true, "Rescheduled by 02:30 hrs. late", List.of(), originDate
+        ));
+
+        StationRepository stationRepo = Mockito.mock(StationRepository.class);
+        TrainStationRepository tsRepo = Mockito.mock(TrainStationRepository.class);
+        TrainRepository trainRepo = Mockito.mock(TrainRepository.class);
+        when(trainRepo.findByTrainNumberIn(anyCollection())).thenReturn(List.of());
+
+        StationServiceImpl service = new StationServiceImpl(stationRepo, provider, tsRepo, trainRepo, null);
+        ReflectionTestUtils.setField(service, "disruptionLookupHelper", helper);
+        ReflectionTestUtils.setField(service, "trainService", trainService);
+
+        LiveStationBoardResponse res = service.getLiveStationBoardDetails("MCI", 4);
+        assertEquals(1, res.trains().size(), "Must not duplicate 22151 when Pass 2A resolves live status");
+        var row = res.trains().get(0);
+        assertEquals("22151", row.trainNumber());
+        assertEquals(361, row.delayMinutes(), "Real live delay (361m / 6h 1m) must replace origin reschedule (150m / 2h 30m)");
+        assertEquals(StationTrainLiveStatus.UPCOMING, row.liveStatus());
+        assertEquals("2", row.platform());
+        verify(trainService, times(1)).getTrainLiveStatus("22151", originDate);
+    }
 }

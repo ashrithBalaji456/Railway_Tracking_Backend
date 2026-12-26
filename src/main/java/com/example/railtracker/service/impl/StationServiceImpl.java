@@ -1748,6 +1748,8 @@ public class StationServiceImpl implements StationService {
 
             List<PendingLiveProbe> pendingProbes = new ArrayList<>();
             List<PendingLiveProbe> delayedStoppingProbes = new ArrayList<>();
+            List<PendingLiveProbe> deferredFallbackProbes = new ArrayList<>();
+            List<LiveStationBoardResponse.LiveStationBoardTrain> deferredFallbacks = new ArrayList<>();
             List<PendingLiveProbe> rescheduledProbes = new ArrayList<>();
 
             for (StationBoardTrainDto sbt : scheduledTrains) {
@@ -1797,9 +1799,9 @@ public class StationServiceImpl implements StationService {
                     if (candPassage.isAfter(refEnd.plusMinutes(15)))
                         continue;
 
-                    // Support up to 36h lookback from cache (e.g., 23-hour delayed trains)
+                    // Support up to 48h lookback (e.g., 24h-36h+ delayed or rescheduled trains)
 
-                    if (candPassage.isBefore(refStart.minusHours(36)))
+                    if (candPassage.isBefore(refStart.minusHours(48)))
                         continue;
 
                     int dayOffset = (passageDay != null && passageDay > 1) ? passageDay - 1 : 0;
@@ -1849,13 +1851,36 @@ public class StationServiceImpl implements StationService {
                             && !candPassage.isBefore(refStart.minusMinutes(CANCELLED_BOARD_RETENTION_MINUTES))
                             && !candPassage.isAfter(refEnd);
 
+                    if (cachedLive == null && isReschedStillInsideWindow && candPassage.isBefore(refStart.minusMinutes(2))) {
+                        // Original scheduled passage is already past (e.g. multi-hour en-route delay on top of origin reschedule).
+                        // Always queue Pass 2A live probing so real delay replaces the origin-only reschedule estimate.
+                        long minsSinceOrig = Math.max(0L, Duration.between(candPassage, refStart).toMinutes());
+                        if (!knownFullCancel && minsSinceOrig <= 48L * 60L
+                                && !isPastTrainClearedForStation(stationCode, normNum, expectedJourneyDate)) {
+                            PendingLiveProbe rp = new PendingLiveProbe(
+                                    sbt, candDate, schedTime, candPassage,
+                                    expectedJourneyDate, compKey, jKey, 0, minsSinceOrig, reschedDelay
+                            );
+                            rescheduledProbes.add(rp);
+                            LiveStationBoardResponse.LiveStationBoardTrain fallbackCand = tryBuildScheduledCandidate(
+                                    sbt, candDate, schedTime, expectedJourneyDate, stationCode,
+                                    null, refStart, refEnd, timeFmt, reschedDelay, dis
+                            );
+                            if (fallbackCand != null) {
+                                deferredFallbackProbes.add(rp);
+                                deferredFallbacks.add(fallbackCand);
+                            }
+                            continue;
+                        }
+                    }
+
                     if (cachedLive == null && isPastEffective && !isReschedStillInsideWindow && !isCancelledInWindow) {
 
                         if (!knownFullCancel && !isPastTrainClearedForStation(stationCode, normNum, expectedJourneyDate)) {
 
                             long minsInPast = Duration.between(effectivePassage, refStart).toMinutes();
 
-                            if (minsInPast >= 0 && minsInPast <= 12L * 60L) {
+                            if (minsInPast >= 0 && minsInPast <= 48L * 60L) {
 
                                 if (hasActiveReschedule) {
                                     rescheduledProbes.add(new PendingLiveProbe(
@@ -1922,6 +1947,21 @@ public class StationServiceImpl implements StationService {
                         rescheduledProbes, MAX_RESCHEDULED_LIVE_PROBES_PER_REFRESH, stationCode,
                         refStart, refEnd, timeFmt, presentTrainKeys, candidateTrains
                 );
+            }
+
+            // Re-insert origin-reschedule fallbacks ONLY for trains that Pass 2A did not resolve live
+            for (int fi = 0; fi < deferredFallbacks.size(); fi++) {
+                PendingLiveProbe fp = deferredFallbackProbes.get(fi);
+                LiveStationBoardResponse.LiveStationBoardTrain fb = deferredFallbacks.get(fi);
+                String fbNorm = fp.sbt().trainNumber() != null ? fp.sbt().trainNumber().trim().toUpperCase() : "";
+                String effJDate = fb.journeyDate() != null ? fb.journeyDate() : fp.journeyStartDate();
+                String fJKey = fbNorm + "_" + effJDate;
+                String fCompKey = fJKey + "_" + fp.schedTime().format(timeFmt);
+                if (!presentTrainKeys.contains(fCompKey) && !presentTrainKeys.contains(fJKey)) {
+                    candidateTrains.add(fb);
+                    presentTrainKeys.add(fCompKey);
+                    presentTrainKeys.add(fJKey);
+                }
             }
 
             // Pass 2B: Execute prioritized normal/recent live probes (stopping first, closest first)
@@ -2635,6 +2675,11 @@ public class StationServiceImpl implements StationService {
         if (t == null)
             return refStart.plusYears(1);
 
+        boolean isScheduledFallback = (t.expectedArrival() == null || t.expectedArrival().isBlank())
+                && (t.expectedDeparture() == null || t.expectedDeparture().isBlank())
+                && (t.actualArrival() == null || t.actualArrival().isBlank())
+                && (t.actualDeparture() == null || t.actualDeparture().isBlank());
+
         String timeStr = t.expectedArrival() != null && !t.expectedArrival().isBlank() ? t.expectedArrival() :
 
                 t.expectedDeparture() != null && !t.expectedDeparture().isBlank() ? t.expectedDeparture() :
@@ -2660,7 +2705,7 @@ public class StationServiceImpl implements StationService {
 
         ZonedDateTime parsed = parsePassageDateTime(timeStr, refStart);
 
-        if (t.delayMinutes() != null && t.delayMinutes() > 0) {
+        if (isScheduledFallback && t.delayMinutes() != null && t.delayMinutes() > 0) {
 
             return parsed.plusMinutes(t.delayMinutes());
 
