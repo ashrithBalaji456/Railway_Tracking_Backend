@@ -86,7 +86,8 @@ public class DisruptionLookupHelper {
         String today = todayIst();
         long now = System.currentTimeMillis();
         CachedIndex memo = this.activeTodayMemo;
-        if (memo != null && memo.isFresh(today, now)) {
+        long lastMutationMs = trainDisruptionService.getLastMutationMs();
+        if (memo != null && memo.isFresh(today, now) && memo.loadedAtMs() >= lastMutationMs) {
             return memo.byTrain();
         }
         try {

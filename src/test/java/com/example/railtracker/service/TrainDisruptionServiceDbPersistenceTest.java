@@ -315,4 +315,102 @@ class TrainDisruptionServiceDbPersistenceTest {
         assertEquals(1, result.size());
         assertEquals(List.of("Pakala Jn (PAK)", "Tirupati (TPTY)", "Renigunta Jn (RU)"), result.get(0).skippedStations());
     }
+
+    @Test
+    void testCarriesForwardOmittedActiveDateDisruptionsLatestBatchWinsAndClearsStaleCancellation() {
+        String today = LocalDate.now(ZoneId.of("Asia/Kolkata")).toString();
+
+        TrainExceptionDTO balharshahCancelled = new TrainExceptionDTO(
+                "17035", "Balharshah Express", "Mail/Express", today,
+                "KZJ", "Kazipet Jn", "BPQ", "Balharshah",
+                "CANCELLED", "CANCELLED", "[Train is Cancelled]",
+                List.of(new TrainExceptionDTO.ExceptionDetail("CANCELLED", "[Train is Cancelled]")),
+                today + "T01:00:00+05:30", "Daily", 236, 260
+        );
+        TrainExceptionDTO otherCancelled = new TrainExceptionDTO(
+                "17099", "Other Express", "Mail/Express", today,
+                "SC", "Secunderabad", "KZJ", "Kazipet Jn",
+                "CANCELLED", "CANCELLED", "Train is Cancelled",
+                List.of(), today + "T01:00:00+05:30", "Daily", 132, 160
+        );
+
+        // 1st sync stores both 17035 and 17099 in PostgreSQL
+        when(railRadarClient.getTrainExceptions(null)).thenReturn(List.of(balharshahCancelled, otherCancelled));
+        service.getExceptions("ALL", today, true);
+
+        // Simulate next morning's RailRadar summary batch: silently OMITS 17035 and updates 17099 -> RESCHEDULED
+        TrainExceptionDTO otherRescheduled = new TrainExceptionDTO(
+                "17099", "Other Express", "Mail/Express", today,
+                "SC", "Secunderabad", "KZJ", "Kazipet Jn",
+                "RESCHEDULED", "RESCHEDULED", "Rescheduled by 45 mins",
+                List.of(), today + "T09:00:00+05:30", "Daily", 132, 160
+        );
+        when(railRadarClient.getTrainExceptions(null)).thenReturn(List.of(otherRescheduled));
+        List<TrainExceptionDTO> freshMerged = service.getExceptions("ALL", null, true);
+
+        // Both 17035 (carried forward) AND 17099 (latest batch wins = RESCHEDULED) must be present!
+        assertEquals(2, freshMerged.size());
+        assertTrue(freshMerged.stream().anyMatch(d -> d.trainNumber().equals("17035") && "CANCELLED".equals(d.primaryType())));
+        assertTrue(freshMerged.stream().anyMatch(d -> d.trainNumber().equals("17099") && "RESCHEDULED".equals(d.primaryType())));
+
+        // Warm active-today read (0 API calls) also preserves 17035
+        List<TrainExceptionDTO> warmActive = service.getExceptions("ALL", null, false);
+        assertEquals(2, warmActive.size());
+        assertTrue(warmActive.stream().anyMatch(d -> d.trainNumber().equals("17035") && "CANCELLED".equals(d.primaryType())));
+
+        // Self-heal when authoritative /live confirms reinstatement
+        long beforeMutation = service.getLastMutationMs();
+        assertTrue(service.clearStaleCancellationIfReinstated("17035", today));
+        assertTrue(service.getLastMutationMs() >= beforeMutation && service.getLastMutationMs() > 0L);
+
+        List<TrainExceptionDTO> afterClear = service.getExceptions("ALL", null, false);
+        assertTrue(afterClear.stream().noneMatch(d -> d.trainNumber().equals("17035")));
+        assertTrue(afterClear.stream().anyMatch(d -> d.trainNumber().equals("17099") && "RESCHEDULED".equals(d.primaryType())));
+
+        // Second clear returns false safely
+        assertFalse(service.clearStaleCancellationIfReinstated("17035", today));
+    }
+
+    @Test
+    void testTrainServiceSelfHealsCancellationOnlyOnConfirmedLiveMovement() {
+        String today = LocalDate.now(ZoneId.of("Asia/Kolkata")).toString();
+        com.example.railtracker.client.RailwayDataProvider provider = mock(com.example.railtracker.client.RailwayDataProvider.class);
+        TrainDisruptionService mockDisruption = mock(TrainDisruptionService.class);
+        TrainStationRepository tsRepoMock = mock(TrainStationRepository.class);
+        StationRepository stRepoMock = mock(StationRepository.class);
+
+        TrainExceptionDTO cancelledDto = new TrainExceptionDTO(
+                "17035", "Balharshah Express", "Mail/Express", today,
+                "KZJ", "Kazipet Jn", "BPQ", "Balharshah",
+                "CANCELLED", "CANCELLED", "[Train is Cancelled]",
+                List.of(), today + "T01:00:00+05:30", "Daily", 236, 260
+        );
+        when(mockDisruption.findDisruptionForTrainOnDate("17035", today)).thenReturn(Optional.of(cancelledDto));
+        when(mockDisruption.clearStaleCancellationIfReinstated("17035", today)).thenReturn(true);
+
+        com.example.railtracker.service.impl.TrainServiceImpl trainSvc =
+                new com.example.railtracker.service.impl.TrainServiceImpl(
+                        trainRepository, stRepoMock, tsRepoMock, provider, null, mockDisruption
+                );
+
+        // 1) "not-started" with isCancelled=false must NOT clear cancellation (keeps 17035 safely CANCELLED!)
+        when(provider.getTrainLiveStatus("17035", today)).thenReturn(new com.example.railtracker.dto.TrainLiveStatusDto(
+                "17035", "Balharshah Express", "NOT_STARTED", "KZJ", "Kazipet Jn", "OPL", "Uppal", 0,
+                17.98, 79.51, 0.0, 0.0, 0.0, "Yet to start", java.time.LocalDateTime.now(),
+                List.of(), false, false, false, null, List.of(), today
+        ));
+        var stillCancelled = trainSvc.getTrainLiveStatus("17035", today);
+        assertTrue(stillCancelled.isCancelled());
+        verify(mockDisruption, never()).clearStaleCancellationIfReinstated(anyString(), anyString());
+
+        // 2) Confirmed RUNNING live telemetry DOES clear stale CANCELLED row and returns non-cancelled status!
+        when(provider.getTrainLiveStatus("17035", today)).thenReturn(new com.example.railtracker.dto.TrainLiveStatusDto(
+                "17035", "Balharshah Express", "RUNNING", "OPL", "Uppal", "JMKT", "Jamikunta", 5,
+                18.17, 79.48, 65.0, 0.0, 25.0, "Departed from Uppal", java.time.LocalDateTime.now(),
+                List.of(), false, false, false, null, List.of(), today
+        ));
+        var reinstated = trainSvc.getTrainLiveStatus("17035", today);
+        assertFalse(reinstated.isCancelled());
+        verify(mockDisruption, times(1)).clearStaleCancellationIfReinstated("17035", today);
+    }
 }

@@ -1085,6 +1085,15 @@ public class TrainServiceImpl implements TrainService {
             boolean exDiverted = typeRaw.contains("DIVERT") || msgUpper.contains("DIVERT");
             boolean exRescheduled = typeRaw.contains("RESCHED") || msgUpper.contains("RESCHED");
 
+            if (exCancelled && hasConfirmedLiveMovement(status)) {
+                boolean cleared = trainDisruptionService.clearStaleCancellationIfReinstated(normTargetNum, matched.startDate());
+                if (cleared) {
+                    logger.info("Reinstated active train {} ({}) confirmed by live telemetry; ignoring stale CANCELLED record",
+                            normTargetNum, matched.startDate());
+                    return status;
+                }
+            }
+
             boolean mergedCancelled = Boolean.TRUE.equals(status.isCancelled()) || exCancelled;
             boolean mergedDiverted = Boolean.TRUE.equals(status.isDiverted()) || exDiverted;
             boolean mergedRescheduled = Boolean.TRUE.equals(status.isRescheduled()) || exRescheduled;
@@ -1128,6 +1137,35 @@ public class TrainServiceImpl implements TrainService {
             logger.debug("Disruption cross-check skipped for {}: {}", trainNumber, e.getMessage());
             return status;
         }
+    }
+
+    /**
+     * Returns true only when authoritative live telemetry proves the train actually started running
+     * on this rake date (never true for "not-started" or cancelled responses), so stale CANCELLED
+     * archive entries self-heal safely when Indian Railways reinstates a train.
+     */
+    private static boolean hasConfirmedLiveMovement(TrainLiveStatusDto status) {
+        if (status == null || Boolean.TRUE.equals(status.isCancelled())) {
+            return false;
+        }
+        String runUpper = status.runStatus() != null
+                ? status.runStatus().trim().toUpperCase().replace('-', '_').replace(' ', '_')
+                : "";
+        if (!runUpper.contains("CANCEL") && !runUpper.contains("NOT_START") && !runUpper.contains("YET_TO_START")
+                && (runUpper.contains("RUNNING") || runUpper.contains("AT_STATION") || runUpper.contains("ARRIV")
+                || runUpper.contains("DEPART") || runUpper.contains("COMPLET") || runUpper.contains("REACH"))) {
+            return true;
+        }
+        if (status.stations() != null) {
+            for (TrainLiveStatusDto.StationStatusDto ls : status.stations()) {
+                if (ls == null || Boolean.TRUE.equals(ls.isPredicted())) continue;
+                String st = ls.status() != null ? ls.status().trim().toUpperCase().replace('-', '_').replace(' ', '_') : "";
+                if (!st.contains("CANCEL") && ("ARRIVED".equals(st) || "DEPARTED".equals(st) || "AT_STATION".equals(st))) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     private boolean hasRealCoordinates(Double latitude, Double longitude) {

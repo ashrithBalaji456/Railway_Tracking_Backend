@@ -21,5 +21,13 @@ public interface TrainDisruptionService {
     default List<String> getAvailableDisruptionDates() {
         return List.of();
     }
+
+    default boolean clearStaleCancellationIfReinstated(String trainNumber, String effectiveDate) {
+        return false;
+    }
+
+    default long getLastMutationMs() {
+        return 0L;
+    }
 }
 

@@ -36,6 +36,8 @@ public class TrainDisruptionServiceImpl implements TrainDisruptionService {
     private static final Logger logger = LoggerFactory.getLogger(TrainDisruptionServiceImpl.class);
     private static final ZoneId IST_ZONE = ZoneId.of("Asia/Kolkata");
     private static final long DB_FRESHNESS_HOURS = 2L;
+    private static final long CARRIED_FORWARD_MAX_AGE_HOURS = 36L;
+    private volatile long lastMutationMs = 0L;
     private static final Pattern DIVERSION_SPAN_PATTERN = Pattern.compile(
             "(?:between|from)\\s*:?\\s*([^(|;]+?(?:\\([A-Z0-9]{1,6}\\))?)\\s+(?:to|-|and)\\s+([^(|;]+?(?:\\([A-Z0-9]{1,6}\\))?)(?:\\s+via|\\s*$|\\.|,|\\]|\\|)",
             Pattern.CASE_INSENSITIVE
@@ -299,10 +301,12 @@ public class TrainDisruptionServiceImpl implements TrainDisruptionService {
         persistExceptionsByDate(enrichedList, todayIst);
         evictDisruptionCaches();
 
-        return filterByType(enrichedList, type);
+        List<TrainExceptionDTO> merged = mergeWithPersistedActiveDates(enrichedList, todayIst);
+        return filterByType(merged, type);
     }
 
     private void evictDisruptionCaches() {
+        this.lastMutationMs = System.currentTimeMillis();
         if (cacheManager == null) {
             return;
         }
@@ -444,10 +448,96 @@ public class TrainDisruptionServiceImpl implements TrainDisruptionService {
             }
             List<TrainDisruptionRecord> records = recordRepository
                     .findByFetchedAtGreaterThanEqualOrderByPrimaryTypeAscTrainNumberAsc(latest.minusMinutes(5));
-            return mapRecordsToDtos(records);
+            List<TrainExceptionDTO> latestBatch = mapRecordsToDtos(records);
+            return mergeWithPersistedActiveDates(latestBatch, LocalDate.now(IST_ZONE).toString());
         } catch (Exception e) {
             logger.warn("Failed to read fresh active disruption batch: {}", e.getMessage());
             return List.of();
+        }
+    }
+
+    /**
+     * Merges the newest RailRadar /exceptions batch with earlier PostgreSQL records whose
+     * effectiveDate is today or tomorrow (fetched within the last 36h). The newest batch always
+     * wins on matching (trainNumber, effectiveDate) keys so real status changes overwrite old rows,
+     * while trains silently omitted by RailRadar's rotating summary feed (e.g., 17035) are preserved.
+     */
+    private List<TrainExceptionDTO> mergeWithPersistedActiveDates(List<TrainExceptionDTO> latestBatch, String todayIst) {
+        if (recordRepository == null) {
+            return latestBatch != null ? latestBatch : List.of();
+        }
+        Map<String, TrainExceptionDTO> mergedByKey = new LinkedHashMap<>();
+        if (latestBatch != null) {
+            for (TrainExceptionDTO dto : latestBatch) {
+                if (dto == null || dto.trainNumber() == null || dto.trainNumber().isBlank()) continue;
+                String key = dto.trainNumber().trim().toUpperCase() + "::" + normalizeDateOrDefault(dto.startDate(), todayIst);
+                mergedByKey.putIfAbsent(key, dto);
+            }
+        }
+        try {
+            LocalDate today = LocalDate.parse(todayIst);
+            List<String> activeDates = List.of(today.toString(), today.plusDays(1).toString());
+            LocalDateTime maxAgeCutoff = LocalDateTime.now(IST_ZONE).minusHours(CARRIED_FORWARD_MAX_AGE_HOURS);
+            List<TrainDisruptionRecord> stored = recordRepository.findByEffectiveDateIn(activeDates);
+            if (stored != null && !stored.isEmpty()) {
+                List<TrainDisruptionRecord> missingRecent = new ArrayList<>();
+                for (TrainDisruptionRecord rec : stored) {
+                    if (rec == null || rec.getTrainNumber() == null || rec.getTrainNumber().isBlank()) continue;
+                    if (rec.getFetchedAt() != null && rec.getFetchedAt().isBefore(maxAgeCutoff)) continue;
+                    String key = rec.getTrainNumber().trim().toUpperCase() + "::" + normalizeDateOrDefault(rec.getEffectiveDate(), todayIst);
+                    if (!mergedByKey.containsKey(key)) {
+                        missingRecent.add(rec);
+                    }
+                }
+                if (!missingRecent.isEmpty()) {
+                    for (TrainExceptionDTO dto : mapRecordsToDtos(missingRecent)) {
+                        if (dto == null || dto.trainNumber() == null || dto.trainNumber().isBlank()) continue;
+                        String key = dto.trainNumber().trim().toUpperCase() + "::" + normalizeDateOrDefault(dto.startDate(), todayIst);
+                        mergedByKey.putIfAbsent(key, dto);
+                    }
+                    logger.debug("Carried forward {} persisted active-date disruption records omitted from latest feed", missingRecent.size());
+                }
+            }
+        } catch (Exception e) {
+            logger.debug("Skipped merging persisted active-date disruptions: {}", e.getMessage());
+        }
+        return new ArrayList<>(mergedByKey.values());
+    }
+
+    @Override
+    public long getLastMutationMs() {
+        return this.lastMutationMs;
+    }
+
+    @Override
+    public boolean clearStaleCancellationIfReinstated(String trainNumber, String effectiveDate) {
+        if (recordRepository == null || trainNumber == null || trainNumber.isBlank()) {
+            return false;
+        }
+        String normNum = trainNumber.trim();
+        String todayIst = LocalDate.now(IST_ZONE).toString();
+        String normDate = normalizeDateOrDefault(effectiveDate, todayIst);
+        try {
+            Optional<TrainDisruptionRecord> opt = recordRepository
+                    .findFirstByTrainNumberAndEffectiveDateOrderByFetchedAtDesc(normNum, normDate);
+            if (opt.isEmpty()) return false;
+            TrainDisruptionRecord rec = opt.get();
+            String combined = ((rec.getPrimaryType() != null ? rec.getPrimaryType() : "") + " "
+                    + (rec.getStatus() != null ? rec.getStatus() : "") + " "
+                    + (rec.getMessage() != null ? rec.getMessage() : "")).toUpperCase();
+            boolean isPartial = combined.contains("PARTIAL") || combined.contains("SHORT TERMINAT")
+                    || combined.contains("SHORT-TERMINAT") || combined.contains("SHORT ORIGINAT")
+                    || combined.contains("SHORT-ORIGINAT");
+            if (isPartial || !combined.contains("CANCEL")) {
+                return false;
+            }
+            recordRepository.delete(rec);
+            evictDisruptionCaches();
+            logger.info("Removed stale CANCELLED disruption record for reinstated train {} on {}", normNum, normDate);
+            return true;
+        } catch (Exception e) {
+            logger.warn("Failed clearing stale cancellation for {} on {}: {}", normNum, normDate, e.getMessage());
+            return false;
         }
     }
 
