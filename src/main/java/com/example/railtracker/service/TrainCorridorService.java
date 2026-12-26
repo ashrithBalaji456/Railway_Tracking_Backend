@@ -664,6 +664,14 @@ public class TrainCorridorService {
         // 8. Resolve India-wide real block-section track counts (OSM permanently cached in DB) + live-evidence floor
         List<TrainCorridorDto.CorridorSegmentDto> segments = resolveCorridorSegments(windowStops, resultTrains);
 
+        // 9. Build angled junction branch spurs for real off-route branch trains already in warm cache / probes (0 extra API calls!)
+        Set<String> mainTrainNums = new HashSet<>();
+        for (CorridorTrainDto t : resultTrains) mainTrainNums.add(norm(t.trainNumber()));
+        List<TrainCorridorDto.CorridorBranchDto> branches = buildJunctionBranches(
+                candidateTrainNumbers, mainTrainNums, warmLiveByTrain, hubRowByTrain, rowsByTrain,
+                windowStops, windowIdxByCode, dbCategoryByCode, coordByCode, winVec, ownLiveByCode
+        );
+
         return new TrainCorridorDto(
                 trainNumber,
                 route.trainName() != null ? route.trainName() : ("Train " + trainNumber),
@@ -676,8 +684,248 @@ public class TrainCorridorService {
                 fetchedAt,
                 corridorStations,
                 resultTrains,
-                segments
+                segments,
+                branches
         );
+    }
+
+    /**
+     * Collects real off-route branch trains approaching or just leaving a junction in our window
+     * using ONLY already-fetched live telemetry (0 extra RailRadar calls), placing each spur on
+     * its real geographic side (LEFT / RIGHT) via cross product against our corridor direction.
+     */
+    private List<TrainCorridorDto.CorridorBranchDto> buildJunctionBranches(
+            Set<String> candidateTrainNumbers,
+            Set<String> mainTrainNums,
+            Map<String, TrainLiveStatusDto> warmLiveByTrain,
+            Map<String, StationBoardTrainDto> hubRowByTrain,
+            Map<String, List<TrainStation>> rowsByTrain,
+            List<RouteStationDto> windowStops,
+            Map<String, Integer> windowIdxByCode,
+            Map<String, String> dbCategoryByCode,
+            Map<String, double[]> existingCoords,
+            double[] winVec,
+            Map<String, TrainLiveStatusDto.StationStatusDto> ownLiveByCode
+    ) {
+        if (warmLiveByTrain == null || warmLiveByTrain.isEmpty()) return List.of();
+
+        record PendingBranchTrain(
+                String junctionCode,
+                String junctionName,
+                String neighborCode,
+                String neighborName,
+                TrainCorridorDto.CorridorBranchTrainDto dto
+        ) {}
+
+        List<PendingBranchTrain> pending = new ArrayList<>();
+        Set<String> coordCodesNeeded = new HashSet<>();
+
+        for (String candNum : candidateTrainNumbers) {
+            if (mainTrainNums.contains(candNum)) continue;
+            TrainLiveStatusDto live = warmLiveByTrain.get(candNum);
+            if (live == null || live.stations() == null || live.stations().isEmpty()) continue;
+            if (Boolean.TRUE.equals(live.isCancelled()) || "CANCELLED".equals(normalizeStatus(live.runStatus()))) continue;
+            String runU = live.runStatus() != null ? live.runStatus().trim().toUpperCase().replace('-', '_').replace(' ', '_') : "";
+            if (runU.equals("COMPLETED") || runU.equals("REACHED") || runU.equals("REACHED_DESTINATION")
+                    || runU.equals("TERMINATED") || runU.equals("FINISHED")) continue;
+
+            List<TrainLiveStatusDto.StationStatusDto> stops = live.stations();
+            int latestIdx = -1;
+            for (int i = 0; i < stops.size(); i++) {
+                TrainLiveStatusDto.StationStatusDto ls = stops.get(i);
+                String st = normalizeStatus(ls.status());
+                boolean active = "AT_STATION".equals(st) || "ARRIVED".equals(st) || "DEPARTED".equals(st)
+                        || (!"UPCOMING".equals(st) && !"SCHEDULED".equals(st) && !Boolean.TRUE.equals(ls.isPredicted())
+                            && ((ls.actualArrival() != null && !ls.actualArrival().isBlank())
+                                || (ls.actualDeparture() != null && !ls.actualDeparture().isBlank())));
+                if (active) latestIdx = i;
+            }
+            if (latestIdx < 0) continue;
+
+            TrainLiveStatusDto.StationStatusDto cur = stops.get(latestIdx);
+            // Skip finished terminating trains
+            if (stops.size() >= 2 && latestIdx == stops.size() - 1
+                    && (cur.scheduledDeparture() == null || cur.scheduledDeparture().isBlank())) {
+                continue;
+            }
+            String curCode = norm(cur.stationCode());
+            if (curCode.isEmpty() || windowIdxByCode.containsKey(curCode)) continue; // Only off-route branch positions
+
+            // Find the nearest merge/split station in windowStops within <= 3 stops along this train's live route.
+            // Interior stations (0 < wIdx < last) ALWAYS qualify (catches bypass cabins like KZJT/KZJE/KZJF/HSP/PGDP/MLYC
+            // that are not NSG1-4 junctions, e.g. WL->MCI bypass merging with KZJ->MCI!).
+            // Boundary stations (wIdx == 0 or last) require a real junction/major hub so same-line trains entering
+            // our window edges aren't mistakenly drawn as side branches.
+            int bestDist = 4;
+            int bestJLiveIdx = -1;
+            int bestJWinIdx = -1;
+            for (int i = 0; i < stops.size(); i++) {
+                int dist = Math.abs(i - latestIdx);
+                if (dist == 0 || dist > 3 || dist >= bestDist) continue;
+                String c = norm(stops.get(i).stationCode());
+                Integer wIdx = windowIdxByCode.get(c);
+                if (wIdx == null) continue;
+                boolean isWindowEdge = (wIdx == 0 || wIdx == windowStops.size() - 1);
+                if (isWindowEdge && !isJunctionOrMajorHub(windowStops.get(wIdx), dbCategoryByCode.get(c))) continue;
+                bestDist = dist;
+                bestJLiveIdx = i;
+                bestJWinIdx = wIdx;
+            }
+            if (bestJLiveIdx < 0) continue;
+
+            RouteStationDto jStop = windowStops.get(bestJWinIdx);
+            String jCode = norm(jStop.stationCode());
+            String jName = stationLabel(jStop);
+            // Immediate off-route neighbor touching the junction defines the branch line label & bearing
+            int neighborLiveIdx = latestIdx < bestJLiveIdx ? bestJLiveIdx - 1 : bestJLiveIdx + 1;
+            TrainLiveStatusDto.StationStatusDto nbStop = stops.get(neighborLiveIdx);
+            String nbCode = norm(nbStop.stationCode());
+            String nbName = firstNonBlank(nbStop.stationName(), nbCode);
+
+            String curName = firstNonBlank(cur.stationName(), curCode);
+            String st = normalizeStatus(cur.status());
+            boolean inbound = latestIdx < bestJLiveIdx;
+            String locLabel;
+            if ("DEPARTED".equals(st)) {
+                int nextLiveIdx = Math.min(stops.size() - 1, latestIdx + 1);
+                String nextName = firstNonBlank(stops.get(nextLiveIdx).stationName(), stops.get(nextLiveIdx).stationCode());
+                locLabel = (curName + " – " + nextName).toUpperCase(Locale.ROOT);
+            } else {
+                locLabel = "At " + curName.toUpperCase(Locale.ROOT);
+            }
+
+            List<TrainStation> shared = rowsByTrain.getOrDefault(candNum, List.of());
+            StationBoardTrainDto hubRow = hubRowByTrain.get(candNum);
+            Train trainEnt = !shared.isEmpty() ? shared.get(0).getTrain() : null;
+            String tName = normalizeTrainName(firstNonBlank(
+                    live.trainName(),
+                    hubRow != null ? hubRow.trainName() : null,
+                    trainEnt != null ? trainEnt.getTrainName() : null,
+                    "Train " + candNum
+            ));
+            String tType = firstNonBlank(
+                    hubRow != null ? hubRow.trainType() : null,
+                    trainEnt != null ? trainEnt.getTrainType() : null,
+                    null
+            );
+            Integer effDelay = cur.delayMinutes() != null ? cur.delayMinutes() : live.delayMinutes();
+            String tLabel = firstNonBlank(cur.actualDeparture(), cur.actualArrival(), cur.expectedDeparture(), cur.expectedArrival());
+
+            // Text-only ETA comparison at merge junction (never moves any train arrow!)
+            String mergeEtaNote = null;
+            if (inbound) {
+                TrainLiveStatusDto.StationStatusDto brAtJ = stops.get(bestJLiveIdx);
+                TrainLiveStatusDto.StationStatusDto ownAtJ = ownLiveByCode != null ? ownLiveByCode.get(jCode) : null;
+                Integer brArrMin = parseClockMinutes(firstNonBlank(brAtJ.actualArrival(), brAtJ.expectedArrival(), brAtJ.scheduledArrival()));
+                Integer ownArrMin = ownAtJ != null
+                        ? parseClockMinutes(firstNonBlank(ownAtJ.actualArrival(), ownAtJ.expectedArrival(), ownAtJ.scheduledArrival()))
+                        : parseClockMinutes(formatLocalTime(jStop.arrivalTime()));
+                if (brArrMin != null && ownArrMin != null) {
+                    int diff = brArrMin - ownArrMin;
+                    if (diff < -720) diff += 1440;
+                    if (diff > 720) diff -= 1440;
+                    int abs = Math.abs(diff);
+                    if (abs <= 2) {
+                        mergeEtaNote = "Arr " + jCode + " ~same time";
+                    } else {
+                        String dur = abs >= 60 ? ((abs / 60) + "h " + (abs % 60) + "m") : (abs + "m");
+                        mergeEtaNote = "Arr " + jCode + " " + dur + (diff < 0 ? " before you" : " after you");
+                    }
+                }
+            }
+
+            coordCodesNeeded.add(jCode);
+            coordCodesNeeded.add(nbCode);
+            pending.add(new PendingBranchTrain(
+                    jCode, jName, nbCode, nbName,
+                    new TrainCorridorDto.CorridorBranchTrainDto(
+                            candNum, tName, toCategoryBadge(tType, tName),
+                            inbound ? "INBOUND" : "OUTBOUND",
+                            curCode, curName, locLabel, st, effDelay,
+                            cleanPlatform(cur.platform()), tLabel, "LIVE_CACHE", mergeEtaNote
+                    )
+            ));
+        }
+
+        if (pending.isEmpty()) return List.of();
+
+        // Single batch lookup for any branch neighbor coordinates not yet loaded (0 N+1)
+        Map<String, double[]> coords = new HashMap<>(existingCoords != null ? existingCoords : Map.of());
+        if (stationRepository != null) {
+            List<String> missing = new ArrayList<>();
+            for (String c : coordCodesNeeded) {
+                if (!coords.containsKey(c)) missing.add(c);
+            }
+            if (!missing.isEmpty()) {
+                try {
+                    List<Station> found = stationRepository.findByStationCodeIn(missing);
+                    if (found != null) {
+                        for (Station s : found) {
+                            if (s != null && s.getStationCode() != null && s.getLatitude() != null && s.getLongitude() != null) {
+                                coords.put(norm(s.getStationCode()), new double[]{s.getLatitude(), s.getLongitude()});
+                            }
+                        }
+                    }
+                } catch (Exception e) {
+                    logger.debug("Skipped branch coordinate lookup: {}", e.getMessage());
+                }
+            }
+        }
+        for (RouteStationDto s : windowStops) {
+            if (s.latitude() != null && s.longitude() != null) {
+                coords.putIfAbsent(norm(s.stationCode()), new double[]{s.latitude(), s.longitude()});
+            }
+        }
+
+        Map<String, List<TrainCorridorDto.CorridorBranchTrainDto>> grouped = new LinkedHashMap<>();
+        Map<String, String[]> metaByKey = new LinkedHashMap<>();
+        Map<String, Integer> sideCountsByJunction = new HashMap<>();
+        for (PendingBranchTrain pb : pending) {
+            String side = resolveBranchSide(pb.junctionCode(), pb.neighborCode(), coords, winVec);
+            String key = pb.junctionCode() + "::" + pb.neighborCode();
+            if (!grouped.containsKey(key)) {
+                String sideKey = pb.junctionCode() + "::" + side;
+                int existingOnSide = sideCountsByJunction.getOrDefault(sideKey, 0);
+                if (existingOnSide >= 3) continue; // Cap at 3 fanned spurs per side per junction for readability
+                sideCountsByJunction.put(sideKey, existingOnSide + 1);
+                grouped.put(key, new ArrayList<>());
+                String shortLabel = pb.neighborName().replaceAll("(?i)\\s+(JN|JUNCTION)$", "").trim();
+                metaByKey.put(key, new String[]{pb.junctionCode(), shortLabel + " side", side, pb.neighborCode()});
+            }
+            List<TrainCorridorDto.CorridorBranchTrainDto> list = grouped.get(key);
+            if (list.size() < 4) list.add(pb.dto());
+        }
+
+        List<TrainCorridorDto.CorridorBranchDto> out = new ArrayList<>(Math.min(12, grouped.size()));
+        for (Map.Entry<String, List<TrainCorridorDto.CorridorBranchTrainDto>> e : grouped.entrySet()) {
+            if (out.size() >= 12) break;
+            String[] m = metaByKey.get(e.getKey());
+            out.add(new TrainCorridorDto.CorridorBranchDto(m[0], m[1], m[2], m[3], e.getValue()));
+        }
+        return out;
+    }
+
+    /** Real geographic side (LEFT vs RIGHT) using 2D cross product of corridor forward vector vs branch bearing. */
+    private static String resolveBranchSide(
+            String junctionCode,
+            String neighborCode,
+            Map<String, double[]> coords,
+            double[] winVec
+    ) {
+        double[] jc = coords.get(junctionCode);
+        double[] nc = coords.get(neighborCode);
+        if (jc != null && nc != null && winVec != null && (winVec[0] != 0.0 || winVec[1] != 0.0)) {
+            // winVec is already [dx=dLng, dy=dLat]; branch = (dLng, dLat)
+            double bx = nc[1] - jc[1];
+            double by = nc[0] - jc[0];
+            double fx = winVec[0];
+            double fy = winVec[1];
+            double cross = fx * by - fy * bx;
+            if (Math.abs(cross) > 1e-6) {
+                return cross > 0 ? "LEFT" : "RIGHT";
+            }
+        }
+        return (Math.abs(neighborCode.hashCode()) % 2 == 0) ? "RIGHT" : "LEFT";
     }
 
     private List<TrainCorridorDto.CorridorSegmentDto> resolveCorridorSegments(

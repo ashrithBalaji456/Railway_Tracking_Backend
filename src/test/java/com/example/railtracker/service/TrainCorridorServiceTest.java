@@ -1207,6 +1207,154 @@ class TrainCorridorServiceTest {
         verify(trainService, times(1)).getTrainLiveStatus("12710");
     }
 
+    @Test
+    void attachesOffRouteBranchTrainToJunctionSpurWithGeographicSideAndZeroExtraCalls() {
+        // Corridor goes North -> South (PDPL -> KZJ). Branch train 12728 is approaching KZJ from Warangal (WL, east/LEFT of southward vector!).
+        TrainService trainService = mock(TrainService.class);
+        StationService stationService = mock(StationService.class);
+        TrainStationRepository tsRepo = mock(TrainStationRepository.class);
+        com.example.railtracker.repository.StationRepository stRepo = mock(com.example.railtracker.repository.StationRepository.class);
+        ConcurrentMapCacheManager cacheManager = new ConcurrentMapCacheManager("train:live");
+
+        LocalDate today = LocalDate.of(2026, 12, 27);
+        List<RouteStationDto> stops = List.of(
+                new RouteStationDto("PDPL", "Peddapalli", 1, LocalTime.of(10, 0), LocalTime.of(10, 2), 1, 1, 1, "STOPPING", true, 18.61, 79.38, 0.0, 60.0),
+                new RouteStationDto("JMKT", "Jammikunta", 2, LocalTime.of(10, 30), LocalTime.of(10, 32), 1, 1, 1, "STOPPING", true, 18.29, 79.47, 40.0, 60.0),
+                new RouteStationDto("KZJ", "Kazipet Jn", 3, LocalTime.of(11, 0), LocalTime.of(11, 5), 1, 1, 1, "STOPPING", true, 17.98, 79.51, 80.0, 60.0)
+        );
+        when(trainService.getTrainRoute("12722")).thenReturn(new TrainRouteDto(
+                "12722", "Dakshin SF Express", "Superfast", "NZM", "HYB", 1000, 1100, "DAILY", null, stops
+        ));
+        cacheManager.getCache("train:live").put("12722_current", new TrainLiveStatusDto(
+                "12722", "Dakshin SF Express", "RUNNING", "JMKT", "Jammikunta", "KZJ", "Kazipet Jn", 0,
+                18.29, 79.47, 65.0, 0.0, 40.0, "Departed from Jammikunta", LocalDateTime.now(),
+                List.of(new TrainLiveStatusDto.StationStatusDto("JMKT", "Jammikunta", 2, "10:30", "10:32", "10:30", "10:32", 0, "DEPARTED", true, "1"))
+        ));
+
+        Station sKzj = mkStation("KZJ", "Kazipet Jn", "NSG2");
+        Station sWl = new Station();
+        sWl.setStationCode("WL");
+        sWl.setStationName("Warangal");
+        sWl.setLatitude(17.97);
+        sWl.setLongitude(79.60); // East of KZJ (17.98, 79.51) -> LEFT side when facing South!
+        Station sBza = new Station();
+        sBza.setStationCode("DKJ");
+        sBza.setStationName("Dornakal");
+        sBza.setLatitude(17.45);
+        sBza.setLongitude(80.15); // Also East (LEFT side) of KZJ -> MUST get its own separate spur!
+        Train t12728 = mkTrain("12728", "Godavari SF Express", "Superfast", "DAILY");
+        Train t17010 = mkTrain("17010", "Dornakal Link Exp", "Express", "DAILY");
+        when(tsRepo.findByStationCodesWithDetails(anyCollection())).thenReturn(List.of(
+                mkTs(t12728, sKzj, 2, LocalTime.of(10, 50), LocalTime.of(10, 55)),
+                mkTs(t17010, sKzj, 1, LocalTime.of(10, 35), LocalTime.of(10, 40))
+        ));
+        cacheManager.getCache("train:live").put("12728_current", new TrainLiveStatusDto(
+                "12728", "Godavari SF Express", "RUNNING", "WL", "Warangal", "KZJ", "Kazipet Jn", 15,
+                17.97, 79.60, 55.0, 0.0, 500.0, "At Warangal", LocalDateTime.now(),
+                List.of(
+                        new TrainLiveStatusDto.StationStatusDto("WL", "Warangal", 1, "10:25", "10:27", "10:40", null, 15, "AT_STATION", true, "1"),
+                        new TrainLiveStatusDto.StationStatusDto("KZJ", "Kazipet Jn", 2, "10:50", "10:55", null, null, 15, "UPCOMING", true, "2", "11:05", "11:10", true)
+                )
+        ));
+        cacheManager.getCache("train:live").put("17010_current", new TrainLiveStatusDto(
+                "17010", "Dornakal Link Exp", "RUNNING", "DKJ", "Dornakal", null, null, 10,
+                17.45, 80.15, 50.0, 0.0, 120.0, "At Dornakal", LocalDateTime.now(),
+                List.of(
+                        new TrainLiveStatusDto.StationStatusDto("KZJ", "Kazipet Jn", 1, "10:15", "10:20", "10:25", "10:30", 10, "DEPARTED", true, "1"),
+                        new TrainLiveStatusDto.StationStatusDto("DKJ", "Dornakal", 2, "10:55", "10:57", "11:05", null, 10, "AT_STATION", true, "2")
+                )
+        ));
+        when(stationService.getStationLiveBoard(anyString(), eq(2), eq("ALL"))).thenReturn(List.of());
+        when(stRepo.findByStationCodeIn(anyCollection())).thenReturn(List.of(sWl, sBza));
+
+        TrainCorridorService svc = new TrainCorridorService(trainService, stationService, tsRepo, cacheManager, null, stRepo);
+        TrainCorridorDto dto = svc.getTrainCorridor("12722", "JMKT", 5, null, today, LocalTime.of(10, 42));
+
+        // Two distinct branch lines on the same LEFT side -> 2 separate spurs (never merged!)
+        assertEquals(2, dto.branches().size());
+        TrainCorridorDto.CorridorBranchDto br = dto.branches().stream()
+                .filter(b -> "WL".equals(b.towardStationCode())).findFirst().orElseThrow();
+        assertEquals("KZJ", br.junctionCode());
+        assertEquals("Warangal side", br.branchLabel());
+        assertEquals("LEFT", br.side());
+        assertEquals(1, br.trains().size());
+        assertEquals("12728", br.trains().get(0).trainNumber());
+        assertEquals("INBOUND", br.trains().get(0).branchDirection());
+        assertEquals("WL", br.trains().get(0).stationCode());
+        // Text-only merge ETA hint at KZJ (12728 exp 11:05 vs 12722 sch 11:00 => 5m after you)
+        assertEquals("Arr KZJ 5m after you", br.trains().get(0).mergeEtaNote());
+
+        TrainCorridorDto.CorridorBranchDto br2 = dto.branches().stream()
+                .filter(b -> "DKJ".equals(b.towardStationCode())).findFirst().orElseThrow();
+        assertEquals("Dornakal side", br2.branchLabel());
+        assertEquals("LEFT", br2.side());
+        assertEquals("OUTBOUND", br2.trains().get(0).branchDirection());
+        assertNull(br2.trains().get(0).mergeEtaNote());
+    }
+
+    @Test
+    void mergesBypassRouteAtCabinLikeKzjtInsteadOfRequiringNsgJunction() {
+        // Your train goes WL -> KZJT -> HSP -> MCI (bypasses KZJ completely!).
+        // Another train is at KZJ heading KZJ -> KZJT -> HSP -> MCI.
+        // Common merge point MUST be KZJT (Kazipet Town, NSG5/6 interior stop), NOT KZJ!
+        TrainService trainService = mock(TrainService.class);
+        StationService stationService = mock(StationService.class);
+        TrainStationRepository tsRepo = mock(TrainStationRepository.class);
+        com.example.railtracker.repository.StationRepository stRepo = mock(com.example.railtracker.repository.StationRepository.class);
+        ConcurrentMapCacheManager cacheManager = new ConcurrentMapCacheManager("train:live");
+
+        LocalDate today = LocalDate.of(2026, 12, 27);
+        List<RouteStationDto> stops = List.of(
+                new RouteStationDto("WL", "Warangal", 1, LocalTime.of(9, 45), LocalTime.of(9, 47), 1, 1, 1, "STOPPING", true, 17.97, 79.60, 0.0, 60.0),
+                new RouteStationDto("KZJT", "Kazipet Town", 2, LocalTime.of(10, 5), LocalTime.of(10, 5), 1, 1, 1, "PASS_THROUGH", false, 17.99, 79.52, 12.0, 60.0),
+                new RouteStationDto("HSP", "Hasanparti Road", 3, LocalTime.of(10, 20), LocalTime.of(10, 20), 1, 1, 1, "PASS_THROUGH", false, 18.06, 79.50, 24.0, 60.0),
+                new RouteStationDto("MCI", "Mancheral", 4, LocalTime.of(11, 30), LocalTime.of(11, 32), 1, 1, 1, "STOPPING", true, 18.87, 79.44, 110.0, 60.0)
+        );
+        when(trainService.getTrainRoute("12615")).thenReturn(new TrainRouteDto(
+                "12615", "Grand Trunk Express", "Superfast", "MAS", "NDLS", 1200, 1300, "DAILY", null, stops
+        ));
+        cacheManager.getCache("train:live").put("12615_current", new TrainLiveStatusDto(
+                "12615", "Grand Trunk Express", "RUNNING", "WL", "Warangal", "KZJT", "Kazipet Town", 0,
+                17.97, 79.60, 60.0, 0.0, 0.0, "Departed from Warangal", LocalDateTime.now(),
+                List.of(
+                        new TrainLiveStatusDto.StationStatusDto("WL", "Warangal", 1, "09:45", "09:47", "09:45", "09:47", 0, "DEPARTED", true, "1"),
+                        new TrainLiveStatusDto.StationStatusDto("KZJT", "Kazipet Town", 2, "10:05", "10:05", null, null, 0, "UPCOMING", false, null, "10:05", "10:05", true)
+                )
+        ));
+
+        Station sKzjt = mkStation("KZJT", "Kazipet Town", "NSG6");
+        Station sKzj = new Station();
+        sKzj.setStationCode("KZJ");
+        sKzj.setStationName("Kazipet Jn");
+        sKzj.setLatitude(17.98);
+        sKzj.setLongitude(79.50);
+        Train t12723 = mkTrain("12723", "Telangana Express", "Superfast", "DAILY");
+        when(tsRepo.findByStationCodesWithDetails(anyCollection())).thenReturn(List.of(
+                mkTs(t12723, sKzjt, 2, LocalTime.of(10, 12), LocalTime.of(10, 12))
+        ));
+        cacheManager.getCache("train:live").put("12723_current", new TrainLiveStatusDto(
+                "12723", "Telangana Express", "RUNNING", "KZJ", "Kazipet Jn", "KZJT", "Kazipet Town", 0,
+                17.98, 79.50, 0.0, 0.0, 150.0, "At Kazipet Jn", LocalDateTime.now(),
+                List.of(
+                        new TrainLiveStatusDto.StationStatusDto("KZJ", "Kazipet Jn", 1, "09:58", "10:00", "09:58", null, 0, "AT_STATION", true, "1"),
+                        new TrainLiveStatusDto.StationStatusDto("KZJT", "Kazipet Town", 2, "10:12", "10:12", null, null, 0, "UPCOMING", false, null, "10:12", "10:12", true)
+                )
+        ));
+        when(stationService.getStationLiveBoard(anyString(), eq(2), eq("ALL"))).thenReturn(List.of());
+        when(stRepo.findByStationCodeIn(anyCollection())).thenReturn(List.of(sKzj));
+
+        TrainCorridorService svc = new TrainCorridorService(trainService, stationService, tsRepo, cacheManager, null, stRepo);
+        TrainCorridorDto dto = svc.getTrainCorridor("12615", "WL", 5, null, today, LocalTime.of(9, 55));
+
+        assertEquals(1, dto.branches().size());
+        TrainCorridorDto.CorridorBranchDto br = dto.branches().get(0);
+        assertEquals("KZJT", br.junctionCode());
+        assertEquals("Kazipet side", br.branchLabel());
+        assertEquals("12723", br.trains().get(0).trainNumber());
+        assertEquals("INBOUND", br.trains().get(0).branchDirection());
+        assertEquals("Arr KZJT 7m after you", br.trains().get(0).mergeEtaNote());
+    }
+
     private static Station sS5Stub(RouteStationDto s) {
         return mkStation(s.stationCode(), s.stationName(), "NSG6");
     }

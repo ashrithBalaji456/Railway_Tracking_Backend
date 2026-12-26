@@ -3808,6 +3808,15 @@ Because RailRadar's public API has no pan-India bounding-box live stream, `Radar
   4. Fixed `arrivalDay = 2` midnight edge in `BoardAndJourneyDisruptionEnrichmentTest.rescheduledTrainWithPastOriginalTimeIsProbedLiveAndReplacesOriginDelay`.
 - **Verified:** `dropsFinishedTerminatingTrainAndIncludesYesterdayLateNightTrainAfterMidnight` added; **34/34 passed** (`TrainCorridorServiceTest` `15/15`, `BoardAndJourneyDisruptionEnrichmentTest` `9/9`, `CorridorTrackServiceTest` `6/6`, `DisruptionLookupHelperTest` `4/4`).
 
+## 48. Angled Multi-Branch Junction Spurs, Bypass Cabins & `mergeEtaNote` (`TrainCorridorDto`, `TrainCorridorService`, Dec 27, 2026)
+- **DTO (`TrainCorridorDto`):** Added backward-compatible `branches` (`CorridorBranchDto` + `CorridorBranchTrainDto` with optional text-only `mergeEtaNote`), keeping 11-arg and 12-arg record constructors intact.
+- **Builder (`TrainCorridorService.buildJunctionBranches`, `0` extra RailRadar calls):**
+  1. Reuses already-fetched `warmLiveByTrain` entries (skipping cancelled, finished terminating, and main-corridor trains so there are zero duplicates).
+  2. Matches the nearest merge/split station inside `windowStops` within `<= 3` stops along the branch train's live route — **all interior stations** (`0 < wIdx < last`, catching bypass cabins like `KZJT`/`KZJE`/`KZJF`/`HSP`/`PGDP`/`MLYC`/`PDLB`) qualify automatically, while window-edge stops require `isJunctionOrMajorHub` so same-line trains aren't misclassified as side branches.
+  3. Groups per `junctionCode::neighborCode` (`<= 3` fanned spurs per side, `<= 12` total, `<= 4` trains/spur) and computes real geographic `LEFT`/`RIGHT` side via 2D cross product of `winVec` (`[dLng, dLat]`) vs branch bearing (reusing `stationRepository.findByStationCodeIn` in 1 batch).
+  4. Computes text-only `mergeEtaNote` (`"Arr KZJ 5m after you"`, `"~same time"`, `Xh Ym` when `>= 60m`) for `INBOUND` branch trains when both trains have arrival times at the merge station — never altering any pin position.
+- **Verified:** Added `attachesOffRouteBranchTrainToJunctionSpurWithGeographicSideAndZeroExtraCalls` and `mergesBypassRouteAtCabinLikeKzjtInsteadOfRequiringNsgJunction`; **36/36 passed** (`TrainCorridorServiceTest` `17/17`, `BoardAndJourneyDisruptionEnrichmentTest` `9/9`, `CorridorTrackServiceTest` `6/6`, `DisruptionLookupHelperTest` `4/4`).
+
 
 
 

@@ -17,7 +17,8 @@ public record TrainCorridorDto(
         long fetchedAtMs,
         List<CorridorStationDto> stations,
         List<CorridorTrainDto> trains,
-        List<CorridorSegmentDto> segments
+        List<CorridorSegmentDto> segments,
+        List<CorridorBranchDto> branches
 ) {
     /** Backward-compatible 11-arg constructor. */
     public TrainCorridorDto(
@@ -34,7 +35,60 @@ public record TrainCorridorDto(
             List<CorridorTrainDto> trains
     ) {
         this(trainNumber, trainName, trainType, currentStationCode, currentStationName,
-                focalHubCode, focalHubName, hubCacheHit, fetchedAtMs, stations, trains, List.of());
+                focalHubCode, focalHubName, hubCacheHit, fetchedAtMs, stations, trains, List.of(), List.of());
+    }
+
+    /** Backward-compatible 12-arg constructor. */
+    public TrainCorridorDto(
+            String trainNumber,
+            String trainName,
+            String trainType,
+            String currentStationCode,
+            String currentStationName,
+            String focalHubCode,
+            String focalHubName,
+            boolean hubCacheHit,
+            long fetchedAtMs,
+            List<CorridorStationDto> stations,
+            List<CorridorTrainDto> trains,
+            List<CorridorSegmentDto> segments
+    ) {
+        this(trainNumber, trainName, trainType, currentStationCode, currentStationName,
+                focalHubCode, focalHubName, hubCacheHit, fetchedAtMs, stations, trains, segments, List.of());
+    }
+
+    public record CorridorBranchDto(
+            String junctionCode,        // e.g. "KZJ"
+            String branchLabel,         // e.g. "Warangal side"
+            String side,                // LEFT | RIGHT (real geo side vs corridor forward vector)
+            String towardStationCode,   // off-route neighbor station code (e.g. "WL")
+            List<CorridorBranchTrainDto> trains
+    ) {}
+
+    public record CorridorBranchTrainDto(
+            String trainNumber,
+            String trainName,
+            String categoryBadge,
+            String branchDirection,     // INBOUND | OUTBOUND
+            String stationCode,         // real station code on branch (e.g. "WL")
+            String stationName,         // real station name (e.g. "Warangal")
+            String locationLabel,       // e.g. "At WARANGAL" or "WARANGAL – KAZIPET JN"
+            String status,              // AT_STATION | DEPARTED | ARRIVED | UPCOMING
+            Integer delayMinutes,
+            String platform,
+            String timeLabel,           // HH:mm 24h for 12h formatting on client
+            String dataSource,          // LIVE_CACHE | HUB_LIVE
+            String mergeEtaNote         // optional text-only ETA comparison at junction (nullable; never alters pin position!)
+    ) {
+        /** Backward-compatible 12-arg constructor. */
+        public CorridorBranchTrainDto(
+                String trainNumber, String trainName, String categoryBadge, String branchDirection,
+                String stationCode, String stationName, String locationLabel, String status,
+                Integer delayMinutes, String platform, String timeLabel, String dataSource
+        ) {
+            this(trainNumber, trainName, categoryBadge, branchDirection, stationCode, stationName,
+                    locationLabel, status, delayMinutes, platform, timeLabel, dataSource, null);
+        }
     }
 
     public record CorridorSegmentDto(
