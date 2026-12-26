@@ -881,7 +881,7 @@ public class TrainCorridorService {
                 nextCode = norm(windowStops.get(nextIdx).stationCode());
                 locLabel = sName + " – " + stationLabel(windowStops.get(nextIdx));
             } else {
-                locLabel = "last@" + sName;
+                locLabel = "Past " + sName;
             }
         } else {
             locLabel = "At " + sName;
