@@ -128,7 +128,9 @@ class TrainCorridorServiceTest {
 
         TrainCorridorDto dto = svc.getTrainCorridor("12760", null, 4, null, today, now);
         assertEquals("GT", dto.currentStationCode());
+        // Dual hubs: CHZ behind + BN ahead
         assertEquals("CHZ", dto.focalHubCode());
+        assertEquals("Charlapalli + Bibinagar", dto.focalHubName());
         assertFalse(dto.hubCacheHit());
 
         Map<String, CorridorStationDto> byCode = new java.util.HashMap<>();
@@ -153,11 +155,13 @@ class TrainCorridorServiceTest {
         assertEquals("SCHEDULE_EST", trainsByNum.get("12862").dataSource());
         assertEquals("CROSSED", trainsByNum.get("12773").relation());
 
-        // Second call within 5 min reuses focal hub board cache (still exactly 1 call!)
+        // Second call within 5 min reuses BOTH dual-hub board caches (still exactly 1 call each!)
         TrainCorridorDto dto2 = svc.getTrainCorridor("12760", null, 4, null, today, now);
         assertTrue(dto2.hubCacheHit());
         verify(stationService, times(1)).getStationLiveBoard(eq("CHZ"), eq(2), eq("ALL"));
-        verify(trainService, times(0)).getTrainLiveStatus(anyString());
+        verify(stationService, times(1)).getStationLiveBoard(eq("BN"), eq(2), eq("ALL"));
+        // First + second calls probe at most 8 uncached candidates per request (0 when cached)
+        verify(trainService, atMost(16)).getTrainLiveStatus(anyString());
     }
 
     @Test
@@ -272,13 +276,16 @@ class TrainCorridorServiceTest {
         ));
         when(stRepo.findByStationCodeIn(anyCollection())).thenReturn(List.of(sSc, sNorth, sSouth));
 
-        // 1) MMTS train originating at SC -> badge "MMTS", pinned AT SC (pos 2.0), "Starting at SECUNDERABAD"
-        // 2) Opposite-direction train heading NORTH -> SOUTH (KZJ -> KCG) -> geo vector dot < 0 => CROSSING (-1)
+        // 1) MMTS train currently AT_STATION originating at SC -> badge "MMTS", pinned AT SC (pos 2.0), "Starting at SECUNDERABAD"
+        // 2) Opposite-direction train AT_STATION heading NORTH -> SOUTH (KZJ -> KCG) -> geo vector dot < 0 => CROSSING (-1)
+        // 3) Unverified future UPCOMING train (17999 at 18:40) -> MUST be dropped (no fake future pins!)
         when(stationService.getStationLiveBoard(eq("SC"), eq(2), eq("ALL"))).thenReturn(List.of(
                 new StationBoardTrainDto("47218", "Secunderabad - Falaknuma MMTS", "Suburban", "DAILY", "SC", "KCG",
-                        LocalTime.of(18, 30), LocalTime.of(18, 35), null, null, 0, "STOPPING", true, "UPCOMING", 1, 1, "2", "TRAINSET"),
+                        LocalTime.of(18, 12), LocalTime.of(18, 15), LocalTime.of(18, 12), null, 0, "STOPPING", true, "AT_STATION", 1, 1, "2", "TRAINSET"),
                 new StationBoardTrainDto("17012", "Kazipet - Kacheguda Exp", "Mail/Express", "DAILY", "KZJ", "KCG",
-                        LocalTime.of(18, 40), LocalTime.of(18, 45), null, null, 10, "STOPPING", true, "UPCOMING", 1, 1, "4", "ICF")
+                        LocalTime.of(18, 2), LocalTime.of(18, 15), LocalTime.of(18, 12), null, 10, "STOPPING", true, "AT_STATION", 1, 1, "4", "ICF"),
+                new StationBoardTrainDto("17999", "Future Unverified Exp", "Mail/Express", "DAILY", "KZJ", "KCG",
+                        LocalTime.of(18, 40), LocalTime.of(18, 45), null, null, 0, "STOPPING", true, "UPCOMING", 1, 1, "6", "ICF")
         ));
 
         TrainCorridorService svc = new TrainCorridorService(trainService, stationService, tsRepo, cacheManager, null, stRepo);
@@ -288,11 +295,15 @@ class TrainCorridorServiceTest {
         assertEquals("MMTS", mmts.categoryBadge());
         assertEquals(2.0, mmts.corridorPos(), 0.01);
         assertTrue(mmts.locationLabel().startsWith("Starting at "));
+        assertEquals("HUB_LIVE", mmts.dataSource());
 
         CorridorTrainDto opp = dto.trains().stream().filter(t -> t.trainNumber().equals("17012")).findFirst().orElseThrow();
         assertEquals(-1, opp.directionSign());
         assertEquals("CROSSING", opp.relation());
         assertFalse(opp.locationLabel().contains("KHAIRATABAD"), "Unconfirmed adjacent stop must not be invented");
+
+        // Unverified future UPCOMING board row must be dropped
+        assertTrue(dto.trains().stream().noneMatch(t -> t.trainNumber().equals("17999")));
 
         // Verify Suburban fallback badge
         assertEquals("SUB", TrainCorridorService.toCategoryBadge("Suburban", "City Local"));
@@ -345,10 +356,13 @@ class TrainCorridorServiceTest {
                 List.of(new TrainLiveStatusDto.StationStatusDto("MLY", "Maula Ali", 1, "19:10", "19:11", "19:20", null, 10, "AT_STATION", true, "2"))
         ));
 
-        // 12 perpendicular MMTS hub-only trains at SC (plus 1 delayed UPCOMING train with NO actualDeparture:
-        // scheduled 18:15, delay 90m => expected 19:45, now is 19:00 -> MUST stay UPCOMING, NOT DEPARTED!)
+        // 12 perpendicular MMTS hub-only trains at SC:
+        // - 47100 departed 5m ago (18:55) -> KEPT as HUB_LIVE recently-departed
+        // - 47101..47111 are delayed UPCOMING (no actualDeparture, sched 18:15 + 90m = 19:45 > 19:00) -> DROPPED!
         List<StationBoardTrainDto> hubList = new java.util.ArrayList<>();
-        for (int i = 0; i < 12; i++) {
+        hubList.add(new StationBoardTrainDto("47100", "City MMTS 0", "Suburban", "DAILY", "FM", "LPI",
+                LocalTime.of(18, 53), LocalTime.of(18, 55), LocalTime.of(18, 53), LocalTime.of(18, 55), 0, "STOPPING", true, "DEPARTED", 1, 1, "3", "TRAINSET"));
+        for (int i = 1; i < 12; i++) {
             String num = String.valueOf(47100 + i);
             hubList.add(new StationBoardTrainDto(num, "City MMTS " + i, "Suburban", "DAILY", "FM", "LPI",
                     LocalTime.of(18, 15), LocalTime.of(18, 17), null, null, 90, "STOPPING", true, "UPCOMING", 1, 1, "3", "TRAINSET"));
@@ -362,10 +376,11 @@ class TrainCorridorServiceTest {
         // 1) Yesterday's cached 12760 MUST be included on the corridor (not crowded out by 12 SC MMTS locals!)
         assertTrue(dto.trains().stream().anyMatch(t -> t.trainNumber().equals("12760") && "LIVE_CACHE".equals(t.dataSource())));
 
-        // 2) Delayed hub-only train (no actualDeparture, sched 18:15 + 90m = 19:45 > 19:00) MUST stay UPCOMING
-        CorridorTrainDto hubSample = dto.trains().stream().filter(t -> t.trainNumber().startsWith("471")).findFirst().orElseThrow();
-        assertEquals("UPCOMING", hubSample.status());
-        assertFalse(hubSample.locationLabel().startsWith("Departed "));
+        // 2) Recently departed 47100 (5m ago) stays as HUB_LIVE; unverified UPCOMING 47101..47111 are DROPPED
+        CorridorTrainDto recentDep = dto.trains().stream().filter(t -> t.trainNumber().equals("47100")).findFirst().orElseThrow();
+        assertEquals("DEPARTED", recentDep.status());
+        assertEquals("HUB_LIVE", recentDep.dataSource());
+        assertTrue(dto.trains().stream().noneMatch(t -> t.trainNumber().equals("47105")));
 
         // 3) Ahead station JET must NOT display 18:50 earlier than SC's 18:59 -> clamped >= 19:00
         CorridorStationDto jet = dto.stations().stream().filter(s -> s.stationCode().equals("JET")).findFirst().orElseThrow();
@@ -400,13 +415,16 @@ class TrainCorridorServiceTest {
         when(stRepo.findByStationCodeIn(anyCollection())).thenReturn(List.of());
 
         // Now is 19:25 (7:25 PM):
-        // - 17321 at 19:50 (+25m) -> KEEP & normalize name to "Vasco-da-Gama - Jasidih Weekly Express"
+        // - 17321 AT_STATION at BG -> KEEP & normalize name to "Vasco-da-Gama - Jasidih Weekly Express"
+        // - 12737 UPCOMING at 19:45 (+20m, no live status) -> DROP (no unverified future HUB_LIVE pins!)
         // - 12720 Raipur SF at 22:40 (+195m) -> DROP (too far ahead!)
         // - 17434 delayed to 03:50 AM (+505m) -> DROP (too far ahead!)
-        // - 12799 departed at 18:10 (-75m) -> DROP (departed > 35m ago!)
+        // - 12799 departed at 18:10 (-75m) -> DROP (departed > 15m ago!)
         when(stationService.getStationLiveBoard(eq("BG"), eq(2), eq("ALL"))).thenReturn(List.of(
                 new StationBoardTrainDto("17321", "da-Gama - Jasidih Weekly Express", "Mail/Express", "DAILY", "VSG", "JSME",
-                        LocalTime.of(19, 50), LocalTime.of(19, 52), null, null, 0, "STOPPING", true, "UPCOMING", 1, 1, "1", "LHB"),
+                        LocalTime.of(19, 23), LocalTime.of(19, 26), LocalTime.of(19, 23), null, 0, "STOPPING", true, "AT_STATION", 1, 1, "1", "LHB"),
+                new StationBoardTrainDto("12737", "Gowthami SF Express", "Superfast", "DAILY", "CCT", "LPI",
+                        LocalTime.of(19, 45), LocalTime.of(19, 47), null, null, 0, "STOPPING", true, "UPCOMING", 1, 1, "1", "LHB"),
                 new StationBoardTrainDto("12720", "Raipur SF Express", "Superfast", "DAILY", "HYB", "R",
                         LocalTime.of(22, 40), LocalTime.of(22, 42), null, null, 0, "STOPPING", true, "UPCOMING", 1, 1, "2", "LHB"),
                 new StationBoardTrainDto("17434", "Tirupati Weekly Express", "Mail/Express", "DAILY", "TPTY", "SC",
@@ -420,6 +438,7 @@ class TrainCorridorServiceTest {
 
         CorridorTrainDto kept = dto.trains().stream().filter(t -> t.trainNumber().equals("17321")).findFirst().orElseThrow();
         assertEquals("Vasco-da-Gama - Jasidih Weekly Express", kept.trainName());
+        assertTrue(dto.trains().stream().noneMatch(t -> t.trainNumber().equals("12737")));
         assertTrue(dto.trains().stream().noneMatch(t -> t.trainNumber().equals("12720")));
         assertTrue(dto.trains().stream().noneMatch(t -> t.trainNumber().equals("17434")));
         assertTrue(dto.trains().stream().noneMatch(t -> t.trainNumber().equals("12799")));
@@ -524,5 +543,230 @@ class TrainCorridorServiceTest {
         assertTrue(svc.getTrainCorridor("12999", "NDL", 4, "2026-12-25", LocalDate.of(2026, 12, 25), LocalTime.of(17, 5)).trains().isEmpty());
 
         verify(stationService, never()).getStationLiveBoard(anyString(), anyInt(), anyString());
+    }
+
+    @Test
+    void dualHubProbesLivePositionsPlacesSkippedIntermediateStopDropsFutureBoardRowsAndCapsAtSixProbes() {
+        TrainService trainService = mock(TrainService.class);
+        StationService stationService = mock(StationService.class);
+        TrainStationRepository tsRepo = mock(TrainStationRepository.class);
+        com.example.railtracker.repository.StationRepository stRepo = mock(com.example.railtracker.repository.StationRepository.class);
+        ConcurrentMapCacheManager cacheManager = new ConcurrentMapCacheManager("train:live");
+
+        // Exact 22075 corridor (note: 22075 skips KMPT between KZJ and HSP!)
+        List<RouteStationDto> stops = List.of(
+                new RouteStationDto("KZJ", "Kazipet Jn", 1, LocalTime.of(23, 28), LocalTime.of(23, 30), 1, 1, 2, "STOPPING", true, 17.98, 79.51, 119.3, 60.0),
+                new RouteStationDto("HSP", "Hasanparti Road", 2, LocalTime.of(23, 39), LocalTime.of(23, 39), 1, 1, 0, "PASS_THROUGH", false, 18.06, 79.50, 131.4, 60.0),
+                new RouteStationDto("OPL", "Uppal", 3, LocalTime.of(23, 47), LocalTime.of(23, 47), 1, 1, 0, "PASS_THROUGH", false, 18.17, 79.48, 143.3, 60.0),
+                new RouteStationDto("JMKT", "Jamikunta", 4, LocalTime.of(23, 56), LocalTime.of(23, 56), 1, 1, 0, "PASS_THROUGH", false, 18.28, 79.47, 155.3, 60.0),
+                new RouteStationDto("PDPL", "Peddapalli", 5, LocalTime.of(0, 24), LocalTime.of(0, 25), 2, 2, 1, "STOPPING", true, 18.61, 79.38, 194.8, 60.0),
+                new RouteStationDto("RDM", "Ramagundam", 6, LocalTime.of(0, 42), LocalTime.of(0, 44), 2, 2, 2, "STOPPING", true, 18.76, 79.45, 212.0, 60.0)
+        );
+        when(trainService.getTrainRoute("22075")).thenReturn(new TrainRouteDto(
+                "22075", "Charlapalli - Gorakhpur Amrit Bharat Express", "Amrit Bharat", "CHZ", "GKP", 1810, 1900, "DAILY", null, stops
+        ));
+
+        // 22075 currently at OPL at 02:30 AM (index 2)
+        cacheManager.getCache("train:live").put("22075_current", new TrainLiveStatusDto(
+                "22075", "Charlapalli - Gorakhpur Amrit Bharat Express", "RUNNING", "OPL", "Uppal", "JMKT", "Jamikunta", 163,
+                18.17, 79.48, 70.0, 0.0, 143.3, "Departed Uppal", LocalDateTime.now(),
+                List.of(
+                        new TrainLiveStatusDto.StationStatusDto("KZJ", "Kazipet Jn", 1, "23:28", "23:30", "01:40", "01:42", 132, "DEPARTED", true, "1"),
+                        new TrainLiveStatusDto.StationStatusDto("OPL", "Uppal", 3, "23:47", "23:47", "02:21", "02:21", 154, "AT_STATION", true, null),
+                        new TrainLiveStatusDto.StationStatusDto("JMKT", "Jamikunta", 4, "23:56", "23:56", null, null, 155, "UPCOMING", false, null, "02:31", "02:31", true)
+                )
+        ));
+
+        Station sKzj = mkStation("KZJ", "Kazipet Jn", "NSG2");
+        Station sHsp = mkStation("HSP", "Hasanparti Road", "NSG5");
+        Station sOpl = mkStation("OPL", "Uppal", "NSG5");
+        Station sJmkt = mkStation("JMKT", "Jamikunta", "NSG5");
+        Station sPdpl = mkStation("PDPL", "Peddapalli", "NSG3");
+        Station sRdm = mkStation("RDM", "Ramagundam", "NSG3");
+
+        Train t12721 = mkTrain("12721", "Dakshin SF Express", "Superfast", "DAILY");
+        Train t12720 = mkTrain("12720", "Raipur SF Express", "Superfast", "DAILY");
+        List<TrainStation> dbRows = new java.util.ArrayList<>();
+        dbRows.add(mkTs(t12721, sKzj, 1, LocalTime.of(2, 6), LocalTime.of(2, 13)));
+        dbRows.add(mkTs(t12721, sHsp, 2, LocalTime.of(2, 27), LocalTime.of(2, 27)));
+        dbRows.add(mkTs(t12720, sPdpl, 1, LocalTime.of(2, 20), LocalTime.of(2, 22)));
+        dbRows.add(mkTs(t12720, sRdm, 2, LocalTime.of(2, 38), LocalTime.of(2, 40)));
+        // Add 8 extra scheduled corridor trains (total > 10 uncached active candidates!) to verify <= 6 probe cap
+        for (int i = 0; i < 8; i++) {
+            Train extra = mkTrain(String.valueOf(12800 + i), "Extra Exp " + i, "Express", "DAILY");
+            Station s1 = (i % 2 == 0) ? sOpl : sPdpl;
+            Station s2 = (i % 2 == 0) ? sJmkt : sRdm;
+            dbRows.add(mkTs(extra, s1, 1, LocalTime.of(2, 35 + i), LocalTime.of(2, 37 + i)));
+            dbRows.add(mkTs(extra, s2, 2, LocalTime.of(2, 50 + i), LocalTime.of(2, 52 + i)));
+        }
+        when(tsRepo.findByStationCodesWithDetails(anyCollection())).thenReturn(dbRows);
+        when(stRepo.findByStationCodeIn(anyCollection())).thenReturn(List.of());
+
+        // KZJ board (behind): 12721 left 20m ago + future UPCOMING rows 12737/12763 that must be DROPPED
+        when(stationService.getStationLiveBoard(eq("KZJ"), eq(2), eq("ALL"))).thenReturn(List.of(
+                new StationBoardTrainDto("12721", "Dakshin SF Express", "Superfast", "DAILY", "HYB", "NZM",
+                        LocalTime.of(2, 6), LocalTime.of(2, 10), LocalTime.of(2, 6), LocalTime.of(2, 10), 53, "STOPPING", true, "DEPARTED", 1, 1, "1", "LHB"),
+                new StationBoardTrainDto("12737", "Gowthami SF Express", "Superfast", "DAILY", "CCT", "LPI",
+                        LocalTime.of(2, 20), LocalTime.of(2, 22), null, null, 46, "STOPPING", true, "UPCOMING", 1, 1, "2", "LHB"),
+                new StationBoardTrainDto("12763", "Padmavathi SF Express", "Superfast", "DAILY", "TPTY", "SC",
+                        LocalTime.of(2, 55), LocalTime.of(2, 57), null, null, 50, "STOPPING", true, "UPCOMING", 1, 1, "3", "LHB")
+        ));
+        // PDPL board (ahead): 12720 Raipur SF departed 8m ago -> appears ahead!
+        when(stationService.getStationLiveBoard(eq("PDPL"), eq(2), eq("ALL"))).thenReturn(List.of(
+                new StationBoardTrainDto("12720", "Raipur SF Express", "Superfast", "DAILY", "HYB", "R",
+                        LocalTime.of(2, 20), LocalTime.of(2, 22), LocalTime.of(2, 20), LocalTime.of(2, 22), 10, "STOPPING", true, "DEPARTED", 1, 1, "1", "LHB")
+        ));
+
+        // Live probe for 12721 returns intermediate non-stopping station KMPT (absent from 22075's route!)
+        when(trainService.getTrainLiveStatus("12721")).thenReturn(new TrainLiveStatusDto(
+                "12721", "Dakshin SF Express", "RUNNING", "KMPT", "Komati Palli", "HSP", "Hasanparti Road", 53,
+                18.01, 79.50, 57.2, 0.0, 148.0, "Passed Komati Palli", LocalDateTime.now(),
+                List.of(
+                        new TrainLiveStatusDto.StationStatusDto("KZJ", "Kazipet Jn", 1, "01:13", "01:20", "02:06", "02:13", 53, "DEPARTED", true, "1"),
+                        new TrainLiveStatusDto.StationStatusDto("KMPT", "Komati Palli", 2, "01:27", "01:27", "02:20", "02:20", 53, "DEPARTED", false, null),
+                        new TrainLiveStatusDto.StationStatusDto("HSP", "Hasanparti Road", 3, "01:34", "01:34", null, null, 53, "UPCOMING", false, null, "02:27", "02:27", true)
+                )
+        ));
+
+        TrainCorridorService svc = new TrainCorridorService(trainService, stationService, tsRepo, cacheManager, null, stRepo);
+        TrainCorridorDto dto = svc.getTrainCorridor("22075", "OPL", 5, null, LocalDate.of(2026, 12, 26), LocalTime.of(2, 30));
+
+        // 1) Dual-side hubs selected: KZJ behind + PDPL ahead
+        assertEquals("KZJ", dto.focalHubCode());
+        assertEquals("Kazipet Jn + Peddapalli", dto.focalHubName());
+        verify(stationService, times(1)).getStationLiveBoard(eq("KZJ"), eq(2), eq("ALL"));
+        verify(stationService, times(1)).getStationLiveBoard(eq("PDPL"), eq(2), eq("ALL"));
+
+        // 2) Live probe cap strictly enforced (<= 8 calls even with 10+ candidates)
+        verify(trainService, atMost(8)).getTrainLiveStatus(anyString());
+
+        // 3) 12721 placed cleanly between KZJ(0) and HSP(1) via KMPT — NOT dumped at KZJ or PINDLAI!
+        CorridorTrainDto dakshin = dto.trains().stream().filter(t -> t.trainNumber().equals("12721")).findFirst().orElseThrow();
+        assertEquals("LIVE_CACHE", dakshin.dataSource());
+        assertEquals(0.5, dakshin.corridorPos(), 0.01);
+        assertEquals("KOMATI PALLI (KAZIPET JN – HASANPARTI ROAD)", dakshin.locationLabel());
+        assertEquals("BEHIND", dakshin.relation());
+
+        // 4) Ahead train 12720 from PDPL board appears ahead!
+        CorridorTrainDto raipur = dto.trains().stream().filter(t -> t.trainNumber().equals("12720")).findFirst().orElseThrow();
+        assertEquals("AHEAD", raipur.relation());
+        assertEquals("HUB_LIVE", raipur.dataSource());
+
+        // 5) Future UPCOMING arrivals on KZJ board (12737, 12763) are DROPPED
+        assertTrue(dto.trains().stream().noneMatch(t -> t.trainNumber().equals("12737")));
+        assertTrue(dto.trains().stream().noneMatch(t -> t.trainNumber().equals("12763")));
+
+        // 6) actualArrival + halt fallback when actualDeparture & expectedDeparture are missing
+        cacheManager.getCache("train:live").put("22075_current", new TrainLiveStatusDto(
+                "22075", "Charlapalli - Gorakhpur Amrit Bharat Express", "RUNNING", "KZJ", "Kazipet Jn", "HSP", "Hasanparti Road", 132,
+                17.98, 79.51, 0.0, 0.0, 119.3, "Departed from Kazipet Jn", LocalDateTime.now(),
+                List.of(
+                        new TrainLiveStatusDto.StationStatusDto("KZJ", "Kazipet Jn", 1, "23:28", "23:30", "01:40", null, 132, "DEPARTED", true, "1"),
+                        new TrainLiveStatusDto.StationStatusDto("HSP", "Hasanparti Road", 2, "23:39", "23:39", null, null, 136, "UPCOMING", false, null, "01:55", "01:55", true)
+                )
+        ));
+        TrainCorridorDto dtoDep = svc.getTrainCorridor("22075", "KZJ", 5, null, LocalDate.of(2026, 12, 26), LocalTime.of(1, 48));
+        CorridorTrainDto ownDep = dtoDep.trains().stream().filter(t -> t.trainNumber().equals("22075")).findFirst().orElseThrow();
+        // Departed derived = 01:40 + 2m halt = 01:42, due HSP 01:55 (span 13m), elapsed 6m => ~0.46 (NOT clamped 0.90!)
+        assertEquals(6.0 / 13.0, ownDep.corridorPos(), 0.06);
+    }
+
+    @Test
+    void usesImmediateAdjacentStationsInOpenSectionReservesCrossingAndCrossedProbesAndReusesLiveStationCache() {
+        TrainService trainService = mock(TrainService.class);
+        StationService stationService = mock(StationService.class);
+        TrainStationRepository tsRepo = mock(TrainStationRepository.class);
+        com.example.railtracker.repository.StationRepository stRepo = mock(com.example.railtracker.repository.StationRepository.class);
+        ConcurrentMapCacheManager cacheManager = new ConcurrentMapCacheManager("train:live", "live-station");
+
+        // Open section: KZJ(0) and PDPL(8) are both 4 stops away from S3(4) -> MUST pick S2 + S4, NOT KZJ + PDPL!
+        List<RouteStationDto> stops = List.of(
+                new RouteStationDto("KZJ", "Kazipet Jn", 1, LocalTime.of(1, 15), LocalTime.of(1, 17), 1, 1, 2, "STOPPING", true, 17.98, 79.51, 0.0, 60.0),
+                new RouteStationDto("S0", "Station Zero", 2, LocalTime.of(1, 30), LocalTime.of(1, 31), 1, 1, 1, "PASS_THROUGH", false, 18.02, 79.505, 8.0, 60.0),
+                new RouteStationDto("S1", "Station One", 3, LocalTime.of(1, 45), LocalTime.of(1, 46), 1, 1, 1, "PASS_THROUGH", false, 18.06, 79.50, 16.0, 60.0),
+                new RouteStationDto("S2", "Station Two", 4, LocalTime.of(2, 0), LocalTime.of(2, 1), 1, 1, 1, "PASS_THROUGH", false, 18.14, 79.49, 24.0, 60.0),
+                new RouteStationDto("S3", "Station Three", 5, LocalTime.of(2, 15), LocalTime.of(2, 16), 1, 1, 1, "STOPPING", true, 18.22, 79.48, 36.0, 60.0),
+                new RouteStationDto("S4", "Station Four", 6, LocalTime.of(2, 30), LocalTime.of(2, 31), 1, 1, 1, "PASS_THROUGH", false, 18.30, 79.47, 48.0, 60.0),
+                new RouteStationDto("S5", "Station Five", 7, LocalTime.of(2, 45), LocalTime.of(2, 46), 1, 1, 1, "PASS_THROUGH", false, 18.38, 79.46, 60.0, 60.0),
+                new RouteStationDto("S6", "Station Six", 8, LocalTime.of(2, 55), LocalTime.of(2, 56), 1, 1, 1, "PASS_THROUGH", false, 18.48, 79.42, 66.0, 60.0),
+                new RouteStationDto("PDPL", "Peddapalli", 9, LocalTime.of(3, 5), LocalTime.of(3, 7), 1, 1, 2, "STOPPING", true, 18.61, 79.38, 72.0, 60.0)
+        );
+        when(trainService.getTrainRoute("22075")).thenReturn(new TrainRouteDto(
+                "22075", "Amrit Bharat Express", "Amrit Bharat", "CHZ", "GKP", 1810, 1900, "DAILY", null, stops
+        ));
+        cacheManager.getCache("train:live").put("22075_current", new TrainLiveStatusDto(
+                "22075", "Amrit Bharat Express", "RUNNING", "S3", "Station Three", "S4", "Station Four", 0,
+                18.22, 79.48, 60.0, 0.0, 36.0, "At Station Three", LocalDateTime.now(),
+                List.of(new TrainLiveStatusDto.StationStatusDto("S3", "Station Three", 4, "02:15", "02:16", "02:15", null, 0, "AT_STATION", true, "1"))
+        ));
+
+        Station sKzj = mkStation("KZJ", "Kazipet Jn", "NSG2");
+        Station sS2 = mkStation("S2", "Station Two", "NSG6");
+        Station sS3 = mkStation("S3", "Station Three", "NSG6");
+        Station sS4 = mkStation("S4", "Station Four", "NSG6");
+        Station sPdpl = mkStation("PDPL", "Peddapalli", "NSG3");
+
+        List<TrainStation> dbRows = new java.util.ArrayList<>();
+        // 3 closer same-direction trains ahead (+2m, +4m, +6m)
+        for (int i = 0; i < 3; i++) {
+            Train t = mkTrain("1290" + i, "Same Ahead " + i, "Express", "DAILY");
+            dbRows.add(mkTs(t, sS4, 1, LocalTime.of(2, 17 + i * 2), LocalTime.of(2, 18 + i * 2)));
+            dbRows.add(mkTs(t, sS5Stub(stops.get(6)), 2, LocalTime.of(2, 30 + i * 2), LocalTime.of(2, 31 + i * 2)));
+        }
+        // 3 closer same-direction trains behind (-2m, -4m, -6m)
+        for (int i = 0; i < 3; i++) {
+            Train t = mkTrain("1291" + i, "Same Behind " + i, "Express", "DAILY");
+            dbRows.add(mkTs(t, sS2, 1, LocalTime.of(2, 9 + i * 2), LocalTime.of(2, 10 + i * 2)));
+            dbRows.add(mkTs(t, sS3, 2, LocalTime.of(2, 13 - i, 0), LocalTime.of(2, 14 - i, 0)));
+        }
+        // Opposite-direction CROSSING train ahead (+30m) — farther than the 3 same-dir trains!
+        Train tCrossAhead = mkTrain("12722", "Dakshin Down Crossing", "Superfast", "DAILY");
+        dbRows.add(mkTs(tCrossAhead, sS5Stub(stops.get(6)), 1, LocalTime.of(2, 40), LocalTime.of(2, 42)));
+        dbRows.add(mkTs(tCrossAhead, sS4, 2, LocalTime.of(2, 45), LocalTime.of(2, 46)));
+        // Opposite-direction CROSSED train behind (-75m, inside widened 90m lookback!)
+        Train tCrossBehind = mkTrain("12724", "Telangana Down Crossed", "Superfast", "DAILY");
+        dbRows.add(mkTs(tCrossBehind, sS2, 1, LocalTime.of(1, 0), LocalTime.of(1, 2)));
+        dbRows.add(mkTs(tCrossBehind, sKzj, 2, LocalTime.of(1, 25), LocalTime.of(1, 27)));
+        // Keep PDPL & KZJ in category map
+        dbRows.add(mkTs(mkTrain("19999", "Far Anchor", "Express", "DAILY"), sPdpl, 1, LocalTime.of(10, 0), LocalTime.of(10, 2)));
+
+        when(tsRepo.findByStationCodesWithDetails(anyCollection())).thenReturn(dbRows);
+        when(stRepo.findByStationCodeIn(anyCollection())).thenReturn(List.of());
+
+        // Put warm enhanced LiveStationBoardResponse inside "live-station" cache for S2:2 (0 extra API calls!)
+        // Rescues deeply delayed 17405 Krishna Express standing AT S2 right now!
+        cacheManager.getCache("live-station").put("S2:2", new LiveStationBoardResponse(
+                new LiveStationBoardResponse.StationInfo("S2", "Station Two", "City", 18.14, 79.49),
+                new LiveStationBoardResponse.WindowInfo("02:15", "04:15", 2),
+                List.of(new LiveStationBoardResponse.LiveStationBoardTrain(
+                        "17405", "Krishna Express", "Mail/Express",
+                        new LiveStationBoardResponse.StationCodeName("TPTY", "Tirupati"),
+                        new LiveStationBoardResponse.StationCodeName("ADB", "Adilabad"),
+                        StationPassType.STOPPING, "21:30", "21:32", "02:15", "02:17",
+                        285, "1", StationTrainLiveStatus.AT_STATION, "DAILY", "02:15", null, "2026-12-25", "LHB"
+                ))
+        ));
+        when(stationService.getStationLiveBoard(eq("S4"), eq(2), eq("ALL"))).thenReturn(List.of());
+
+        TrainCorridorService svc = new TrainCorridorService(trainService, stationService, tsRepo, cacheManager, null, stRepo);
+        TrainCorridorDto dto = svc.getTrainCorridor("22075", "S3", 5, null, LocalDate.of(2026, 12, 26), LocalTime.of(2, 15));
+
+        // 1) Open section picks immediate adjacent S2 + S4 (NOT far-away KZJ + PDPL!)
+        assertEquals("S2", dto.focalHubCode());
+        assertEquals("Station Two + Station Four", dto.focalHubName());
+
+        // 2) Warm "live-station" cache reused for S2 (0 raw board API call!) and rescued 17405 appears!
+        verify(stationService, never()).getStationLiveBoard(eq("S2"), anyInt(), anyString());
+        verify(stationService, times(1)).getStationLiveBoard(eq("S4"), eq(2), eq("ALL"));
+        assertTrue(dto.trains().stream().anyMatch(t -> t.trainNumber().equals("17405") && "HUB_LIVE".equals(t.dataSource())));
+
+        // 3) Both CROSSING (12722) and CROSSED (12724 at -75m) are GUARANTEED a live-probe slot (cap still <= 8!)
+        verify(trainService, atMost(8)).getTrainLiveStatus(anyString());
+        verify(trainService, times(1)).getTrainLiveStatus("12722");
+        verify(trainService, times(1)).getTrainLiveStatus("12724");
+    }
+
+    private static Station sS5Stub(RouteStationDto s) {
+        return mkStation(s.stationCode(), s.stationName(), "NSG6");
     }
 }
