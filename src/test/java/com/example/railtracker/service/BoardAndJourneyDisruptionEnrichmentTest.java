@@ -422,4 +422,96 @@ class BoardAndJourneyDisruptionEnrichmentTest {
         assertEquals("2", row.platform());
         verify(trainService, times(1)).getTrainLiveStatus("22151", originDate);
     }
+
+    @Test
+    void recomputesStalePassThroughExpArrWhenLiveDelayUpdatesAndDropsOutOfWindowDeferredFallback() {
+        java.time.ZonedDateTime nowIst = java.time.ZonedDateTime.now(IST).withSecond(0).withNano(0);
+        // Reproduce exact 12626 Kerala Exp bug:
+        // - Non-stopping MCI scheduled at now - 3h10m (e.g. 16:50 at 20:00)
+        // - Raw board already had stale origin reschedule expArr (now + 1h40m, delay = 290m)
+        // - Live cache has REAL delay = 437m (7h17m) with BLANK expectedArrival on non-stopping MCI!
+        java.time.ZonedDateTime origPassage = nowIst.minusMinutes(190);
+        String origTimeStr = origPassage.format(java.time.format.DateTimeFormatter.ofPattern("HH:mm"));
+        String staleOriginExpIso = origPassage.plusMinutes(290).format(java.time.format.DateTimeFormatter.ISO_OFFSET_DATE_TIME);
+        String expectedRecomputedHm = origPassage.plusMinutes(437).format(java.time.format.DateTimeFormatter.ofPattern("HH:mm"));
+        String originDate = origPassage.toLocalDate().minusDays(1).toString();
+
+        RailwayDataProvider provider = Mockito.mock(RailwayDataProvider.class);
+        when(provider.getLiveStationBoardDetails("MCI", 6)).thenReturn(new LiveStationBoardResponse(
+                new LiveStationBoardResponse.StationInfo("MCI", "Mancherial", "Mancherial", 18.87, 79.44),
+                new LiveStationBoardResponse.WindowInfo("20:00", "02:00", 6),
+                List.of(new LiveStationBoardResponse.LiveStationBoardTrain(
+                        "12626", "Kerala Express", "Superfast",
+                        new LiveStationBoardResponse.StationCodeName("NDLS", "New Delhi"),
+                        new LiveStationBoardResponse.StationCodeName("TVC", "Thiruvananthapuram"),
+                        StationPassType.PASS_THROUGH, origTimeStr, origTimeStr, staleOriginExpIso, staleOriginExpIso,
+                        290, null, StationTrainLiveStatus.UPCOMING, "Daily", null, null, originDate, "LHB"
+                ))
+        ));
+        when(provider.getStationBoard("MCI", true)).thenReturn(List.of());
+
+        org.springframework.cache.concurrent.ConcurrentMapCacheManager cm =
+                new org.springframework.cache.concurrent.ConcurrentMapCacheManager("train:live", "live-station");
+        cm.getCache("train:live").put("12626_" + originDate, new TrainLiveStatusDto(
+                "12626", "Kerala Express", "RUNNING", "SLOR", "Seloo Road", "SEGM", "Sevagram", 437,
+                20.8, 78.6, 0.0, 0.0, 1100.0, "12 km to Sevagram", java.time.LocalDateTime.now(),
+                List.of(new TrainLiveStatusDto.StationStatusDto(
+                        "MCI", "Mancherial", 30, origTimeStr, origTimeStr, null, null, null,
+                        "UPCOMING", false, null, null, null, true
+                )),
+                false, false, true, "Rescheduled by 04:50 hrs. late", List.of(), originDate
+        ));
+
+        StationRepository stationRepo = Mockito.mock(StationRepository.class);
+        TrainStationRepository tsRepo = Mockito.mock(TrainStationRepository.class);
+        TrainRepository trainRepo = Mockito.mock(TrainRepository.class);
+        when(trainRepo.findByTrainNumberIn(anyCollection())).thenReturn(List.of());
+
+        StationServiceImpl service = new StationServiceImpl(stationRepo, provider, tsRepo, trainRepo, null);
+        ReflectionTestUtils.setField(service, "cacheManager", cm);
+        LiveStationBoardResponse res = service.getLiveStationBoardDetails("MCI", 6);
+        var kerala = res.trains().stream().filter(t -> "12626".equals(t.trainNumber())).findFirst().orElseThrow();
+        assertEquals(437, kerala.delayMinutes());
+        assertTrue(kerala.expectedArrival().contains("T" + expectedRecomputedHm),
+                "expectedArrival must be recomputed to " + expectedRecomputedHm + " from 437m delay, got: " + kerala.expectedArrival());
+
+        // Also test Pass 2A does NOT re-insert stale 9:40 PM origin fallback when live confirms arrival > windowEnd (4h)
+        java.time.ZonedDateTime fourHrPassage = nowIst.minusMinutes(190);
+        String fourHrOrigStr = fourHrPassage.format(java.time.format.DateTimeFormatter.ofPattern("HH:mm"));
+        TrainDisruptionService disSvc = Mockito.mock(TrainDisruptionService.class);
+        when(disSvc.getExceptions("ALL", null, false)).thenReturn(List.of(
+                new TrainExceptionDTO("12626", "Kerala Express", "Superfast", originDate,
+                        "NDLS", "New Delhi", "TVC", "TVC",
+                        "RESCHEDULED", "RESCHEDULED", "Rescheduled by 04:50 hrs. late", List.of(), null)
+        ));
+        TrainService trainService = Mockito.mock(TrainService.class);
+        when(trainService.getTrainLiveStatus("12626", originDate)).thenReturn(new TrainLiveStatusDto(
+                "12626", "Kerala Express", "RUNNING", "SLOR", "Seloo Road", "SEGM", "Sevagram", 437,
+                20.8, 78.6, 0.0, 0.0, 1100.0, "12 km to Sevagram", java.time.LocalDateTime.now(),
+                List.of(new TrainLiveStatusDto.StationStatusDto(
+                        "MCI", "Mancherial", 30, fourHrOrigStr, fourHrOrigStr, null, null, 437,
+                        "UPCOMING", false, null, null, null, true
+                )),
+                false, false, true, "Rescheduled by 04:50 hrs. late", List.of(), originDate
+        ));
+        when(provider.getLiveStationBoardDetails("MCI", 4)).thenReturn(new LiveStationBoardResponse(
+                new LiveStationBoardResponse.StationInfo("MCI", "Mancherial", "Mancherial", 18.87, 79.44),
+                new LiveStationBoardResponse.WindowInfo("20:00", "00:00", 4),
+                List.of()
+        ));
+        when(provider.getStationBoard("MCI", true)).thenReturn(List.of(
+                new StationBoardTrainDto("12626", "Kerala Express", "Superfast", "DAILY",
+                        "NDLS", "TVC", fourHrPassage.toLocalTime(), fourHrPassage.toLocalTime(), null, null, 0,
+                        "PASS_THROUGH", false, "SCHEDULED", 2, 2, null, "LHB")
+        ));
+        org.springframework.cache.concurrent.ConcurrentMapCacheManager cm2 =
+                new org.springframework.cache.concurrent.ConcurrentMapCacheManager("train:live", "live-station");
+        StationServiceImpl svc2 = new StationServiceImpl(stationRepo, provider, tsRepo, trainRepo, null);
+        ReflectionTestUtils.setField(svc2, "cacheManager", cm2);
+        ReflectionTestUtils.setField(svc2, "disruptionLookupHelper", new DisruptionLookupHelper(disSvc));
+        ReflectionTestUtils.setField(svc2, "trainService", trainService);
+        LiveStationBoardResponse res4h = svc2.getLiveStationBoardDetails("MCI", 4);
+        assertTrue(res4h.trains().stream().noneMatch(t -> "12626".equals(t.trainNumber())),
+                "Must NOT re-insert stale 9:40 PM origin fallback when live confirmed arrival (+437m) is outside the 4h window!");
+    }
 }

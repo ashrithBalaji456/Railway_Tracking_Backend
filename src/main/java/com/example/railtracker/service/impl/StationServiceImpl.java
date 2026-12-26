@@ -494,6 +494,20 @@ public class StationServiceImpl implements StationService {
             DateTimeFormatter timeFmt,
             Set<String> presentTrainKeys,
             List<LiveStationBoardResponse.LiveStationBoardTrain> candidateTrains) {
+        executePastCandidateProbes(probes, maxProbes, stationCode, refStart, refEnd, timeFmt,
+                presentTrainKeys, candidateTrains, null);
+    }
+
+    private void executePastCandidateProbes(
+            List<PendingLiveProbe> probes,
+            int maxProbes,
+            String stationCode,
+            ZonedDateTime refStart,
+            ZonedDateTime refEnd,
+            DateTimeFormatter timeFmt,
+            Set<String> presentTrainKeys,
+            List<LiveStationBoardResponse.LiveStationBoardTrain> candidateTrains,
+            Set<String> resolvedLiveProbeKeys) {
         if (probes == null || probes.isEmpty() || maxProbes <= 0 || trainService == null) {
             return;
         }
@@ -530,6 +544,10 @@ public class StationServiceImpl implements StationService {
             try {
                 probedLive = futures.get(i).get(8, TimeUnit.SECONDS);
                 if (probedLive != null) {
+                    if (resolvedLiveProbeKeys != null) {
+                        resolvedLiveProbeKeys.add(probe.jKey());
+                        resolvedLiveProbeKeys.add(probe.compKey());
+                    }
                     logger.info("Priority past-candidate lookup for train {} ({}) at {}: succeeded",
                             normNum, probe.sbt().trainName(), stationCode);
                 }
@@ -1942,14 +1960,16 @@ public class StationServiceImpl implements StationService {
             }
 
             // Pass 2A: Probe actively RESCHEDULED past trains with dedicated slots (never starves normal trains)
+            Set<String> resolvedReschedLiveKeys = new HashSet<>();
             if (trainService != null && !rescheduledProbes.isEmpty()) {
                 executePastCandidateProbes(
                         rescheduledProbes, MAX_RESCHEDULED_LIVE_PROBES_PER_REFRESH, stationCode,
-                        refStart, refEnd, timeFmt, presentTrainKeys, candidateTrains
+                        refStart, refEnd, timeFmt, presentTrainKeys, candidateTrains, resolvedReschedLiveKeys
                 );
             }
 
-            // Re-insert origin-reschedule fallbacks ONLY for trains that Pass 2A did not resolve live
+            // Re-insert origin-reschedule fallbacks ONLY for trains where Pass 2A did NOT get a live response
+            // (never re-inserting stale 9:40 PM origin estimates when /live confirmed 12:07 AM outside window!)
             for (int fi = 0; fi < deferredFallbacks.size(); fi++) {
                 PendingLiveProbe fp = deferredFallbackProbes.get(fi);
                 LiveStationBoardResponse.LiveStationBoardTrain fb = deferredFallbacks.get(fi);
@@ -1957,7 +1977,8 @@ public class StationServiceImpl implements StationService {
                 String effJDate = fb.journeyDate() != null ? fb.journeyDate() : fp.journeyStartDate();
                 String fJKey = fbNorm + "_" + effJDate;
                 String fCompKey = fJKey + "_" + fp.schedTime().format(timeFmt);
-                if (!presentTrainKeys.contains(fCompKey) && !presentTrainKeys.contains(fJKey)) {
+                if (!presentTrainKeys.contains(fCompKey) && !presentTrainKeys.contains(fJKey)
+                        && !resolvedReschedLiveKeys.contains(fp.jKey()) && !resolvedReschedLiveKeys.contains(fp.compKey())) {
                     candidateTrains.add(fb);
                     presentTrainKeys.add(fCompKey);
                     presentTrainKeys.add(fJKey);
@@ -2217,8 +2238,14 @@ public class StationServiceImpl implements StationService {
 
                     LocalTime eArrTime = parseLocalTime(expArr);
 
-                    if (expArr == null || expArr.isBlank() || expArr.equalsIgnoreCase(t.scheduledArrival())
-                            || (sArrTime != null && sArrTime.equals(eArrTime))) {
+                    boolean delayUpdatedFromRaw = !java.util.Objects.equals(delay, t.delayMinutes()) && delay != null && delay != 0;
+
+                    boolean expArrStillStale = expArr == null || expArr.isBlank()
+                            || expArr.equalsIgnoreCase(t.scheduledArrival())
+                            || (sArrTime != null && sArrTime.equals(eArrTime))
+                            || (delayUpdatedFromRaw && java.util.Objects.equals(expArr, t.expectedArrival()));
+
+                    if (expArrStillStale) {
 
                         if (actArr != null && !actArr.isBlank()) {
 
@@ -2236,8 +2263,12 @@ public class StationServiceImpl implements StationService {
 
                     LocalTime eDepTime = parseLocalTime(expDep);
 
-                    if (expDep == null || expDep.isBlank() || expDep.equalsIgnoreCase(t.scheduledDeparture())
-                            || (sDepTime != null && sDepTime.equals(eDepTime))) {
+                    boolean expDepStillStale = expDep == null || expDep.isBlank()
+                            || expDep.equalsIgnoreCase(t.scheduledDeparture())
+                            || (sDepTime != null && sDepTime.equals(eDepTime))
+                            || (delayUpdatedFromRaw && java.util.Objects.equals(expDep, t.expectedDeparture()));
+
+                    if (expDepStillStale) {
 
                         if (actDep != null && !actDep.isBlank() && resolvedStatus == StationTrainLiveStatus.DEPARTED) {
 

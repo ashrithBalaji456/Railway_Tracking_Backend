@@ -3780,6 +3780,13 @@ Because RailRadar's public API has no pan-India bounding-box live stream, `Radar
   - Extended `peekLiveCache` to `d = 0..3`; added spare-slot Pass 2C (`MAX_SPARE_DELAYED_PROBES = 2`, `91m..12h` un-rescheduled stopping corridor trains when active slots remain) + bounded `30m` `clearedCorridorProbeCache` (`MAX_CLEARED_PROBE_ENTRIES = 1000`); and renamed `"last@"` → `"Past "`.
 - **Verified:** **31/31 passed** (`TrainCorridorServiceTest` `13/13`, `BoardAndJourneyDisruptionEnrichmentTest` `8/8`, `CorridorTrackServiceTest` `6/6`, `DisruptionLookupHelperTest` `4/4`).
 
+## 45. Stale Pass-Through ETA Recompute & Pass 2A `resolvedReschedLiveKeys` (`StationServiceImpl`, Dec 26, 2026)
+- **Root Cause (`12626 Kerala Express` on `MCI` `4h` Live Board):** Live `/live` reported `437m` (`7h 17m`) overall delay (`4:50 PM + 7h 17m = 12:07 AM` at `MCI`, outside the `4h` window) with blank `expectedArrival` on non-stopping `MCI`, while the board stayed stuck on the stale origin-reschedule estimate (`4:50 PM + 4h 50m = 9:40 PM`).
+- **Fixes:**
+  1. `executePastCandidateProbes(...)` adds an optional `Set<String> resolvedLiveProbeKeys` overload (8-arg overload delegates with `null`) recording `probe.jKey()` / `probe.compKey()` whenever `probedLive != null`. Pass 2A passes `resolvedReschedLiveKeys` and skips re-inserting `deferredFallbacks` for any train whose live probe already responded.
+  2. Live-board reconciliation checks `delayUpdatedFromRaw = !Objects.equals(delay, t.delayMinutes()) && delay != null && delay != 0`; when `expArr` / `expDep` still equals `t.expectedArrival()` / `t.expectedDeparture()` after `delay` updated, it recomputes via `formatDelayedIso(...)` instead of leaving the stale origin-reschedule time in place.
+- **Verified:** `recomputesStalePassThroughExpArrWhenLiveDelayUpdatesAndDropsOutOfWindowDeferredFallback` added; **26/26 passed** (`BoardAndJourneyDisruptionEnrichmentTest` `9/9`, `DisruptionLookupHelperTest` `4/4`, `TrainCorridorServiceTest` `13/13`).
+
 
 
 
