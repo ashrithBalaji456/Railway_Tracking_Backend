@@ -123,6 +123,14 @@ public class StationServiceImpl implements StationService {
 
     private final ConcurrentHashMap<String, Long> missingStationLookupCooldownMs = new ConcurrentHashMap<>();
 
+    private record CachedRakeType(String value, long expiresAtMs) {}
+
+    private final ConcurrentHashMap<String, CachedRakeType> rakeTypeCache = new ConcurrentHashMap<>();
+
+    private static final long RAKE_TYPE_CACHE_TTL_MS = 6L * 60 * 60 * 1000L;
+
+    private static final int MAX_RAKE_TYPE_CACHE_ENTRIES = 16_000;
+
     private static final long MISSING_STATION_COOLDOWN_MS = 24L * 60 * 60 * 1000L;
 
     private static final long DEPARTED_RETENTION_MINUTES = 20L;
@@ -3847,20 +3855,47 @@ public class StationServiceImpl implements StationService {
         try {
             Map<String, String> rakeByNum = new HashMap<>();
             if (trainRepository != null) {
-                Set<String> nums = new HashSet<>();
+                long nowMs = System.currentTimeMillis();
+                Set<String> missingNums = new HashSet<>();
                 for (StationBoardTrainDto t : list) {
-                    if (t.trainNumber() != null && !t.trainNumber().isBlank()) {
-                        nums.add(t.trainNumber().trim());
+                    if (t.trainNumber() == null || t.trainNumber().isBlank()) continue;
+                    String num = t.trainNumber().trim();
+                    CachedRakeType cached = rakeTypeCache.get(num);
+                    if (cached != null && nowMs < cached.expiresAtMs()) {
+                        if (!cached.value().isEmpty()) {
+                            rakeByNum.put(num, cached.value());
+                        }
+                    } else {
+                        missingNums.add(num);
                     }
                 }
-                if (!nums.isEmpty()) {
-                    List<com.example.railtracker.entity.Train> dbTrains = trainRepository.findByTrainNumberIn(nums);
+                if (!missingNums.isEmpty()) {
+                    if (rakeTypeCache.size() > MAX_RAKE_TYPE_CACHE_ENTRIES) {
+                        rakeTypeCache.entrySet().removeIf(e -> nowMs >= e.getValue().expiresAtMs());
+                        if (rakeTypeCache.size() > MAX_RAKE_TYPE_CACHE_ENTRIES) {
+                            rakeTypeCache.clear();
+                        }
+                    }
+                    long expiresAt = nowMs + RAKE_TYPE_CACHE_TTL_MS;
+                    List<com.example.railtracker.entity.Train> dbTrains = trainRepository.findByTrainNumberIn(missingNums);
+                    Set<String> foundNums = new HashSet<>();
                     if (dbTrains != null) {
                         for (com.example.railtracker.entity.Train dbTrain : dbTrains) {
+                            if (dbTrain == null || dbTrain.getTrainNumber() == null) continue;
+                            String num = dbTrain.getTrainNumber().trim();
+                            foundNums.add(num);
                             String rake = TrainCategoryHelper.resolveSavedRakeType(dbTrain);
-                            if (rake != null && dbTrain.getTrainNumber() != null) {
-                                rakeByNum.put(dbTrain.getTrainNumber().trim(), rake);
+                            if (rake != null && !rake.isBlank()) {
+                                rakeByNum.put(num, rake);
+                                rakeTypeCache.put(num, new CachedRakeType(rake, expiresAt));
+                            } else {
+                                rakeTypeCache.put(num, new CachedRakeType("", expiresAt));
                             }
+                        }
+                    }
+                    for (String num : missingNums) {
+                        if (!foundNums.contains(num)) {
+                            rakeTypeCache.put(num, new CachedRakeType("", expiresAt));
                         }
                     }
                 }

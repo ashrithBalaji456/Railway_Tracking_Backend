@@ -37,6 +37,24 @@ public class TrainDisruptionServiceImpl implements TrainDisruptionService {
     private static final ZoneId IST_ZONE = ZoneId.of("Asia/Kolkata");
     private static final long DB_FRESHNESS_HOURS = 2L;
     private static final long CARRIED_FORWARD_MAX_AGE_HOURS = 36L;
+    private static final long EXCEPTIONS_FAST_CACHE_TTL_MS = 3 * 60 * 1000L;
+    private static final long DATES_FAST_CACHE_TTL_MS = 15 * 60 * 1000L;
+    private static final int MAX_EXCEPTIONS_CACHE_KEYS = 16;
+
+    private record CachedExceptionsList(List<TrainExceptionDTO> items, long loadedAtMs) {
+        boolean isFresh(long ttlMs) {
+            return (System.currentTimeMillis() - loadedAtMs) < ttlMs;
+        }
+    }
+
+    private record CachedDatesList(List<String> dates, long loadedAtMs) {
+        boolean isFresh() {
+            return (System.currentTimeMillis() - loadedAtMs) < DATES_FAST_CACHE_TTL_MS;
+        }
+    }
+
+    private final Map<String, CachedExceptionsList> exceptionsFastCache = new java.util.concurrent.ConcurrentHashMap<>();
+    private volatile CachedDatesList datesFastCache;
     private volatile long lastMutationMs = 0L;
     private static final Pattern DIVERSION_SPAN_PATTERN = Pattern.compile(
             "(?:between|from)\\s*:?\\s*([^(|;]+?(?:\\([A-Z0-9]{1,6}\\))?)\\s+(?:to|-|and)\\s+([^(|;]+?(?:\\([A-Z0-9]{1,6}\\))?)(?:\\s+via|\\s*$|\\.|,|\\]|\\|)",
@@ -128,11 +146,20 @@ public class TrainDisruptionServiceImpl implements TrainDisruptionService {
         String targetDate = normalizeDateOrDefault(date, todayIst);
         logger.debug("Retrieving train exceptions type={} targetDate={} activeToday={} forceRefresh={}", type, targetDate, isActiveTodayMode, forceRefresh);
 
+        String fastKey = isActiveTodayMode ? ("ACTIVE::" + todayIst) : targetDate;
+        if (!forceRefresh) {
+            CachedExceptionsList hit = exceptionsFastCache.get(fastKey);
+            if (hit != null && hit.isFresh(EXCEPTIONS_FAST_CACHE_TTL_MS)) {
+                return filterByType(hit.items(), type);
+            }
+        }
+
         // 1. "Today (All Active Now)" (no specific date filter) -> return ALL trains from today's latest sync batch
         //    including multi-day trains that started yesterday or 2 days ago and are still running/disrupted today.
         if (!forceRefresh && isActiveTodayMode && recordRepository != null) {
             List<TrainExceptionDTO> latestBatch = loadFreshLatestSyncBatch();
             if (!latestBatch.isEmpty()) {
+                putFastExceptionsCache(fastKey, latestBatch);
                 return filterByType(latestBatch, type);
             }
         }
@@ -140,6 +167,7 @@ public class TrainDisruptionServiceImpl implements TrainDisruptionService {
         // 2. Specific historical / past date -> read directly from PostgreSQL (0 RailRadar API calls)
         if (!forceRefresh && !isActiveTodayMode && !targetDate.equals(todayIst) && recordRepository != null) {
             List<TrainExceptionDTO> storedPast = loadFromDbByDate(targetDate);
+            putFastExceptionsCache(fastKey, storedPast);
             return filterByType(storedPast, type);
         }
 
@@ -147,6 +175,7 @@ public class TrainDisruptionServiceImpl implements TrainDisruptionService {
         if (!forceRefresh && !isActiveTodayMode && recordRepository != null && isDbSnapshotFresh(targetDate)) {
             List<TrainExceptionDTO> freshDbList = loadFromDbByDate(targetDate);
             if (!freshDbList.isEmpty()) {
+                putFastExceptionsCache(fastKey, freshDbList);
                 return filterByType(freshDbList, type);
             }
         }
@@ -302,11 +331,28 @@ public class TrainDisruptionServiceImpl implements TrainDisruptionService {
         evictDisruptionCaches();
 
         List<TrainExceptionDTO> merged = mergeWithPersistedActiveDates(enrichedList, todayIst);
+        putFastExceptionsCache("ACTIVE::" + todayIst, merged);
         return filterByType(merged, type);
+    }
+
+    private void putFastExceptionsCache(String key, List<TrainExceptionDTO> items) {
+        if (key == null || items == null) return;
+        if (exceptionsFastCache.size() >= MAX_EXCEPTIONS_CACHE_KEYS) {
+            exceptionsFastCache.entrySet().removeIf(e -> !e.getValue().isFresh(EXCEPTIONS_FAST_CACHE_TTL_MS));
+            if (exceptionsFastCache.size() >= MAX_EXCEPTIONS_CACHE_KEYS) {
+                exceptionsFastCache.entrySet().stream()
+                        .min(Comparator.comparingLong(e -> e.getValue().loadedAtMs()))
+                        .map(Map.Entry::getKey)
+                        .ifPresent(exceptionsFastCache::remove);
+            }
+        }
+        exceptionsFastCache.put(key, new CachedExceptionsList(items, System.currentTimeMillis()));
     }
 
     private void evictDisruptionCaches() {
         this.lastMutationMs = System.currentTimeMillis();
+        this.exceptionsFastCache.clear();
+        this.datesFastCache = null;
         if (cacheManager == null) {
             return;
         }
@@ -397,9 +443,14 @@ public class TrainDisruptionServiceImpl implements TrainDisruptionService {
         if (recordRepository == null) {
             return List.of(LocalDate.now(IST_ZONE).toString());
         }
+        CachedDatesList cached = this.datesFastCache;
+        if (cached != null && cached.isFresh()) {
+            return cached.dates();
+        }
         try {
             List<String> dates = recordRepository.findDistinctEffectiveDatesDesc();
             if (dates != null && !dates.isEmpty()) {
+                this.datesFastCache = new CachedDatesList(dates, System.currentTimeMillis());
                 return dates;
             }
         } catch (Exception e) {

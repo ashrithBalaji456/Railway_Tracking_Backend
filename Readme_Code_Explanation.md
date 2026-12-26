@@ -3759,6 +3759,14 @@ Because RailRadar's public API has no pan-India bounding-box live stream, `Radar
 - **Safe Reinstatement Self-Healing (`clearStaleCancellationIfReinstated`, `getLastMutationMs`, `hasConfirmedLiveMovement`):** Deletes a stale full-`CANCELLED` row and bumps `lastMutationMs` (invalidating `DisruptionLookupHelper.activeTodayMemo` without circular bean deps) **only** when authoritative `/live` telemetry confirms active movement (`RUNNING`/`AT_STATION`/`ARRIVED`/`DEPARTED`/`COMPLETED` or non-predicted active stop with `isCancelled == false`) — never un-cancelling on `"not-started"`.
 - **Verified:** **19/19 passed** (`BoardAndJourneyDisruptionEnrichmentTest` `7/7`, `DisruptionLookupHelperTest` `4/4`, `TrainDisruptionServiceDbPersistenceTest` `8/8`, incl. `testCarriesForwardOmittedActiveDateDisruptionsLatestBatchWinsAndClearsStaleCancellation` and `testTrainServiceSelfHealsCancellationOnlyOnConfirmedLiveMovement`).
 
+---
+
+## 43. Backend Latency Fast-Paths (`TrainDisruptionServiceImpl`, `StationServiceImpl`, Dec 26, 2026)
+- **Live Benchmark Findings:** `disruptions/exceptions` took `2.11s` warm (controller called 3-arg overload bypassing `@Cacheable`), `disruptions/dates` took `1.46s` uncached, and `stations/MCI/trains` took `2.41s` warm (`enrichStationBoardWithDbRakeTypes` ran `trainRepository.findByTrainNumberIn` on every cache hit).
+- **`exceptionsFastCache` & `datesFastCache` (`TrainDisruptionServiceImpl`):** Bounded `16`-key `3m` TTL cache storing `"ALL"` lists per mode (`ACTIVE::<todayIst>` or `<date>`) with in-memory `filterByType(...)`, plus a `15m` TTL cache for `getAvailableDisruptionDates()`. Both clear immediately inside `evictDisruptionCaches()`.
+- **`rakeTypeCache` (`StationServiceImpl`):** Bounded `16,000`-entry `6h` TTL map with `""` sentinel for null rake types so warm `station:trains` / `station:live` hits skip `trainRepository.findByTrainNumberIn(...)` completely.
+- **Verified:** **24/24 passed** (`BoardAndJourneyDisruptionEnrichmentTest` `7/7`, `DisruptionLookupHelperTest` `4/4`, `QuotaAndBatchOptimizationTest` `5/5`, `TrainDisruptionServiceDbPersistenceTest` `8/8`). *(Remaining `~0.48–0.8s` RTT floor requires co-locating Render + Neon PostgreSQL + Redis in Singapore/Mumbai and avoiding Free tier `0.1 CPU` throttling.)*
+
 
 
 
