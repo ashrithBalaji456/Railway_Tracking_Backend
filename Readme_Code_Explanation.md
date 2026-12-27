@@ -3817,6 +3817,13 @@ Because RailRadar's public API has no pan-India bounding-box live stream, `Radar
   4. Computes text-only `mergeEtaNote` (`"Arr KZJ 5m after you"`, `"~same time"`, `Xh Ym` when `>= 60m`) for `INBOUND` branch trains when both trains have arrival times at the merge station — never altering any pin position.
 - **Verified:** Added `attachesOffRouteBranchTrainToJunctionSpurWithGeographicSideAndZeroExtraCalls` and `mergesBypassRouteAtCabinLikeKzjtInsteadOfRequiringNsgJunction`; **36/36 passed** (`TrainCorridorServiceTest` `17/17`, `BoardAndJourneyDisruptionEnrichmentTest` `9/9`, `CorridorTrackServiceTest` `6/6`, `DisruptionLookupHelperTest` `4/4`).
 
+## 49. Real Junction Tracks, `RU` Hub Fix, Fake-Branch Guard, `20`-Train Cap & `6h` Delay Memory (`TrainStationRepository`, `TrainCorridorService`, Dec 27, 2026)
+- **Fake-Branch Guard (`12656` at `Tadali` `Bhandak side`):** `buildJunctionBranches` now rejects any candidate crossing another stop in `windowIdxByCode` or whose joining neighbor is in `windowIdxByCode` or `allRouteCodes` (`routeIdxByCode.keySet()`).
+- **Current Junction Anchoring & Bonus Warm Peek (`17249` at `RU`):** `chooseDualHubs` always anchors on `currentLocalIdx` when it is itself a junction/major hub (fixing `RU` being skipped for `TPTY`), and `getTrainCorridorInternal` bonus-peeks warm `"live-station"` caches across every station in `initWindowCodes` (`0` extra API calls). Raised `MAX_CORRIDOR_TRAINS` `12 → 20`.
+- **Structural Junction Adjacency (`0` RailRadar calls):** Added indexed JPQL `TrainStationRepository.findJunctionAdjacentStations(...)` (`HAVING COUNT(DISTINCT ts1.train.id) >= 2`, cached `24h` in bounded `junctionTopologyCache` max `1,000` entries) so major junctions (`RU`, `KZJ`, `SC`, `BZA`) render real off-route converging lines even with `0` live branch trains.
+- **Heavily Delayed Trains (`0` extra RailRadar quota):** Added bounded `6h` `observedDelayCache` (max `4,000` entries, updated from `ownLive`, warm/probed live caches, and hub boards), switched `getStationLiveBoard` from `hours=2` to `hours=4` (same `1` API call, better cache reuse with `StationExplorer`), and reserved `1` dedicated Pass 1B probe slot (`MAX_DEDICATED_DELAYED_PROBES = 1`, total still `<= 8`) for the closest `91m..12h` overdue stopping corridor train.
+- **Verified:** Added `doesNotDrawFakeBranchForMainlineTrainBeyondWindowEdgeAndAnchorsAtCurrentJunctionRu` and `remembersObservedDelayFor6HoursAndReservesDedicatedSlotForOverdueTrainOnBusyCorridor`; **38/38 passed** (`TrainCorridorServiceTest` `19/19`, `BoardAndJourneyDisruptionEnrichmentTest` `9/9`, `CorridorTrackServiceTest` `6/6`, `DisruptionLookupHelperTest` `4/4`).
+
 
 
 
