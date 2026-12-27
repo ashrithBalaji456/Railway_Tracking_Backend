@@ -3854,6 +3854,12 @@ Because RailRadar's public API has no pan-India bounding-box live stream, `Radar
 - **Expanded Accuracy Budget (`<= 20` API Calls Max Cold, `0` Warm):** Default `MAX_LIVE_TRAIN_PROBES = 18` (`12` daemon threads, `8s` timeout), configurable via `APP_CORRIDOR_MAX_PROBES` (`app.corridor.max-probes`, clamped `8..18`, e.g. `8`, `10`, `12`, `18`) with `dedicatedDelayedCap = min(5, max(1, maxProbes - 6))`, `MAX_SPARE_DELAYED_PROBES` `2 → 6`, `DELAYED_FALLBACK_MAX_MINS` `12h → 15h`, and `MAX_CORRIDOR_TRAINS` `20 → 24`.
 - **Verified:** Added `computesRealElapsedFractionForNearbyDepartedTrainsPersistsDelayInCacheAndProbesMultipleOverdueTrains` and `honorsConfigurableMaxProbesBetween8And18AndClampsOutOfRange`; **`TrainCorridorServiceTest` `24/24` green** (`166/166` total).
 
+## 54. Rare-Topology Corridor Guards (`TrainCorridorService`, Dec 27, 2026)
+- **Reversal Loops / Duplicate Station Codes:** `loadCorridorRowsForCodes(...)` deduplicates by `trainNumber@stationCode@seq`, preserving return visits on looping routes. `inferDirectionSign(...)` prefers the outgoing consecutive window pair around a train's latest active live stop (`B → C → B` reports `-1` on `C → B`), and guards `sharedStops` when duplicate station codes appear.
+- **Missing / `(0.0, 0.0)` Coordinates (`2,573 / 10,794` = `23.8%` of `stations_data.json`):** Added `hasValidCoord(lat, lng)` (finite, non-zero, valid lat/lng bounds), inward non-zero endpoint scanning in `computeWindowDirectionVector(...)`, zero-coord filtering in `buildJunctionBranches(...)`, `fallbackBearingCode` lookup when an immediate branch neighbor lacks coordinates, and balanced `LEFT`/`RIGHT` fallback counts instead of `neighborCode.hashCode() % 2`.
+- **Missing / Placeholder `newCategory` (`32` rows with `"-"` / `"--"` incl. `BRY`, `MYGL`, `EKNR`):** Added `isMissingCategory(...)` (`null`, blank, `-`, `--`, `NA`, `N/A`, `NONE`, `NULL`), `isJunctionOrMajorHubWithMeta(...)`, and `effectiveHubTierRank(...)`, promoting only verified/live `>= 4`-platform hubs to tier `4` (all explicit categories `NSG1..6`/`SG1..3`/`HG1..3` stay untouched; avoids heavier open-line adjacency self-joins).
+- **Verified:** Added `handlesReversalLoopsMissingEdgeCoordsAndMissingCategoryMetadataSafely` (testing `-` placeholder promotion on `B`, explicit `NSG6` non-promotion on `C`, `14001` return-leg `-1`, interior `winVec` `BR1` `LEFT`, and zero-coord `XNO` balanced `RIGHT`); **`TrainCorridorServiceTest` `25/25` green** (`167/167` Backend tests overall).
+
 
 
 

@@ -862,7 +862,8 @@ public class TrainCorridorService {
         for (CorridorTrainDto t : resultTrains) mainTrainNums.add(norm(t.trainNumber()));
         List<TrainCorridorDto.CorridorBranchDto> branches = buildJunctionBranches(
                 candidateTrainNumbers, mainTrainNums, warmLiveByTrain, hubRowByTrain, rowsByTrain,
-                windowStops, windowIdxByCode, currentLocalIdx, routeIdxByCode.keySet(), initWindowCodes, dbCategoryByCode, coordByCode, winVec, ownLiveByCode
+                windowStops, windowIdxByCode, currentLocalIdx, routeIdxByCode.keySet(), initWindowCodes,
+                dbCategoryByCode, maxObservedPlatformByCode, coordByCode, winVec, ownLiveByCode
         );
 
         return new TrainCorridorDto(
@@ -899,6 +900,7 @@ public class TrainCorridorService {
             Set<String> allRouteCodes,
             List<String> initWindowCodes,
             Map<String, String> dbCategoryByCode,
+            Map<String, Integer> maxObservedPlatformByCode,
             Map<String, double[]> existingCoords,
             double[] winVec,
             Map<String, TrainLiveStatusDto.StationStatusDto> ownLiveByCode
@@ -908,6 +910,7 @@ public class TrainCorridorService {
                 String junctionName,
                 String neighborCode,
                 String neighborName,
+                String fallbackBearingCode,
                 TrainCorridorDto.CorridorBranchTrainDto dto
         ) {}
 
@@ -976,7 +979,7 @@ public class TrainCorridorService {
                             || (allRouteCodes != null && allRouteCodes.contains(nbCandidate))) continue;
 
                     boolean isWindowEdge = (wIdx == 0 || wIdx == windowStops.size() - 1);
-                    if (isWindowEdge && !isJunctionOrMajorHub(windowStops.get(wIdx), dbCategoryByCode.get(c))) continue;
+                    if (isWindowEdge && !isJunctionOrMajorHubWithMeta(windowStops.get(wIdx), dbCategoryByCode.get(c), maxObservedPlatformByCode)) continue;
                     bestDist = dist;
                     bestJLiveIdx = i;
                     bestJWinIdx = wIdx;
@@ -1048,8 +1051,10 @@ public class TrainCorridorService {
 
                 coordCodesNeeded.add(jCode);
                 coordCodesNeeded.add(nbCode);
+                String fallbackBearingCode = (!curCode.isEmpty() && !curCode.equals(nbCode)) ? curCode : null;
+                if (fallbackBearingCode != null) coordCodesNeeded.add(fallbackBearingCode);
                 pending.add(new PendingBranchTrain(
-                        jCode, jName, nbCode, nbName,
+                        jCode, jName, nbCode, nbName, fallbackBearingCode,
                         new TrainCorridorDto.CorridorBranchTrainDto(
                                 candNum, tName, toCategoryBadge(tType, tName),
                                 inbound ? "INBOUND" : "OUTBOUND",
@@ -1069,8 +1074,8 @@ public class TrainCorridorService {
         for (int i = 0; i < windowStops.size(); i++) {
             RouteStationDto s = windowStops.get(i);
             String code = norm(s.stationCode());
-            if (!isJunctionOrMajorHub(s, dbCategoryByCode.get(code))) continue;
-            int tier = hubTierRank(dbCategoryByCode.get(code));
+            if (!isJunctionOrMajorHubWithMeta(s, dbCategoryByCode.get(code), maxObservedPlatformByCode)) continue;
+            int tier = effectiveHubTierRank(code, dbCategoryByCode.get(code), maxObservedPlatformByCode);
             if (initSet.contains(code)) initHubs.add(new int[]{i, Math.abs(i - currentLocalIdx), tier});
             else expandedHubs.add(new int[]{i, Math.abs(i - currentLocalIdx), tier});
         }
@@ -1087,15 +1092,23 @@ public class TrainCorridorService {
         }
         Map<String, List<JunctionNeighbor>> topoByHub = loadJunctionTopology(structuralJunctions);
 
-        Map<String, double[]> coords = new HashMap<>(existingCoords != null ? existingCoords : Map.of());
+        Map<String, double[]> coords = new HashMap<>();
+        if (existingCoords != null) {
+            for (Map.Entry<String, double[]> ce : existingCoords.entrySet()) {
+                double[] v = ce.getValue();
+                if (v != null && v.length >= 2 && hasValidCoord(v[0], v[1])) {
+                    coords.put(ce.getKey(), v);
+                }
+            }
+        }
         for (RouteStationDto s : windowStops) {
-            if (s.latitude() != null && s.longitude() != null) {
+            if (hasValidCoord(s.latitude(), s.longitude())) {
                 coords.putIfAbsent(norm(s.stationCode()), new double[]{s.latitude(), s.longitude()});
             }
         }
         for (List<JunctionNeighbor> nbs : topoByHub.values()) {
             for (JunctionNeighbor nb : nbs) {
-                if (nb.lat() != null && nb.lng() != null) {
+                if (hasValidCoord(nb.lat(), nb.lng())) {
                     coords.putIfAbsent(nb.code(), new double[]{nb.lat(), nb.lng()});
                 }
             }
@@ -1112,7 +1125,7 @@ public class TrainCorridorService {
                     List<Station> found = stationRepository.findByStationCodeIn(missing);
                     if (found != null) {
                         for (Station s : found) {
-                            if (s != null && s.getStationCode() != null && s.getLatitude() != null && s.getLongitude() != null) {
+                            if (s != null && s.getStationCode() != null && hasValidCoord(s.getLatitude(), s.getLongitude())) {
                                 coords.put(norm(s.getStationCode()), new double[]{s.getLatitude(), s.getLongitude()});
                             }
                         }
@@ -1129,7 +1142,8 @@ public class TrainCorridorService {
 
         // 1. Place live branch trains first (highest priority)
         for (PendingBranchTrain pb : pending) {
-            String side = resolveBranchSide(pb.junctionCode(), pb.neighborCode(), coords, winVec);
+            String side = resolveBranchSide(pb.junctionCode(), pb.neighborCode(), pb.fallbackBearingCode(),
+                    coords, winVec, sideCountsByJunction);
             String key = pb.junctionCode() + "::" + pb.neighborCode();
             if (!grouped.containsKey(key)) {
                 String sideKey = pb.junctionCode() + "::" + side;
@@ -1152,7 +1166,7 @@ public class TrainCorridorService {
                         || (allRouteCodes != null && allRouteCodes.contains(nb.code()))) continue; // Already on our train's route!
                 String key = jCode + "::" + nb.code();
                 if (grouped.containsKey(key)) continue;
-                String side = resolveBranchSide(jCode, nb.code(), coords, winVec);
+                String side = resolveBranchSide(jCode, nb.code(), null, coords, winVec, sideCountsByJunction);
                 String sideKey = jCode + "::" + side;
                 int existingOnSide = sideCountsByJunction.getOrDefault(sideKey, 0);
                 if (existingOnSide >= 2) continue;
@@ -1229,11 +1243,16 @@ public class TrainCorridorService {
     private static String resolveBranchSide(
             String junctionCode,
             String neighborCode,
+            String fallbackBearingCode,
             Map<String, double[]> coords,
-            double[] winVec
+            double[] winVec,
+            Map<String, Integer> sideCountsByJunction
     ) {
         double[] jc = coords.get(junctionCode);
         double[] nc = coords.get(neighborCode);
+        if (nc == null && fallbackBearingCode != null) {
+            nc = coords.get(fallbackBearingCode);
+        }
         if (jc != null && nc != null && winVec != null && (winVec[0] != 0.0 || winVec[1] != 0.0)) {
             // winVec is already [dx=dLng, dy=dLat]; branch = (dLng, dLat)
             double bx = nc[1] - jc[1];
@@ -1245,7 +1264,12 @@ public class TrainCorridorService {
                 return cross > 0 ? "LEFT" : "RIGHT";
             }
         }
-        return (Math.abs(neighborCode.hashCode()) % 2 == 0) ? "RIGHT" : "LEFT";
+        if (sideCountsByJunction != null) {
+            int leftCount = sideCountsByJunction.getOrDefault(junctionCode + "::LEFT", 0);
+            int rightCount = sideCountsByJunction.getOrDefault(junctionCode + "::RIGHT", 0);
+            return leftCount <= rightCount ? "LEFT" : "RIGHT";
+        }
+        return "RIGHT";
     }
 
     private List<TrainCorridorDto.CorridorSegmentDto> resolveCorridorSegments(
@@ -1626,13 +1650,72 @@ public class TrainCorridorService {
             sorted.sort(Comparator.comparingInt(ts -> ts.getSequenceNumber() != null ? ts.getSequenceNumber() : 0));
             Integer firstW = windowIdxByCode.get(norm(sorted.get(0).getStation().getStationCode()));
             Integer lastW = windowIdxByCode.get(norm(sorted.get(sorted.size() - 1).getStation().getStationCode()));
-            if (firstW != null && lastW != null && !firstW.equals(lastW)) {
+            Set<String> seenLoopCodes = new HashSet<>();
+            boolean hasLoopDuplicate = false;
+            for (TrainStation ts : sorted) {
+                if (ts.getStation() == null) continue;
+                String sc = norm(ts.getStation().getStationCode());
+                if (!sc.isEmpty() && !seenLoopCodes.add(sc)) {
+                    hasLoopDuplicate = true;
+                    break;
+                }
+            }
+            if (!hasLoopDuplicate && firstW != null && lastW != null && !firstW.equals(lastW)) {
                 return lastW > firstW ? +1 : -1;
+            }
+            // Looping/reversing train with no cached live leg: try active hub/live anchor neighbor pair before defaulting
+            if (hasLoopDuplicate && hubRow != null) {
+                Integer hubW = null;
+                if (hubRow.sourceStation() != null && hubRow.destinationStation() != null) {
+                    String candSrc = norm(hubRow.sourceStation());
+                    String candDst = norm(hubRow.destinationStation());
+                    String src = norm(ownSourceCode);
+                    String dst = norm(ownDestCode);
+                    if (!src.isEmpty() && !dst.isEmpty() && (candSrc.equals(dst) || candDst.equals(src))) return -1;
+                    hubW = -1;
+                }
+                if (hubW == null && firstW != null && lastW != null && !firstW.equals(lastW)) {
+                    return lastW > firstW ? +1 : -1;
+                }
             }
         }
         if (cachedLive != null && cachedLive.stations() != null && cachedLive.stations().size() >= 2) {
+            List<TrainLiveStatusDto.StationStatusDto> liveStops = cachedLive.stations();
+            int latestActiveIdx = -1;
+            for (int i = 0; i < liveStops.size(); i++) {
+                TrainLiveStatusDto.StationStatusDto ls = liveStops.get(i);
+                String st = normalizeStatus(ls.status());
+                boolean active = "AT_STATION".equals(st) || "ARRIVED".equals(st) || "DEPARTED".equals(st)
+                        || (ls.actualArrival() != null && !ls.actualArrival().isBlank())
+                        || (ls.actualDeparture() != null && !ls.actualDeparture().isBlank());
+                if (active) latestActiveIdx = i;
+            }
+            // Local consecutive window pair around the train's active leg handles U-turns/reversal loops cleanly
+            // while remaining identical to firstW/lastW for monotonic corridors.
+            // Prefer the outgoing leg (cur -> next upcoming) when turning around at a reversal station.
+            if (latestActiveIdx >= 0) {
+                Integer curMatchedW = null;
+                for (int i = latestActiveIdx; i >= 0; i--) {
+                    Integer w = windowIdxByCode.get(norm(liveStops.get(i).stationCode()));
+                    if (w != null) { curMatchedW = w; break; }
+                }
+                if (curMatchedW != null) {
+                    for (int i = latestActiveIdx + 1; i < liveStops.size(); i++) {
+                        Integer w = windowIdxByCode.get(norm(liveStops.get(i).stationCode()));
+                        if (w != null && !w.equals(curMatchedW)) {
+                            return w > curMatchedW ? +1 : -1;
+                        }
+                    }
+                    for (int i = latestActiveIdx - 1; i >= 0; i--) {
+                        Integer w = windowIdxByCode.get(norm(liveStops.get(i).stationCode()));
+                        if (w != null && !w.equals(curMatchedW)) {
+                            return curMatchedW > w ? +1 : -1;
+                        }
+                    }
+                }
+            }
             Integer firstW = null, lastW = null;
-            for (TrainLiveStatusDto.StationStatusDto ls : cachedLive.stations()) {
+            for (TrainLiveStatusDto.StationStatusDto ls : liveStops) {
                 Integer w = windowIdxByCode.get(norm(ls.stationCode()));
                 if (w != null) {
                     if (firstW == null) firstW = w;
@@ -1700,12 +1783,27 @@ public class TrainCorridorService {
         return map;
     }
 
+    private static boolean hasValidCoord(Double lat, Double lng) {
+        return lat != null && lng != null
+                && Double.isFinite(lat) && Double.isFinite(lng)
+                && !(lat == 0.0 && lng == 0.0)
+                && lat >= -90.0 && lat <= 90.0
+                && lng >= -180.0 && lng <= 180.0;
+    }
+
     private static double[] computeWindowDirectionVector(List<RouteStationDto> windowStops) {
         if (windowStops == null || windowStops.size() < 2) return null;
-        RouteStationDto a = windowStops.get(0);
-        RouteStationDto b = windowStops.get(windowStops.size() - 1);
-        if (a.latitude() == null || a.longitude() == null || b.latitude() == null || b.longitude() == null) return null;
-        if ((a.latitude() == 0.0 && a.longitude() == 0.0) || (b.latitude() == 0.0 && b.longitude() == 0.0)) return null;
+        RouteStationDto a = null;
+        RouteStationDto b = null;
+        for (int i = 0; i < windowStops.size(); i++) {
+            RouteStationDto s = windowStops.get(i);
+            if (hasValidCoord(s.latitude(), s.longitude())) { a = s; break; }
+        }
+        for (int i = windowStops.size() - 1; i >= 0; i--) {
+            RouteStationDto s = windowStops.get(i);
+            if (hasValidCoord(s.latitude(), s.longitude())) { b = s; break; }
+        }
+        if (a == null || b == null || a == b) return null;
         double dx = b.longitude() - a.longitude();
         double dy = b.latitude() - a.latitude();
         double mag = Math.hypot(dx, dy);
@@ -1895,7 +1993,7 @@ public class TrainCorridorService {
         RouteStationDto curStop = windowStops.get(currentLocalIdx);
         String curCode = norm(curStop.stationCode());
         String curCat = dbCategoryByCode.get(curCode);
-        boolean curIsHub = isJunctionOrMajorHub(curStop, curCat);
+        boolean curIsHub = isJunctionOrMajorHubWithMeta(curStop, curCat, null);
 
         // 1. Behind/at side: ALWAYS anchor on current station if it IS itself a junction/major hub (e.g. parked at Renigunta Jn RU!)
         //    so we never skip the giant junction we're sitting at in favor of a distant hub.
@@ -1909,8 +2007,8 @@ public class TrainCorridorService {
                 RouteStationDto s = windowStops.get(i);
                 String code = norm(s.stationCode());
                 String cat = dbCategoryByCode.get(code);
-                if (!isJunctionOrMajorHub(s, cat)) continue;
-                int score = hubTierRank(cat) * 10 + (currentLocalIdx - i);
+                if (!isJunctionOrMajorHubWithMeta(s, cat, null)) continue;
+                int score = effectiveHubTierRank(code, cat, null) * 10 + (currentLocalIdx - i);
                 if (score < behindScore) {
                     behindScore = score;
                     behindCode = code;
@@ -1932,8 +2030,8 @@ public class TrainCorridorService {
                 RouteStationDto s = windowStops.get(i);
                 String code = norm(s.stationCode());
                 String cat = dbCategoryByCode.get(code);
-                if (!isJunctionOrMajorHub(s, cat)) continue;
-                int score = hubTierRank(cat) * 10 + (i - currentLocalIdx);
+                if (!isJunctionOrMajorHubWithMeta(s, cat, null)) continue;
+                int score = effectiveHubTierRank(code, cat, null) * 10 + (i - currentLocalIdx);
                 if (score < aheadScore) {
                     aheadScore = score;
                     aheadCode = code;
@@ -1960,6 +2058,28 @@ public class TrainCorridorService {
         }
         String name = s != null && s.stationName() != null ? s.stationName() : "";
         return name.matches("(?i).*\\b(JN|JUNCTION|TERMINAL|TERM|CENTRAL|CANTT|CANT)\\b.*");
+    }
+
+    private static boolean isMissingCategory(String cat) {
+        if (cat == null) return true;
+        String c = cat.trim().toUpperCase(Locale.ROOT);
+        return c.isEmpty() || "-".equals(c) || "--".equals(c)
+                || "NA".equals(c) || "N/A".equals(c) || "NONE".equals(c) || "NULL".equals(c);
+    }
+
+    /** Fallback strictly when DB newCategory is missing/placeholder: promotes only verified/live >= 4-platform hubs. */
+    private static boolean isJunctionOrMajorHubWithMeta(
+            RouteStationDto s,
+            String dbCategory,
+            Map<String, Integer> maxObservedPlatformByCode
+    ) {
+        if (isJunctionOrMajorHub(s, dbCategory)) return true;
+        if (!isMissingCategory(dbCategory)) return false;
+        String code = s != null ? norm(s.stationCode()) : "";
+        if (code.isEmpty()) return false;
+        Integer verifiedPf = StationPlatformCatalog.getVerifiedPlatformCount(code);
+        if (verifiedPf != null && verifiedPf >= 4) return true;
+        return maxObservedPlatformByCode != null && maxObservedPlatformByCode.getOrDefault(code, 0) >= 4;
     }
 
     /**
@@ -2042,7 +2162,8 @@ public class TrainCorridorService {
             if (ts.getStation().getNewCategory() != null) {
                 dbCategoryByCode.putIfAbsent(sCode, ts.getStation().getNewCategory());
             }
-            if (seenTrainStationKeys.add(tNum + "@" + sCode)) {
+            String seqPart = ts.getSequenceNumber() != null ? String.valueOf(ts.getSequenceNumber()) : "";
+            if (seenTrainStationKeys.add(tNum + "@" + sCode + "@" + seqPart)) {
                 rowsByTrain.computeIfAbsent(tNum, k -> new ArrayList<>()).add(ts);
             }
         }
@@ -2705,6 +2826,22 @@ public class TrainCorridorService {
             case "SG1", "NSG5" -> 5;
             default -> 6;
         };
+    }
+
+    private static int effectiveHubTierRank(
+            String stationCode,
+            String cat,
+            Map<String, Integer> maxObservedPlatformByCode
+    ) {
+        if (!isMissingCategory(cat)) return hubTierRank(cat);
+        if (stationCode != null && !stationCode.isBlank()) {
+            Integer verifiedPf = StationPlatformCatalog.getVerifiedPlatformCount(stationCode);
+            if ((verifiedPf != null && verifiedPf >= 4)
+                    || (maxObservedPlatformByCode != null && maxObservedPlatformByCode.getOrDefault(stationCode, 0) >= 4)) {
+                return 4;
+            }
+        }
+        return 6;
     }
 
     public static String toCategoryBadge(String trainType, String trainName) {

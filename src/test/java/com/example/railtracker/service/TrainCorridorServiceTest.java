@@ -1939,6 +1939,103 @@ class TrainCorridorServiceTest {
         verify(trainService, times(10)).getTrainLiveStatus(anyString());
     }
 
+    @Test
+    void handlesReversalLoopsMissingEdgeCoordsAndMissingCategoryMetadataSafely() {
+        TrainService trainService = mock(TrainService.class);
+        StationService stationService = mock(StationService.class);
+        TrainStationRepository tsRepo = mock(TrainStationRepository.class);
+        com.example.railtracker.repository.StationRepository stRepo = mock(com.example.railtracker.repository.StationRepository.class);
+        ConcurrentMapCacheManager cacheManager = new ConcurrentMapCacheManager("train:live");
+
+        LocalDate today = LocalDate.of(2026, 12, 27);
+        LocalTime now = LocalTime.of(12, 0);
+
+        // Window has missing (null) and placeholder (0.0, 0.0) endpoint coords while interior stops B/C have real coords.
+        // Station B also has null newCategory + no "JN" suffix, and observes PF 5 live -> promoted to hub (tier 4)!
+        List<RouteStationDto> stops = List.of(
+                new RouteStationDto("A", "Alpha", 1, LocalTime.of(11, 30), LocalTime.of(11, 31), 1, 1, 1, "STOPPING", true, null, null, 0.0, 60.0),
+                new RouteStationDto("B", "Beta", 2, LocalTime.of(11, 50), LocalTime.of(11, 52), 1, 1, 1, "STOPPING", true, 18.0, 79.0, 15.0, 60.0),
+                new RouteStationDto("C", "Gamma", 3, LocalTime.of(12, 10), LocalTime.of(12, 12), 1, 1, 1, "STOPPING", true, 18.5, 79.0, 30.0, 60.0),
+                new RouteStationDto("D", "Delta", 4, LocalTime.of(12, 30), LocalTime.of(12, 31), 1, 1, 1, "STOPPING", true, 0.0, 0.0, 45.0, 60.0)
+        );
+        when(trainService.getTrainRoute("12100")).thenReturn(new TrainRouteDto(
+                "12100", "Own Exp", "Express", "A", "D", 60, 61, "DAILY", null, stops
+        ));
+        cacheManager.getCache("train:live").put("12100_current", new TrainLiveStatusDto(
+                "12100", "Own Exp", "AT_STATION", "B", "Beta", "C", "Gamma", 0,
+                18.0, 79.0, 0.0, 0.0, 15.0, "At Beta", LocalDateTime.now(),
+                List.of(new TrainLiveStatusDto.StationStatusDto("B", "Beta", 2, "11:50", "11:52", "11:50", null, 0, "AT_STATION", true, "5"))
+        ));
+
+        Station sB = mkStation("B", "Beta", "-"); // placeholder newCategory from stations_data.json (e.g. BRY/MYGL/EKNR)
+        Station sC = mkStation("C", "Gamma", "NSG6"); // explicit minor category stays non-hub
+        Station sBr = mkStation("BR1", "West Branch", null);
+        sBr.setLatitude(18.0);
+        sBr.setLongitude(78.6); // west of north-bound B->C vector => LEFT
+
+        // Looping train 14001 visits B(seq 1) -> C(seq 2) -> B(seq 3), currently returning C -> B => must infer OPPOSITE (-1)!
+        Train loopTrain = mkTrain("14001", "Loop Local", "MEMU", "DAILY");
+        // Branch train 14002 coming from BR1 -> B with PF 5 observed at B (no newCategory, no "JN" name)
+        Train brTrain = mkTrain("14002", "Branch Exp", "Express", "DAILY");
+        // Structural neighbor on missing-coord branch checks balanced fallback cleanly
+        when(tsRepo.findByStationCodesWithDetails(anyCollection())).thenReturn(List.of(
+                mkTs(loopTrain, sB, 1, LocalTime.of(11, 20), LocalTime.of(11, 22)),
+                mkTs(loopTrain, sC, 2, LocalTime.of(11, 45), LocalTime.of(11, 47)),
+                mkTs(loopTrain, sB, 3, LocalTime.of(12, 10), LocalTime.of(12, 12)),
+                mkTs(brTrain, sB, 2, LocalTime.of(12, 20), LocalTime.of(12, 25))
+        ));
+        cacheManager.getCache("train:live").put("14001_current", new TrainLiveStatusDto(
+                "14001", "Loop Local", "DEPARTED", "C", "Gamma", "B", "Beta", 0,
+                18.3, 79.0, 40.0, 0.0, 20.0, "Departed Gamma", LocalDateTime.now(),
+                List.of(
+                        new TrainLiveStatusDto.StationStatusDto("B", "Beta", 1, "11:20", "11:22", "11:20", "11:22", 0, "DEPARTED", true, "2"),
+                        new TrainLiveStatusDto.StationStatusDto("C", "Gamma", 2, "11:45", "11:47", "11:45", "11:47", 0, "DEPARTED", true, "1"),
+                        new TrainLiveStatusDto.StationStatusDto("B", "Beta", 3, "12:10", "12:12", null, null, 0, "UPCOMING", true, "2")
+                )
+        ));
+        cacheManager.getCache("train:live").put("14002_current", new TrainLiveStatusDto(
+                "14002", "Branch Exp", "AT_STATION", "BR1", "West Branch", "B", "Beta", 0,
+                18.0, 78.6, 0.0, 0.0, 10.0, "At West Branch", LocalDateTime.now(),
+                List.of(
+                        new TrainLiveStatusDto.StationStatusDto("BR1", "West Branch", 1, "11:55", "11:57", "11:55", null, 0, "AT_STATION", true, "1"),
+                        new TrainLiveStatusDto.StationStatusDto("B", "Beta", 2, "12:20", "12:25", null, null, 0, "UPCOMING", true, "5")
+                )
+        ));
+        when(stationService.getStationLiveBoard(anyString(), eq(4), eq("ALL"))).thenAnswer(inv -> {
+            if ("B".equals(inv.getArgument(0))) {
+                return List.of(new StationBoardTrainDto("14002", "Branch Exp", "Express", "DAILY", "BR1", "B",
+                        LocalTime.of(12, 20), LocalTime.of(12, 25), LocalTime.of(12, 20), LocalTime.of(12, 25),
+                        0, "STOPPING", true, "UPCOMING", 1, 1, "5", "ICF"));
+            }
+            return List.of();
+        });
+        when(stRepo.findByStationCodeIn(anyCollection())).thenReturn(List.of(sBr));
+        when(tsRepo.findJunctionAdjacentStations(anyCollection())).thenAnswer(inv -> {
+            java.util.Collection<String> hubs = inv.getArgument(0);
+            // B MUST be promoted into structuralJunctions due to live observed PF 5; C (explicit NSG6) must NOT!
+            assertTrue(hubs.contains("B"), "Missing-category hub with live PF 5 should be promoted");
+            assertFalse(hubs.contains("C"), "Explicit NSG6 stop must NOT be promoted");
+            return List.<Object[]>of(new Object[]{"B", "XNO", "No Coord Side", 0.0, 0.0, 5L});
+        });
+
+        TrainCorridorService svc = new TrainCorridorService(trainService, stationService, tsRepo, cacheManager, null, stRepo);
+        TrainCorridorDto dto = svc.getTrainCorridor("12100", "B", 4, null, today, now);
+
+        // 1) Reversing loop train 14001 on return leg C -> B is classified OPPOSITE (-1), not +1!
+        CorridorTrainDto loopDto = dto.trains().stream().filter(t -> t.trainNumber().equals("14001")).findFirst().orElseThrow();
+        assertEquals(-1, loopDto.directionSign());
+
+        // 2) Interior winVec (B->C) ignores null/0.0 edge stops A/D, placing BR1 (west) on LEFT!
+        TrainCorridorDto.CorridorBranchDto br1 = dto.branches().stream()
+                .filter(b -> "BR1".equals(b.towardStationCode())).findFirst().orElseThrow();
+        assertEquals("LEFT", br1.side());
+
+        // 3) Zero-coord structural neighbor XNO ignores (0.0, 0.0) and balances onto RIGHT (opposite LEFT BR1)!
+        TrainCorridorDto.CorridorBranchDto xno = dto.branches().stream()
+                .filter(b -> "XNO".equals(b.towardStationCode())).findFirst().orElseThrow();
+        assertEquals("RIGHT", xno.side());
+    }
+
     private static Station sS5Stub(RouteStationDto s) {
         return mkStation(s.stationCode(), s.stationName(), "NSG6");
     }
