@@ -3824,6 +3824,19 @@ Because RailRadar's public API has no pan-India bounding-box live stream, `Radar
 - **Heavily Delayed Trains (`0` extra RailRadar quota):** Added bounded `6h` `observedDelayCache` (max `4,000` entries, updated from `ownLive`, warm/probed live caches, and hub boards), switched `getStationLiveBoard` from `hours=2` to `hours=4` (same `1` API call, better cache reuse with `StationExplorer`), and reserved `1` dedicated Pass 1B probe slot (`MAX_DEDICATED_DELAYED_PROBES = 1`, total still `<= 8`) for the closest `91m..12h` overdue stopping corridor train.
 - **Verified:** Added `doesNotDrawFakeBranchForMainlineTrainBeyondWindowEdgeAndAnchorsAtCurrentJunctionRu` and `remembersObservedDelayFor6HoursAndReservesDedicatedSlotForOverdueTrainOnBusyCorridor`; **38/38 passed** (`TrainCorridorServiceTest` `19/19`, `BoardAndJourneyDisruptionEnrichmentTest` `9/9`, `CorridorTrackServiceTest` `6/6`, `DisruptionLookupHelperTest` `4/4`).
 
+## 50. Direction-Agnostic Hub Ties, Stale `DEPARTED` Advance, `observedDelay` Prior-Day Fix & Expanded Junction Spurs (`TrainCorridorService`, Dec 27, 2026)
+- **Root Cause (`17033` at `RGPM`, `0 Ahead`, `4 Crossing`, `4 Behind`, no `BPQ` spurs):**
+  1. Hub-board merging checked only `hubBoardRowPriority(ht) > hubBoardRowPriority(prevRow)` with no tie-breaker, so `PDPL` (`-22m`) overwrote `RDM` (`-8m`) for northbound `DEPARTED` trains.
+  2. Stale `DEPARTED > 15m` hub rows short-circuited `countActiveBucketCandidates` and `selectProbeCandidates` (locking `bestIdx` to `PDPL`) and blocked `SCHEDULE_EST` fallthrough.
+  3. **Latent `observedDelayCache` bug:** `recordObservedDelay(tNum, null, delay)` stored wildcard `30m–53m` delays, which combined into `disOrObsShift > 0`, widening lookback to `48h` and setting `isReschedPrior = true` — causing `selectProbeCandidates` to probe yesterday's finished daily rake instead of today's active train (also reproduced in `12721` and `22691`!).
+  4. `structuralJunctions` only inspected `initWindowCodes`, skipping major expanded junctions like `BPQ` (`NSG3`).
+- **Fixes (`0` extra RailRadar calls):**
+  - `shouldReplaceHubRow(...)` + `computeHubBoardSignedDiffMin(...)` pick the most recent `DEPARTED` timestamp (works for both same-dir `AHEAD` and `OPPOSITE` trains) and closest-to-`now` `AT_STATION`/`UPCOMING`.
+  - `isStaleDepartedHubRow(...)` advances stale `DEPARTED > 15m` corridor rows along `sharedStops` in `dirSign` shifted by `resolveEffectiveHubShiftMinutes(hubRow)`; unprobed non-terminating `DEPARTED > 15m` corridor rows (`|delay| <= 45m`) fall through to delay-shifted `SCHEDULE_EST` (`!(endsAtHub && "DEPARTED")`).
+  - Separated `reschedShift` from `obsShift`: only confirmed `RESCHEDULED` disruptions (`reschedShift > 0`) widen lookback to `48h` and set `isReschedPrior = true`.
+  - `structuralJunctions` adds expanded major hubs ranked by `hubTierRank` then distance (cap `5`, `initWindowCodes` first).
+- **Verified:** Added `breaksHubBoardTiesByTimestampAdvancesStaleDepartedAheadPreservesBehindAndOppositeAndDrawsExpandedJunction` and `probesStaleDepartedAheadTrainBeforeExcessBehindTrains`; **40/40 passed** (`TrainCorridorServiceTest` `21/21`, `BoardAndJourneyDisruptionEnrichmentTest` `9/9`, `CorridorTrackServiceTest` `6/6`, `DisruptionLookupHelperTest` `4/4`).
+
 
 
 

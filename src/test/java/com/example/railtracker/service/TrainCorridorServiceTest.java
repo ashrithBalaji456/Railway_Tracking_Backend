@@ -1526,6 +1526,201 @@ class TrainCorridorServiceTest {
                 "Pass 1B dedicated slot must probe closest >90m overdue stopping train 17405 even on busy corridor!");
     }
 
+    @Test
+    void breaksHubBoardTiesByTimestampAdvancesStaleDepartedAheadPreservesBehindAndOppositeAndDrawsExpandedJunction() {
+        // Reproduces 17033 at RGPM (10 km to RDM) at 11:46 AM IST with dual boards [PDPL (behind), RDM (ahead)].
+        // Verifies:
+        //  1) Same-dir 12213 DEPARTED on BOTH PDPL (-22m) and RDM (-8m) -> RDM (-8m) wins -> HUB_LIVE AHEAD!
+        //  2) Opposite 12724 DEPARTED on BOTH RDM (-26m) and PDPL (-10m) -> PDPL (-10m) wins -> HUB_LIVE CROSSED!
+        //  3) Same-dir 22691 delayed +30m, stale DEPARTED at PDPL (-81m), unprobed -> advances along sharedStops
+        //     to SKZR (AHEAD) and falls through to SCHEDULE_EST shifted by +30m instead of vanishing!
+        //  4) Same-dir 12649 behind at PDPL -> stays BEHIND!
+        //  5) Terminating 17999 with stale DEPARTED at PDPL -> still dropped (never resurrected as EST)!
+        //  6) Expanded major hub BPQ (outside initWindowCodes ±5) -> still renders real structural DB junction spurs!
+        TrainService trainService = mock(TrainService.class);
+        StationService stationService = mock(StationService.class);
+        TrainStationRepository tsRepo = mock(TrainStationRepository.class);
+        com.example.railtracker.repository.StationRepository stRepo = mock(com.example.railtracker.repository.StationRepository.class);
+        ConcurrentMapCacheManager cacheManager = new ConcurrentMapCacheManager("train:live");
+
+        LocalDate today = LocalDate.of(2026, 12, 27);
+        LocalTime now = LocalTime.of(11, 46);
+        List<RouteStationDto> stops = List.of(
+                new RouteStationDto("KOLR", "Kolnur", 1, LocalTime.of(10, 39), LocalTime.of(10, 40), 1, 1, 1, "STOPPING", true, 18.50, 79.40, 209.2, 60.0),
+                new RouteStationDto("PDPL", "Peddapalli", 2, LocalTime.of(10, 49), LocalTime.of(10, 50), 1, 1, 1, "STOPPING", true, 18.61, 79.38, 222.9, 60.0),
+                new RouteStationDto("RGPM", "Raghavapuram", 3, LocalTime.of(10, 56), LocalTime.of(10, 56), 1, 1, 0, "PASS_THROUGH", false, 18.68, 79.42, 230.7, 60.0),
+                new RouteStationDto("RDM", "Ramgundam", 4, LocalTime.of(11, 4), LocalTime.of(11, 5), 1, 1, 1, "STOPPING", true, 18.75, 79.49, 240.5, 60.0),
+                new RouteStationDto("MCI", "Mancheral", 5, LocalTime.of(11, 24), LocalTime.of(11, 25), 1, 1, 1, "STOPPING", true, 18.87, 79.44, 254.3, 60.0),
+                new RouteStationDto("BPA", "Belampalli", 6, LocalTime.of(12, 29), LocalTime.of(12, 30), 1, 1, 1, "STOPPING", true, 19.07, 79.49, 274.0, 60.0),
+                new RouteStationDto("SKZR", "Sirpur Kaghaznagar", 7, LocalTime.of(13, 29), LocalTime.of(13, 30), 1, 1, 1, "STOPPING", true, 19.34, 79.48, 312.7, 60.0),
+                new RouteStationDto("MAGH", "Manikgarh", 8, LocalTime.of(14, 49), LocalTime.of(14, 50), 1, 1, 1, "STOPPING", true, 19.77, 79.33, 372.9, 60.0),
+                new RouteStationDto("BPQ", "Balharshah", 9, LocalTime.of(15, 45), null, 1, 1, 0, "STOPPING", true, 19.84, 79.35, 382.6, 60.0)
+        );
+        when(trainService.getTrainRoute("17033")).thenReturn(new TrainRouteDto(
+                "17033", "Singareni MEMU Express", "MEMU", "BDCR", "BPQ", 382, 420, "DAILY", null, stops
+        ));
+        cacheManager.getCache("train:live").put("17033_current", new TrainLiveStatusDto(
+                "17033", "Singareni MEMU Express", "RUNNING", "RGPM", "Raghavapuram", "RDM", "Ramgundam", 39,
+                18.68, 79.42, 0.0, 0.0, 230.7, "At Raghavapuram", LocalDateTime.now(),
+                List.of(new TrainLiveStatusDto.StationStatusDto("RGPM", "Raghavapuram", 3, "10:56", "10:56", "11:35", null, 39, "AT_STATION", true, null))
+        ));
+
+        Station sKolr = mkStation("KOLR", "Kolnur", "NSG5");
+        Station sPdpl = mkStation("PDPL", "Peddapalli", "NSG3");
+        Station sRdm = mkStation("RDM", "Ramgundam", "NSG3");
+        Station sMci = mkStation("MCI", "Mancheral", "NSG4");
+        Station sSkzr = mkStation("SKZR", "Sirpur Kaghaznagar", "NSG4");
+        Station sBpq = mkStation("BPQ", "Balharshah", "NSG2");
+
+        Train t12213 = mkTrain("12213", "AC Duronto", "Duronto", "DAILY");
+        Train t12724 = mkTrain("12724", "Telangana Down", "Superfast", "DAILY");
+        Train t22691 = mkTrain("22691", "Rajdhani", "Rajdhani", "DAILY");
+        Train t12649 = mkTrain("12649", "Karnataka SK", "Superfast", "DAILY");
+        Train t17999 = mkTrain("17999", "Terminating Local", "Passenger", "DAILY");
+
+        when(tsRepo.findByStationCodesWithDetails(anyCollection())).thenReturn(List.of(
+                mkTs(t12213, sPdpl, 1, LocalTime.of(11, 24), LocalTime.of(11, 24)),
+                mkTs(t12213, sRdm, 2, LocalTime.of(11, 38), LocalTime.of(11, 38)),
+                mkTs(t12213, sMci, 3, LocalTime.of(11, 49), LocalTime.of(11, 49)),
+                mkTs(t12724, sRdm, 1, LocalTime.of(11, 20), LocalTime.of(11, 20)),
+                mkTs(t12724, sPdpl, 2, LocalTime.of(11, 36), LocalTime.of(11, 36)),
+                mkTs(t22691, sPdpl, 1, LocalTime.of(9, 55), LocalTime.of(9, 55)),
+                mkTs(t22691, sSkzr, 2, LocalTime.of(11, 15), LocalTime.of(11, 15)),
+                mkTs(t22691, sBpq, 3, LocalTime.of(12, 10), LocalTime.of(12, 15)),
+                mkTs(t12649, sKolr, 1, LocalTime.of(11, 20), LocalTime.of(11, 21)),
+                mkTs(t12649, sPdpl, 2, LocalTime.of(11, 36), LocalTime.of(11, 36)),
+                mkTs(t17999, sKolr, 1, LocalTime.of(10, 50), LocalTime.of(10, 51)),
+                mkTs(t17999, sPdpl, 2, LocalTime.of(11, 10), null)
+        ));
+
+        when(stationService.getStationLiveBoard(eq("PDPL"), eq(4), eq("ALL"))).thenReturn(List.of(
+                // 12213 departed PDPL 22m ago (older!)
+                new StationBoardTrainDto("12213", "AC Duronto", "Duronto", "DAILY", "YPR", "DEE",
+                        LocalTime.of(11, 24), LocalTime.of(11, 24), LocalTime.of(11, 24), LocalTime.of(11, 24), 0, "PASS_THROUGH", false, "DEPARTED", 1, 1, "1", "LHB"),
+                // 12724 opposite departed PDPL 10m ago (newer than RDM -26m!)
+                new StationBoardTrainDto("12724", "Telangana Down", "Superfast", "DAILY", "NDLS", "HYB",
+                        LocalTime.of(11, 36), LocalTime.of(11, 36), LocalTime.of(11, 36), LocalTime.of(11, 36), 0, "PASS_THROUGH", false, "DEPARTED", 1, 1, "2", "LHB"),
+                // 22691 delayed +30m, stale departed PDPL 81m ago (10:25 AM)
+                new StationBoardTrainDto("22691", "Rajdhani", "Rajdhani", "DAILY", "SBC", "NZM",
+                        LocalTime.of(9, 55), LocalTime.of(9, 55), LocalTime.of(10, 25), LocalTime.of(10, 25), 30, "PASS_THROUGH", false, "DEPARTED", 1, 1, "1", "LHB"),
+                // 17999 terminates at PDPL, departed 36m ago -> MUST stay dropped!
+                new StationBoardTrainDto("17999", "Terminating Local", "Passenger", "DAILY", "KZJ", "PDPL",
+                        LocalTime.of(11, 10), null, LocalTime.of(11, 10), null, 0, "STOPPING", true, "DEPARTED", 1, 1, "3", "ICF")
+        ));
+        when(stationService.getStationLiveBoard(eq("RDM"), eq(4), eq("ALL"))).thenReturn(List.of(
+                // 12213 departed RDM 8m ago (NEWER than PDPL -22m!) -> MUST win tie-breaker!
+                new StationBoardTrainDto("12213", "AC Duronto", "Duronto", "DAILY", "YPR", "DEE",
+                        LocalTime.of(11, 38), LocalTime.of(11, 38), LocalTime.of(11, 38), LocalTime.of(11, 38), 0, "PASS_THROUGH", false, "DEPARTED", 1, 1, "1", "LHB"),
+                // 12724 opposite departed RDM 26m ago (OLDER than PDPL -10m!) -> PDPL MUST win!
+                new StationBoardTrainDto("12724", "Telangana Down", "Superfast", "DAILY", "NDLS", "HYB",
+                        LocalTime.of(11, 20), LocalTime.of(11, 20), LocalTime.of(11, 20), LocalTime.of(11, 20), 0, "PASS_THROUGH", false, "DEPARTED", 1, 1, "2", "LHB")
+        ));
+        // Live probes unavailable (simulates timeout/quota) so tie-breaker + EST fallback are exercised directly
+        when(trainService.getTrainLiveStatus(anyString())).thenReturn(null);
+        // Simulate BPQ (expanded hub!) structural DB adjacency: Wardha (WR) + Majri (MJRI)
+        when(tsRepo.findJunctionAdjacentStations(anyCollection())).thenReturn(List.<Object[]>of(
+                new Object[]{"BPQ", "WR", "Wardha Jn", 20.74, 78.60, 22L}
+        ));
+        when(stRepo.findByStationCodeIn(anyCollection())).thenReturn(List.of());
+
+        TrainCorridorService svc = new TrainCorridorService(trainService, stationService, tsRepo, cacheManager, null, stRepo);
+        // Use small radius=2 so initWindowStops = [KOLR, PDPL, RGPM, RDM, MCI] and BPQ is STRICTLY outside initWindowCodes!
+        TrainCorridorDto dto = svc.getTrainCorridor("17033", "RGPM", 2, null, today, now);
+
+        CorridorTrainDto duronto = dto.trains().stream().filter(t -> "12213".equals(t.trainNumber())).findFirst().orElseThrow();
+        assertEquals("AHEAD", duronto.relation());
+        assertEquals("HUB_LIVE", duronto.dataSource());
+        assertEquals("RDM", duronto.trackStationCode(), "RDM (-8m) must beat older PDPL (-22m) for northbound 12213!");
+
+        CorridorTrainDto telanganaDown = dto.trains().stream().filter(t -> "12724".equals(t.trainNumber())).findFirst().orElseThrow();
+        assertEquals(-1, telanganaDown.directionSign());
+        assertEquals("CROSSED", telanganaDown.relation());
+        assertEquals("HUB_LIVE", telanganaDown.dataSource());
+        assertEquals("PDPL", telanganaDown.trackStationCode(), "PDPL (-10m) must beat older RDM (-26m) for southbound 12724!");
+
+        CorridorTrainDto rajdhani = dto.trains().stream().filter(t -> "22691".equals(t.trainNumber())).findFirst().orElseThrow();
+        assertEquals("AHEAD", rajdhani.relation());
+        assertEquals("SCHEDULE_EST", rajdhani.dataSource());
+        assertEquals("SKZR", rajdhani.trackStationCode(), "Delayed +30m 22691 must advance to SKZR (11:45 AM), not vanish!");
+
+        CorridorTrainDto karnataka = dto.trains().stream().filter(t -> "12649".equals(t.trainNumber())).findFirst().orElseThrow();
+        assertEquals("BEHIND", karnataka.relation());
+
+        assertTrue(dto.trains().stream().noneMatch(t -> "17999".equals(t.trainNumber())),
+                "Terminating train with stale DEPARTED at PDPL must stay dropped!");
+
+        // Expanded major junction BPQ (outside initWindowCodes ±2) still gets its real structural DB spur!
+        assertTrue(dto.branches().stream().anyMatch(b -> "BPQ".equals(b.junctionCode()) && "WR".equals(b.towardStationCode())),
+                "Expanded major junction BPQ must render structural junction branch lines!");
+    }
+
+    @Test
+    void probesStaleDepartedAheadTrainBeforeExcessBehindTrains() {
+        TrainService trainService = mock(TrainService.class);
+        StationService stationService = mock(StationService.class);
+        TrainStationRepository tsRepo = mock(TrainStationRepository.class);
+        com.example.railtracker.repository.StationRepository stRepo = mock(com.example.railtracker.repository.StationRepository.class);
+        ConcurrentMapCacheManager cacheManager = new ConcurrentMapCacheManager("train:live");
+
+        LocalDate today = LocalDate.of(2026, 12, 27);
+        LocalTime now = LocalTime.of(11, 46);
+        List<RouteStationDto> stops = List.of(
+                new RouteStationDto("KOLR", "Kolnur", 1, LocalTime.of(10, 39), LocalTime.of(10, 40), 1, 1, 1, "STOPPING", true, 18.50, 79.40, 209.2, 60.0),
+                new RouteStationDto("PDPL", "Peddapalli", 2, LocalTime.of(10, 49), LocalTime.of(10, 50), 1, 1, 1, "STOPPING", true, 18.61, 79.38, 222.9, 60.0),
+                new RouteStationDto("RGPM", "Raghavapuram", 3, LocalTime.of(10, 56), LocalTime.of(10, 56), 1, 1, 0, "PASS_THROUGH", false, 18.68, 79.42, 230.7, 60.0),
+                new RouteStationDto("RDM", "Ramgundam", 4, LocalTime.of(11, 4), LocalTime.of(11, 5), 1, 1, 1, "STOPPING", true, 18.75, 79.49, 240.5, 60.0),
+                new RouteStationDto("SKZR", "Sirpur Kaghaznagar", 5, LocalTime.of(13, 29), LocalTime.of(13, 30), 1, 1, 1, "STOPPING", true, 19.34, 79.48, 312.7, 60.0)
+        );
+        when(trainService.getTrainRoute("17033")).thenReturn(new TrainRouteDto(
+                "17033", "Singareni MEMU Express", "MEMU", "BDCR", "BPQ", 382, 420, "DAILY", null, stops
+        ));
+        cacheManager.getCache("train:live").put("17033_current", new TrainLiveStatusDto(
+                "17033", "Singareni MEMU Express", "RUNNING", "RGPM", "Raghavapuram", "RDM", "Ramgundam", 39,
+                18.68, 79.42, 0.0, 0.0, 230.7, "At Raghavapuram", LocalDateTime.now(),
+                List.of(new TrainLiveStatusDto.StationStatusDto("RGPM", "Raghavapuram", 3, "10:56", "10:56", "11:35", null, 39, "AT_STATION", true, null))
+        ));
+
+        Station sKolr = mkStation("KOLR", "Kolnur", "NSG5");
+        Station sPdpl = mkStation("PDPL", "Peddapalli", "NSG3");
+        Station sRdm = mkStation("RDM", "Ramgundam", "NSG3");
+        Station sSkzr = mkStation("SKZR", "Sirpur Kaghaznagar", "NSG4");
+
+        List<TrainStation> rows = new java.util.ArrayList<>();
+        // 10 competing behind trains right at KOLR->PDPL (would starve an un-fixed stale PDPL row!)
+        for (int i = 0; i < 10; i++) {
+            Train bh = mkTrain(String.valueOf(12800 + i), "Behind Exp " + i, "Express", "DAILY");
+            rows.add(mkTs(bh, sKolr, 1, LocalTime.of(11, 30 + (i % 5)), LocalTime.of(11, 31 + (i % 5))));
+            rows.add(mkTs(bh, sPdpl, 2, LocalTime.of(11, 40 + (i % 5)), LocalTime.of(11, 41 + (i % 5))));
+        }
+        // Stale DEPARTED PDPL (-81m, +30m late) train 22691 whose real schedule puts it at SKZR right now (11:45 AM)!
+        Train t22691 = mkTrain("22691", "Rajdhani", "Rajdhani", "DAILY");
+        rows.add(mkTs(t22691, sPdpl, 1, LocalTime.of(9, 55), LocalTime.of(9, 55)));
+        rows.add(mkTs(t22691, sSkzr, 2, LocalTime.of(11, 15), LocalTime.of(11, 15)));
+
+        when(tsRepo.findByStationCodesWithDetails(anyCollection())).thenReturn(rows);
+        when(stationService.getStationLiveBoard(eq("PDPL"), eq(4), eq("ALL"))).thenReturn(List.of(
+                new StationBoardTrainDto("22691", "Rajdhani", "Rajdhani", "DAILY", "SBC", "NZM",
+                        LocalTime.of(9, 55), LocalTime.of(9, 55), LocalTime.of(10, 25), LocalTime.of(10, 25), 30, "PASS_THROUGH", false, "DEPARTED", 1, 1, "1", "LHB")
+        ));
+        when(stationService.getStationLiveBoard(eq("RDM"), eq(4), eq("ALL"))).thenReturn(List.of());
+        when(trainService.getTrainLiveStatus("22691")).thenReturn(new TrainLiveStatusDto(
+                "22691", "Rajdhani", "RUNNING", "SKZR", "Sirpur Kaghaznagar", null, null, 30,
+                19.34, 79.48, 0.0, 0.0, 312.7, "At Sirpur Kaghaznagar", LocalDateTime.now(),
+                List.of(new TrainLiveStatusDto.StationStatusDto("SKZR", "Sirpur Kaghaznagar", 2, "11:15", "11:15", "11:45", null, 30, "AT_STATION", true, "1"))
+        ));
+        when(stRepo.findByStationCodeIn(anyCollection())).thenReturn(List.of());
+
+        TrainCorridorService svc = new TrainCorridorService(trainService, stationService, tsRepo, cacheManager, null, stRepo);
+        TrainCorridorDto dto = svc.getTrainCorridor("17033", "RGPM", 4, null, today, now);
+
+        verify(trainService, times(1)).getTrainLiveStatus("22691");
+        verify(trainService, atMost(8)).getTrainLiveStatus(anyString());
+        CorridorTrainDto raj = dto.trains().stream().filter(t -> "22691".equals(t.trainNumber())).findFirst().orElseThrow();
+        assertEquals("AHEAD", raj.relation());
+        assertEquals("LIVE_CACHE", raj.dataSource());
+        assertEquals("SKZR", raj.trackStationCode());
+    }
+
     private static Station sS5Stub(RouteStationDto s) {
         return mkStation(s.stationCode(), s.stationName(), "NSG6");
     }
