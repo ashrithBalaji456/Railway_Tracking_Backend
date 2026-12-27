@@ -3848,6 +3848,12 @@ Because RailRadar's public API has no pan-India bounding-box live stream, `Radar
 - **Fix (`overlayWarmTrainLiveCache`, `0` extra API calls):** Runs on `live-station` cache hits before `enrichLiveBoardWithDbRakeTypes(...)`, skipping full-cancelled and already-`DEPARTED` rows, calling `getCachedTrainLiveStatus(...)` + `resolveFromLiveDto(...)`, recomputing stale `expArr`/`expDep` when `delay` updates, and re-filtering/re-sorting only when a row changes.
 - **Verified:** Added `overlaysWarmTrainLiveCacheOntoCachedLiveStationBoardWithZeroExtraCalls`; **`67/67` passed** (`BoardAndJourneyDisruptionEnrichmentTest` `10/10`, `StationServiceLiveBoardReconciliationTest` `14/14`, `StationServiceRegressionAndQuotaTest` `21/21`, `TrainCorridorServiceTest` `22/22`).
 
+## 53. Real Elapsed Positioning, Redis Delay Persistence & `20`-Call Corridor Budget (`CacheConfig`, `TrainCorridorService`, Dec 27, 2026)
+- **Fixed `0.45` Midpoint Flip (`12724` vs `67771`):** `locateLiveTrainInWindow(...)` now passes `nowMin` into `computeElapsedSegmentFraction(..., false)` using strictly each nearby train's own live stop timestamps (`Math.abs` distance guard for `dirSign = -1`), falling back to `0.45` only when timestamps are missing — keeping fast `12724` (`0.90`) `AHEAD` of slower `67771` (`0.71`).
+- **Redis-Backed Survival Across Restarts (`CacheConfig.java`, `TrainCorridorService.java`):** Registered `corridor:delay` (`6h` TTL) and `corridor:cleared` (`30m` TTL) via `FallbackResilientCacheManager` with write-through & read-through from local `observedDelayCache` / `clearedCorridorProbeCache` so delay memory and cleared-probe suppressions survive Render restarts.
+- **Expanded Accuracy Budget (`<= 20` API Calls Max Cold, `0` Warm):** Raised `MAX_LIVE_TRAIN_PROBES` `8 → 18` (`12` daemon threads, `8s` timeout), `MAX_DEDICATED_DELAYED_PROBES` `1 → 5`, `MAX_SPARE_DELAYED_PROBES` `2 → 6`, `DELAYED_FALLBACK_MAX_MINS` `12h → 15h`, and `MAX_CORRIDOR_TRAINS` `20 → 24`.
+- **Verified:** Added `computesRealElapsedFractionForNearbyDepartedTrainsPersistsDelayInCacheAndProbesMultipleOverdueTrains`; **full Backend suite `165/165` green** (`TrainCorridorServiceTest` `23/23`).
+
 
 
 

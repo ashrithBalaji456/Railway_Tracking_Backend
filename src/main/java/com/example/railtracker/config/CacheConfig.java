@@ -84,6 +84,8 @@ public class CacheConfig implements CachingConfigurer {
         ttlByCache.put("journey:overlay", Duration.ofMinutes(15));
         ttlByCache.put("train:coaches", Duration.ofHours(24));
         ttlByCache.put("train:coaches:station", Duration.ofHours(24));
+        ttlByCache.put("corridor:delay", Duration.ofHours(6));
+        ttlByCache.put("corridor:cleared", Duration.ofMinutes(30));
 
         Map<String, RedisCacheConfiguration> cacheConfigurations = new HashMap<>();
         ttlByCache.forEach((name, ttl) -> cacheConfigurations.put(name, defaultCacheConfig.entryTtl(ttl)));

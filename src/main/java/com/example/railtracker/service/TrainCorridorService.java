@@ -44,11 +44,12 @@ public class TrainCorridorService {
     private static final ZoneId IST = ZoneId.of("Asia/Kolkata");
     private static final long HUB_CACHE_TTL_MS = 5 * 60 * 1000L;
     private static final long ERROR_COOLDOWN_MS = 60 * 1000L;
-    private static final int MAX_CORRIDOR_TRAINS = 20;
+    private static final int MAX_CORRIDOR_TRAINS = 24;
     private static final int MIN_BUCKET_TRAINS = 2; // Target >= 2 AHEAD, >= 2 BEHIND, >= 2 OPPOSITE (may be more, never less when available)
     private static final int MAX_EXPANSION_RADIUS = 25; // Hard safety cap per side (~250 km) during DB/cache expansion
     private static final int EXPANSION_STEP_STOPS = 4;
-    private static final int MAX_LIVE_TRAIN_PROBES = 8;
+    private static final int MAX_LIVE_TRAIN_PROBES = 18; // <= 2 boards + <= 18 probes = <= 20 API calls worst-case cold (0 warm)
+    private static final int LIVE_PROBE_THREADS = 12;
     private static final long JUNCTION_TOPOLOGY_TTL_MS = 24L * 60L * 60L * 1000L;
     private static final int MAX_JUNCTION_TOPOLOGY_ENTRIES = 1000;
 
@@ -56,13 +57,15 @@ public class TrainCorridorService {
     private record JunctionNeighbor(String code, String name, Double lat, Double lng, long trainCount) {}
 
     private final Map<String, CachedJunctionNeighbors> junctionTopologyCache = new ConcurrentHashMap<>();
-    private static final long LIVE_PROBE_TIMEOUT_SECONDS = 6L;
+    private static final long LIVE_PROBE_TIMEOUT_SECONDS = 8L;
     private static final int HUB_DEPARTED_MAX_MINS = 15;
     private static final int PROBE_LOOKBACK_MINS = 90;
     private static final int PROBE_LOOKAHEAD_MINS = 90;
-    private static final int MAX_SPARE_DELAYED_PROBES = 2;
-    private static final int MAX_DEDICATED_DELAYED_PROBES = 1; // Always reserve 1 of 8 slots for closest >90m overdue stopping train
-    private static final int DELAYED_FALLBACK_MAX_MINS = 12 * 60;
+    private static final int MAX_SPARE_DELAYED_PROBES = 6;
+    private static final int MAX_DEDICATED_DELAYED_PROBES = 5; // Reserve up to 5 of 18 slots for >90m overdue stopping trains
+    private static final int DELAYED_FALLBACK_MAX_MINS = 15 * 60;
+    private static final String CORRIDOR_DELAY_CACHE = "corridor:delay";
+    private static final String CORRIDOR_CLEARED_CACHE = "corridor:cleared";
     private static final long OBSERVED_DELAY_TTL_MS = 6L * 60L * 60L * 1000L;
     private static final int MAX_OBSERVED_DELAY_ENTRIES = 4000;
     private static final long CLEARED_PROBE_TTL_MS = 30L * 60L * 1000L;
@@ -73,6 +76,41 @@ public class TrainCorridorService {
 
     private final Map<String, ObservedDelay> observedDelayCache = new ConcurrentHashMap<>();
 
+    private Cache getCorridorCache(String name) {
+        if (cacheManager == null) return null;
+        try {
+            return cacheManager.getCache(name);
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    private void putPersistentDelay(String key, int delayMinutes) {
+        Cache cache = getCorridorCache(CORRIDOR_DELAY_CACHE);
+        if (cache == null) return;
+        try {
+            cache.put(key, delayMinutes);
+        } catch (Exception ignored) {}
+    }
+
+    private void evictPersistentDelay(String key) {
+        Cache cache = getCorridorCache(CORRIDOR_DELAY_CACHE);
+        if (cache == null) return;
+        try {
+            cache.evict(key);
+        } catch (Exception ignored) {}
+    }
+
+    private Integer getPersistentDelay(String key) {
+        Cache cache = getCorridorCache(CORRIDOR_DELAY_CACHE);
+        if (cache == null) return null;
+        try {
+            return cache.get(key, Integer.class);
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
     void recordObservedDelay(String trainNum, String originDate, Integer delayMinutes) {
         if (trainNum == null || trainNum.isBlank() || delayMinutes == null) return;
         boolean hasExplicitDate = originDate != null && !originDate.isBlank();
@@ -81,14 +119,16 @@ public class TrainCorridorService {
         long now = System.currentTimeMillis();
         if (delayMinutes < 30) {
             if (hasExplicitDate) {
-                // Store a 0 sentinel on this exact originDate so lookups don't fall through to a stale wildcard @* delay
+                // Store a 0 sentinel on this exact originDate (local + Redis) so lookups don't fall through to stale @*
                 if (observedDelayCache.size() >= MAX_OBSERVED_DELAY_ENTRIES) {
                     observedDelayCache.entrySet().removeIf(e -> now > e.getValue().expiresAtMs());
                     if (observedDelayCache.size() >= MAX_OBSERVED_DELAY_ENTRIES) observedDelayCache.clear();
                 }
                 observedDelayCache.put(key, new ObservedDelay(0, now + OBSERVED_DELAY_TTL_MS));
+                putPersistentDelay(key, 0);
             } else {
                 observedDelayCache.remove(key);
+                evictPersistentDelay(key);
             }
             return;
         }
@@ -99,6 +139,7 @@ public class TrainCorridorService {
             }
         }
         observedDelayCache.put(key, new ObservedDelay(delayMinutes, now + OBSERVED_DELAY_TTL_MS));
+        putPersistentDelay(key, delayMinutes);
     }
 
     private Integer getObservedDelayMinutes(String trainNum, String originDate) {
@@ -112,11 +153,22 @@ public class TrainCorridorService {
                 if (now <= od.expiresAtMs()) return od.delayMinutes() >= 30 ? od.delayMinutes() : null;
                 observedDelayCache.remove(key, od);
             }
+            Integer persisted = getPersistentDelay(key);
+            if (persisted != null) {
+                observedDelayCache.put(key, new ObservedDelay(persisted, now + OBSERVED_DELAY_TTL_MS));
+                return persisted >= 30 ? persisted : null;
+            }
         }
-        ObservedDelay wildcard = observedDelayCache.get(normT + "@*");
+        String wildKey = normT + "@*";
+        ObservedDelay wildcard = observedDelayCache.get(wildKey);
         if (wildcard != null) {
             if (now <= wildcard.expiresAtMs()) return wildcard.delayMinutes() >= 30 ? wildcard.delayMinutes() : null;
-            observedDelayCache.remove(normT + "@*", wildcard);
+            observedDelayCache.remove(wildKey, wildcard);
+        }
+        Integer persistedWild = getPersistentDelay(wildKey);
+        if (persistedWild != null) {
+            observedDelayCache.put(wildKey, new ObservedDelay(persistedWild, now + OBSERVED_DELAY_TTL_MS));
+            return persistedWild >= 30 ? persistedWild : null;
         }
         return null;
     }
@@ -126,8 +178,14 @@ public class TrainCorridorService {
         String runU = live.runStatus() != null ? live.runStatus().trim().toUpperCase() : "";
         if (Boolean.TRUE.equals(live.isCancelled()) || runU.contains("CANCEL")
                 || "COMPLETED".equals(runU) || "REACHED".equals(runU) || "TERMINATED".equals(runU)) {
-            if (live.startDate() != null) observedDelayCache.remove(norm(trainNum) + "@" + live.startDate());
-            observedDelayCache.remove(norm(trainNum) + "@*");
+            if (live.startDate() != null) {
+                String exactKey = norm(trainNum) + "@" + live.startDate();
+                observedDelayCache.remove(exactKey);
+                evictPersistentDelay(exactKey);
+            }
+            String wildKey = norm(trainNum) + "@*";
+            observedDelayCache.remove(wildKey);
+            evictPersistentDelay(wildKey);
             return;
         }
         recordObservedDelay(trainNum, live.startDate(), live.delayMinutes());
@@ -138,15 +196,24 @@ public class TrainCorridorService {
     private boolean isProbeCleared(String trainNum, String centerCode) {
         String key = norm(trainNum) + "@" + norm(centerCode);
         Long exp = clearedCorridorProbeCache.get(key);
-        if (exp == null) return false;
-        if (System.currentTimeMillis() > exp) {
+        if (exp != null) {
+            if (System.currentTimeMillis() <= exp) return true;
             clearedCorridorProbeCache.remove(key, exp);
-            return false;
         }
-        return true;
+        Cache cache = getCorridorCache(CORRIDOR_CLEARED_CACHE);
+        if (cache != null) {
+            try {
+                if (Boolean.TRUE.equals(cache.get(key, Boolean.class))) {
+                    clearedCorridorProbeCache.put(key, System.currentTimeMillis() + CLEARED_PROBE_TTL_MS);
+                    return true;
+                }
+            } catch (Exception ignored) {}
+        }
+        return false;
     }
 
     private void markProbeCleared(String trainNum, String centerCode) {
+        String key = norm(trainNum) + "@" + norm(centerCode);
         if (clearedCorridorProbeCache.size() >= MAX_CLEARED_PROBE_ENTRIES) {
             long now = System.currentTimeMillis();
             clearedCorridorProbeCache.entrySet().removeIf(e -> now > e.getValue());
@@ -154,12 +221,18 @@ public class TrainCorridorService {
                 clearedCorridorProbeCache.clear();
             }
         }
-        clearedCorridorProbeCache.put(norm(trainNum) + "@" + norm(centerCode), System.currentTimeMillis() + CLEARED_PROBE_TTL_MS);
+        clearedCorridorProbeCache.put(key, System.currentTimeMillis() + CLEARED_PROBE_TTL_MS);
+        Cache cache = getCorridorCache(CORRIDOR_CLEARED_CACHE);
+        if (cache != null) {
+            try {
+                cache.put(key, Boolean.TRUE);
+            } catch (Exception ignored) {}
+        }
     }
     private static final int SCHEDULE_LOOKBACK_MINS = 45;
     private static final int SCHEDULE_LOOKAHEAD_MINS = 90;
 
-    private final ExecutorService corridorProbeExecutor = Executors.newFixedThreadPool(MAX_LIVE_TRAIN_PROBES, r -> {
+    private final ExecutorService corridorProbeExecutor = Executors.newFixedThreadPool(LIVE_PROBE_THREADS, r -> {
         Thread t = new Thread(r, "corridor-live-probe");
         t.setDaemon(true);
         return t;
@@ -541,9 +614,9 @@ public class TrainCorridorService {
             if (ls != null) recordObservedPlatform(maxObservedPlatformByCode, sCode, ls.platform());
         }
 
-        // 5b. Parallel live position probes for top up to 8 uncached active corridor trains (2-min shared cache),
-        //     reserving up to 2 AHEAD same-dir + 2 BEHIND same-dir + 2 OPPOSITE (1 CROSSING + 1 CROSSED) first,
-        //     and shifting known RESCHEDULED trains (even 24h+ late) using their exact originDate.
+        // 5b. Parallel live position probes for top up to 18 uncached active corridor trains (2-min shared cache;
+        //     <= 2 boards + <= 18 probes = <= 20 API calls worst-case cold, 0 warm),
+        //     reserving up to 2 AHEAD + 2 BEHIND + 2 OPPOSITE + up to 5 overdue >90m stopping trains first.
         List<ProbeTarget> probeTargets = selectProbeCandidates(
                 warmScanNums, rowsByTrain, hubRowByTrain, hubCodeByTrain, warmLiveByTrain,
                 windowIdxByCode, currentLocalIdx, centerCode, todayIst, nowIst, nowMin,
@@ -559,7 +632,7 @@ public class TrainCorridorService {
                 if (pl == null) continue;
                 warmLiveByTrain.put(e.getKey(), pl);
                 recordObservedDelayFromLive(e.getKey(), pl);
-                if (isProbedTrainDoneOrOutside(pl, windowStops, windowIdxByCode)) {
+                if (isProbedTrainDoneOrOutside(pl, windowStops, windowIdxByCode, nowMin)) {
                     markProbeCleared(e.getKey(), centerCode);
                 }
                 if (pl.stations() != null) {
@@ -1243,7 +1316,7 @@ public class TrainCorridorService {
                     || "CANCELLED".equals(normalizeStatus(cachedLive.runStatus()))) {
                 return null;
             }
-            LivePlacement place = locateLiveTrainInWindow(cachedLive, windowStops, windowIdxByCode, dirSign);
+            LivePlacement place = locateLiveTrainInWindow(cachedLive, windowStops, windowIdxByCode, dirSign, nowMin);
             if (place != null) {
                 String relation = resolveRelation(dirSign, place.pos, ownPos);
                 Integer effectiveDelay = place.delayMinutes != null ? place.delayMinutes : cachedLive.delayMinutes();
@@ -1429,7 +1502,8 @@ public class TrainCorridorService {
             TrainLiveStatusDto live,
             List<RouteStationDto> windowStops,
             Map<String, Integer> windowIdxByCode,
-            int dirSign
+            int dirSign,
+            int nowMin
     ) {
         int latestConfirmedGlobalIdx = -1;
         int latestConfirmedWindowIdx = -1;
@@ -1508,7 +1582,10 @@ public class TrainCorridorService {
         if ("DEPARTED".equals(st)) {
             int nextIdx = latestConfirmedWindowIdx + dirSign;
             if (nextIdx >= 0 && nextIdx < windowStops.size()) {
-                pos = latestConfirmedWindowIdx + dirSign * 0.45;
+                double frac = computeElapsedSegmentFraction(
+                        latestLs, windowStops.get(latestConfirmedWindowIdx), windowStops.get(nextIdx),
+                        liveStops, nowMin, false);
+                pos = latestConfirmedWindowIdx + dirSign * frac;
                 nextCode = norm(windowStops.get(nextIdx).stationCode());
                 locLabel = sName + " – " + stationLabel(windowStops.get(nextIdx));
             } else {
@@ -1680,16 +1757,36 @@ public class TrainCorridorService {
             List<TrainLiveStatusDto.StationStatusDto> allLiveStops,
             int nowMin
     ) {
-        String depRaw = firstNonBlank(currentLs.actualDeparture(), currentLs.expectedDeparture());
+        return computeElapsedSegmentFraction(currentLs, currentStop, nextStop, allLiveStops, nowMin, true);
+    }
+
+    /**
+     * Computes real elapsed fraction [0.10..0.90] between currentStop and nextStop.
+     * For nearby trains (useRouteFallback=false), strictly uses that train's OWN live stop timestamps
+     * (never another train's schedule!) and falls back to 0.45 only when timestamps are missing.
+     */
+    private double computeElapsedSegmentFraction(
+            TrainLiveStatusDto.StationStatusDto currentLs,
+            RouteStationDto currentStop,
+            RouteStationDto nextStop,
+            List<TrainLiveStatusDto.StationStatusDto> allLiveStops,
+            int nowMin,
+            boolean useRouteFallback
+    ) {
+        String depRaw = useRouteFallback
+                ? firstNonBlank(currentLs.actualDeparture(), currentLs.expectedDeparture())
+                : firstNonBlank(currentLs.actualDeparture(), currentLs.expectedDeparture(), currentLs.scheduledDeparture());
         Integer depMin = parseClockMinutes(depRaw);
         if (depMin == null && currentLs.actualArrival() != null && !currentLs.actualArrival().isBlank()) {
             Integer arrAtCur = parseClockMinutes(currentLs.actualArrival());
             if (arrAtCur != null) {
-                int halt = currentStop.haltMinutes() != null && currentStop.haltMinutes() > 0 ? currentStop.haltMinutes() : 2;
+                int halt = (useRouteFallback && currentStop.haltMinutes() != null && currentStop.haltMinutes() > 0)
+                        ? currentStop.haltMinutes()
+                        : 2;
                 depMin = (arrAtCur + halt) % 1440;
             }
         }
-        if (depMin == null) {
+        if (depMin == null && useRouteFallback) {
             depMin = parseClockMinutes(firstNonBlank(formatLocalTime(currentStop.departureTime()),
                     formatLocalTime(currentStop.arrivalTime())));
         }
@@ -1697,25 +1794,29 @@ public class TrainCorridorService {
         String nextArrStr = null;
         for (TrainLiveStatusDto.StationStatusDto ls : allLiveStops) {
             if (norm(ls.stationCode()).equals(nextCode)) {
-                nextArrStr = firstNonBlank(ls.expectedArrival(), ls.actualArrival(),
-                        formatLocalTime(nextStop.arrivalTime()), formatLocalTime(nextStop.departureTime()));
+                nextArrStr = useRouteFallback
+                        ? firstNonBlank(ls.expectedArrival(), ls.actualArrival(),
+                                formatLocalTime(nextStop.arrivalTime()), formatLocalTime(nextStop.departureTime()))
+                        : firstNonBlank(ls.expectedArrival(), ls.actualArrival(),
+                                ls.scheduledArrival(), ls.expectedDeparture(), ls.scheduledDeparture());
                 break;
             }
         }
-        if (nextArrStr == null) {
+        if (nextArrStr == null && useRouteFallback) {
             nextArrStr = firstNonBlank(formatLocalTime(nextStop.arrivalTime()), formatLocalTime(nextStop.departureTime()));
         }
+        double fallback = useRouteFallback ? 0.35 : 0.45;
         Integer arrMin = parseClockMinutes(nextArrStr);
-        if (depMin == null || arrMin == null) return 0.35;
+        if (depMin == null || arrMin == null) return fallback;
 
         int span = arrMin - depMin;
         if (span < 0) span += 1440;
-        if (span <= 0 || span > 720) return 0.35;
+        if (span <= 0 || span > 720) return fallback;
 
-        // Guard against impossible speed (> 130 km/h) when crossing midnight without date metadata
+        // Guard against impossible speed (> 130 km/h) when crossing midnight without date metadata (direction-safe abs!)
         if (currentStop.distance() != null && nextStop.distance() != null) {
-            double segKm = nextStop.distance() - currentStop.distance();
-            if (segKm > 0 && (segKm / (span / 60.0)) > 130.0) return 0.35;
+            double segKm = Math.abs(nextStop.distance() - currentStop.distance());
+            if (segKm > 0 && (segKm / (span / 60.0)) > 130.0) return fallback;
         }
 
         int elapsed = nowMin - depMin;
@@ -1966,8 +2067,8 @@ public class TrainCorridorService {
             Integer bestIdx = null;
 
             if (warm != null) {
-                if (isProbedTrainDoneOrOutside(warm, windowStops, windowIdxByCode)) continue;
-                Integer located = locateWarmLiveIdx(warm, windowStops, windowIdxByCode);
+                if (isProbedTrainDoneOrOutside(warm, windowStops, windowIdxByCode, nowMin)) continue;
+                Integer located = locateWarmLiveIdx(warm, windowStops, windowIdxByCode, nowMin);
                 if (located != null) bestIdx = located;
             }
             Integer staleHubIdx = null;
@@ -2051,13 +2152,14 @@ public class TrainCorridorService {
     private Integer locateWarmLiveIdx(
             TrainLiveStatusDto warm,
             List<RouteStationDto> windowStops,
-            Map<String, Integer> windowIdxByCode
+            Map<String, Integer> windowIdxByCode,
+            int nowMin
     ) {
         String curr = norm(warm.currentStationCode());
         Integer idx = !curr.isEmpty() ? windowIdxByCode.get(curr) : null;
         if (idx != null) return idx;
-        LivePlacement mapped = locateLiveTrainInWindow(warm, windowStops, windowIdxByCode, +1);
-        if (mapped == null) mapped = locateLiveTrainInWindow(warm, windowStops, windowIdxByCode, -1);
+        LivePlacement mapped = locateLiveTrainInWindow(warm, windowStops, windowIdxByCode, +1, nowMin);
+        if (mapped == null) mapped = locateLiveTrainInWindow(warm, windowStops, windowIdxByCode, -1, nowMin);
         return mapped != null ? (int) Math.round(mapped.pos()) : null;
     }
 
@@ -2395,7 +2497,8 @@ public class TrainCorridorService {
     private boolean isProbedTrainDoneOrOutside(
             TrainLiveStatusDto live,
             List<RouteStationDto> windowStops,
-            Map<String, Integer> windowIdxByCode
+            Map<String, Integer> windowIdxByCode,
+            int nowMin
     ) {
         if (live == null) return false;
         String runU = live.runStatus() != null ? live.runStatus().trim().toUpperCase().replace('-', '_').replace(' ', '_') : "";
@@ -2406,8 +2509,8 @@ public class TrainCorridorService {
             return true;
         }
         if (live.stations() != null && !live.stations().isEmpty()) {
-            LivePlacement p = locateLiveTrainInWindow(live, windowStops, windowIdxByCode, +1);
-            LivePlacement pRev = locateLiveTrainInWindow(live, windowStops, windowIdxByCode, -1);
+            LivePlacement p = locateLiveTrainInWindow(live, windowStops, windowIdxByCode, +1, nowMin);
+            LivePlacement pRev = locateLiveTrainInWindow(live, windowStops, windowIdxByCode, -1, nowMin);
             return p == null && pRev == null && hasAnyConfirmedStopOutsideWindow(live, windowIdxByCode);
         }
         return false;

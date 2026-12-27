@@ -160,8 +160,8 @@ class TrainCorridorServiceTest {
         assertTrue(dto2.hubCacheHit());
         verify(stationService, times(1)).getStationLiveBoard(eq("CHZ"), eq(4), eq("ALL"));
         verify(stationService, times(1)).getStationLiveBoard(eq("BN"), eq(4), eq("ALL"));
-        // First + second calls probe at most 8 uncached candidates per request (0 when cached)
-        verify(trainService, atMost(16)).getTrainLiveStatus(anyString());
+        // First + second calls probe at most 18 uncached candidates per request (0 when cached)
+        verify(trainService, atMost(36)).getTrainLiveStatus(anyString());
     }
 
     @Test
@@ -637,8 +637,8 @@ class TrainCorridorServiceTest {
         verify(stationService, times(1)).getStationLiveBoard(eq("KZJ"), eq(4), eq("ALL"));
         verify(stationService, times(1)).getStationLiveBoard(eq("PDPL"), eq(4), eq("ALL"));
 
-        // 2) Live probe cap strictly enforced (<= 8 calls even with 10+ candidates)
-        verify(trainService, atMost(8)).getTrainLiveStatus(anyString());
+        // 2) Live probe cap strictly enforced (<= 18 calls; <= 2 boards + <= 18 probes = <= 20 max cold)
+        verify(trainService, atMost(18)).getTrainLiveStatus(anyString());
 
         // 3) 12721 placed cleanly between KZJ(0) and HSP(1) via KMPT — NOT dumped at KZJ or PINDLAI!
         CorridorTrainDto dakshin = dto.trains().stream().filter(t -> t.trainNumber().equals("12721")).findFirst().orElseThrow();
@@ -761,7 +761,7 @@ class TrainCorridorServiceTest {
         assertTrue(dto.trains().stream().anyMatch(t -> t.trainNumber().equals("17405") && "HUB_LIVE".equals(t.dataSource())));
 
         // 3) Both CROSSING (12722) and CROSSED (12724 at -75m) are GUARANTEED a live-probe slot (cap still <= 8!)
-        verify(trainService, atMost(8)).getTrainLiveStatus(anyString());
+        verify(trainService, atMost(18)).getTrainLiveStatus(anyString());
         verify(trainService, times(1)).getTrainLiveStatus("12722");
         verify(trainService, times(1)).getTrainLiveStatus("12724");
     }
@@ -1518,8 +1518,8 @@ class TrainCorridorServiceTest {
 
         TrainCorridorDto dto = svc.getTrainCorridor("12722", "MCI", 5, null, today, LocalTime.of(18, 22));
 
-        // Both caught with <= 8 total probes & 0 extra API calls!
-        verify(trainService, atMost(8)).getTrainLiveStatus(anyString());
+        // Both caught with <= 18 total probes & 0 extra API calls!
+        verify(trainService, atMost(18)).getTrainLiveStatus(anyString());
         assertTrue(dto.trains().stream().anyMatch(t -> "12163".equals(t.trainNumber()) && "LIVE_CACHE".equals(t.dataSource())),
                 "6h delay memory must promote 10h-late un-rescheduled 12163 into active live probes!");
         assertTrue(dto.trains().stream().anyMatch(t -> "17405".equals(t.trainNumber()) && "LIVE_CACHE".equals(t.dataSource())),
@@ -1714,7 +1714,7 @@ class TrainCorridorServiceTest {
         TrainCorridorDto dto = svc.getTrainCorridor("17033", "RGPM", 4, null, today, now);
 
         verify(trainService, times(1)).getTrainLiveStatus("22691");
-        verify(trainService, atMost(8)).getTrainLiveStatus(anyString());
+        verify(trainService, atMost(18)).getTrainLiveStatus(anyString());
         CorridorTrainDto raj = dto.trains().stream().filter(t -> "22691".equals(t.trainNumber())).findFirst().orElseThrow();
         assertEquals("AHEAD", raj.relation());
         assertEquals("LIVE_CACHE", raj.dataSource());
@@ -1782,6 +1782,112 @@ class TrainCorridorServiceTest {
         // 12951 was probed with unshifted schedule (no @* 480m shift pulling in yesterday's 16:08 run)
         verify(trainService, times(1)).getTrainLiveStatus("12951");
         verify(trainService, never()).getTrainLiveStatus(eq("12951"), anyString());
+    }
+
+    @Test
+    void computesRealElapsedFractionForNearbyDepartedTrainsPersistsDelayInCacheAndProbesMultipleOverdueTrains() {
+        // 1) 67771 (MEMU, RECH 12:30 -> BPA 12:47, ~0.71 at 12:42) vs 12724 (SF, RECH 12:26 -> BPA 12:33, ~0.90 at 12:42):
+        //    12724 must stay AHEAD of 67771 (NOT frozen at 0.45 BEHIND!), and opposite 17033 (BPA 12:37 -> RECH 12:53)
+        //    must move to ~0.31 along BPA -> RECH.
+        // 2) corridor:delay survives a brand-new TrainCorridorService instance (simulating Render restart!).
+        // 3) 3 simultaneously overdue (>90m) un-rescheduled stopping trains are ALL probed under MAX_DEDICATED_DELAYED_PROBES=5.
+        TrainService trainService = mock(TrainService.class);
+        StationService stationService = mock(StationService.class);
+        TrainStationRepository tsRepo = mock(TrainStationRepository.class);
+        com.example.railtracker.repository.StationRepository stRepo = mock(com.example.railtracker.repository.StationRepository.class);
+        ConcurrentMapCacheManager cacheManager = new ConcurrentMapCacheManager("train:live", "corridor:delay", "corridor:cleared");
+
+        LocalDate today = LocalDate.of(2026, 12, 27);
+        LocalTime now = LocalTime.of(12, 42);
+        List<RouteStationDto> stops = List.of(
+                new RouteStationDto("RECH", "Rechni Road", 1, LocalTime.of(11, 29), LocalTime.of(11, 30), 1, 1, 1, "STOPPING", true, 19.16, 79.48, 46.0, 60.0),
+                new RouteStationDto("BPA", "Belampalli", 2, LocalTime.of(11, 39), LocalTime.of(11, 40), 1, 1, 1, "STOPPING", true, 19.07, 79.49, 56.5, 60.0),
+                new RouteStationDto("MCI", "Mancheral", 3, LocalTime.of(12, 4), LocalTime.of(12, 5), 1, 1, 1, "STOPPING", true, 18.87, 79.44, 76.2, 60.0)
+        );
+        when(trainService.getTrainRoute("67771")).thenReturn(new TrainRouteDto(
+                "67771", "Sirpur Town - Karimnagar MEMU", "MEMU", "SRUR", "KRMR", 120, 180, "DAILY", null, stops
+        ));
+        cacheManager.getCache("train:live").put("67771_current", new TrainLiveStatusDto(
+                "67771", "Sirpur Town - Karimnagar MEMU", "RUNNING", "RECH", "Rechni Road", "BPA", "Belampalli", 60,
+                19.16, 79.48, 0.0, 0.0, 46.0, "Departed Rechni Road", LocalDateTime.now(),
+                List.of(
+                        new TrainLiveStatusDto.StationStatusDto("RECH", "Rechni Road", 1, "11:29", "11:30", "12:29", "12:30", 60, "DEPARTED", true, "1"),
+                        new TrainLiveStatusDto.StationStatusDto("BPA", "Belampalli", 2, "11:39", "11:40", null, null, 67, "UPCOMING", true, "1", "12:47", "12:48", true)
+                )
+        ));
+        cacheManager.getCache("train:live").put("12724_current", new TrainLiveStatusDto(
+                "12724", "Telangana Express", "RUNNING", "RECH", "Rechni Road", "BPA", "Belampalli", 29,
+                19.16, 79.48, 95.0, 0.0, 900.0, "Passed Rechni Road", LocalDateTime.now(),
+                List.of(
+                        new TrainLiveStatusDto.StationStatusDto("RECH", "Rechni Road", 1, "11:57", "11:57", "12:26", "12:26", 29, "DEPARTED", false, null),
+                        new TrainLiveStatusDto.StationStatusDto("BPA", "Belampalli", 2, "12:04", "12:05", null, null, 29, "UPCOMING", true, "2", "12:33", "12:34", true)
+                )
+        ));
+        cacheManager.getCache("train:live").put("17033_current", new TrainLiveStatusDto(
+                "17033", "Singareni MEMU", "RUNNING", "BPA", "Belampalli", "RECH", "Rechni Road", 7,
+                19.07, 79.49, 55.0, 0.0, 274.0, "Departed Belampalli", LocalDateTime.now(),
+                List.of(
+                        new TrainLiveStatusDto.StationStatusDto("BPA", "Belampalli", 1, "12:29", "12:30", "12:36", "12:37", 7, "DEPARTED", true, "1"),
+                        new TrainLiveStatusDto.StationStatusDto("RECH", "Rechni Road", 2, "12:46", "12:46", null, null, 7, "UPCOMING", false, null, "12:53", "12:53", true)
+                )
+        ));
+
+        Station sRech = mkStation("RECH", "Rechni Road", "NSG6");
+        Station sBpa = mkStation("BPA", "Belampalli", "NSG5");
+        Station sMci = mkStation("MCI", "Mancheral", "NSG4");
+        Train t12724 = mkTrain("12724", "Telangana Express", "Superfast", "DAILY");
+        Train t17033 = mkTrain("17033", "Singareni MEMU", "MEMU", "DAILY");
+        Train t22647 = mkTrain("22647", "TVCN North SF", "Superfast", "DAILY");
+        Train tLate1 = mkTrain("17401", "Late Exp 1", "Express", "DAILY");
+        Train tLate2 = mkTrain("17402", "Late Exp 2", "Express", "DAILY");
+
+        when(tsRepo.findByStationCodesWithDetails(anyCollection())).thenReturn(List.of(
+                mkTs(t12724, sRech, 1, LocalTime.of(11, 57), LocalTime.of(11, 57)),
+                mkTs(t12724, sBpa, 2, LocalTime.of(12, 4), LocalTime.of(12, 5)),
+                mkTs(t17033, sBpa, 1, LocalTime.of(12, 29), LocalTime.of(12, 30)),
+                mkTs(t17033, sRech, 2, LocalTime.of(12, 46), LocalTime.of(12, 46)),
+                // 3 overdue un-rescheduled stopping trains (>90m late)
+                mkTs(t22647, sBpa, 1, LocalTime.of(10, 4), LocalTime.of(10, 5)),
+                mkTs(t22647, sMci, 2, LocalTime.of(10, 19), LocalTime.of(10, 20)),
+                mkTs(tLate1, sBpa, 1, LocalTime.of(9, 45), LocalTime.of(9, 46)),
+                mkTs(tLate1, sMci, 2, LocalTime.of(10, 0), LocalTime.of(10, 1)),
+                mkTs(tLate2, sBpa, 1, LocalTime.of(9, 30), LocalTime.of(9, 31)),
+                mkTs(tLate2, sMci, 2, LocalTime.of(9, 45), LocalTime.of(9, 46))
+        ));
+        when(stationService.getStationLiveBoard(anyString(), eq(4), eq("ALL"))).thenReturn(List.of());
+        when(stRepo.findByStationCodeIn(anyCollection())).thenReturn(List.of());
+
+        when(trainService.getTrainLiveStatus("22647")).thenReturn(new TrainLiveStatusDto(
+                "22647", "TVCN North SF", "RUNNING", "MCI", "Mancheral", null, null, 140,
+                18.87, 79.44, 0.0, 0.0, 900.0, "At Mancheral", LocalDateTime.now(),
+                List.of(new TrainLiveStatusDto.StationStatusDto("MCI", "Mancheral", 2, "10:19", "10:20", "12:39", null, 140, "AT_STATION", true, "2"))
+        ));
+        when(trainService.getTrainLiveStatus("17401")).thenReturn(null);
+        when(trainService.getTrainLiveStatus("17402")).thenReturn(null);
+
+        // Simulate Render restart: record 22647 delay in svc1, then create a brand-new svc2 sharing cacheManager (Redis)!
+        TrainCorridorService svc1 = new TrainCorridorService(trainService, stationService, tsRepo, cacheManager, null, stRepo);
+        svc1.recordObservedDelay("22647", today.toString(), 140);
+
+        TrainCorridorService svc2 = new TrainCorridorService(trainService, stationService, tsRepo, cacheManager, null, stRepo);
+        TrainCorridorDto dto = svc2.getTrainCorridor("67771", "RECH", 4, null, today, now);
+
+        CorridorTrainDto own = dto.trains().stream().filter(t -> "67771".equals(t.trainNumber())).findFirst().orElseThrow();
+        CorridorTrainDto tel = dto.trains().stream().filter(t -> "12724".equals(t.trainNumber())).findFirst().orElseThrow();
+        CorridorTrainDto memuOpp = dto.trains().stream().filter(t -> "17033".equals(t.trainNumber())).findFirst().orElseThrow();
+        CorridorTrainDto tvcn = dto.trains().stream().filter(t -> "22647".equals(t.trainNumber())).findFirst().orElseThrow();
+
+        // 12724 (elapsed > own) must be AHEAD, NOT flipped to BEHIND at 0.45!
+        assertEquals("AHEAD", tel.relation(), "Fast 12724 must stay AHEAD of slower 67771 using real elapsed progress!");
+        assertTrue(tel.corridorPos() > own.corridorPos(), "12724 pos=" + tel.corridorPos() + " must exceed 67771 pos=" + own.corridorPos());
+        // 17033 opposite departed BPA 5m of 16m ago -> ~0.69 (1.0 - 0.31), NOT frozen at 0.55!
+        assertEquals(1.0 - (5.0 / 16.0), memuOpp.corridorPos(), 0.05);
+        // 22647 persisted via corridor:delay survives restart & all 3 overdue trains are probed!
+        assertEquals("LIVE_CACHE", tvcn.dataSource());
+        verify(trainService, times(1)).getTrainLiveStatus("22647");
+        verify(trainService, times(1)).getTrainLiveStatus("17401");
+        verify(trainService, times(1)).getTrainLiveStatus("17402");
+        assertEquals(Integer.valueOf(140), cacheManager.getCache("corridor:delay").get("22647@" + today, Integer.class));
     }
 
     private static Station sS5Stub(RouteStationDto s) {
