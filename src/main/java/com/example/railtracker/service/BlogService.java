@@ -11,7 +11,15 @@ public interface BlogService {
     List<BlogArticleDTO> getFeaturedArticles();
     List<String> getCategories();
     List<BlogTipDTO> getTipsForArticle(String slug);
+    default List<BlogTipDTO> getTipsForArticle(String slug, String authenticatedUsername) {
+        return getTipsForArticle(slug);
+    }
     BlogTipDTO addTip(String slug, BlogTipDTO tipDTO);
+    default BlogTipDTO addTip(String slug, BlogTipDTO tipDTO, String authenticatedUsername) {
+        return addTip(slug, tipDTO);
+    }
     BlogTipDTO likeTip(String slug, String tipId);
+    default BlogTipDTO likeTip(String slug, String tipId, String authenticatedUsername) {
+        return likeTip(slug, tipId);
+    }
 }
-

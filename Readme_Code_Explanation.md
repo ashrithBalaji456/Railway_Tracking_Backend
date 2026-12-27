@@ -3865,6 +3865,12 @@ Because RailRadar's public API has no pan-India bounding-box live stream, `Radar
 - **Single-Spur Grouping + Majority Vote:** Keeps `neighborCode` for grouping and geographic bearing so all live trains traversing `Howrah Cabin` stay on one steel spur while voting the most frequent real passenger station beyond it (e.g., `Liluah side`), leaving normal names untouched and skipping empty technical structural stubs (`0` live trains).
 - **Verified:** Added `replacesTechnicalCabinBranchNamesWithReadablePassengerStationAndSkipsEmptyBulbStubs`; **`TrainCorridorServiceTest` `26/26` green** (`168/168` total).
 
+## 56. Per-User PostgreSQL Cloud Sync & Guest-Safe Data Isolation (Dec 27, 2026)
+- **New Entities & Repositories (`ddl-auto: update`):** Added `User.preferredLanguage` (`length = 10`), `BlogTipEntity` (`blog_tips`), `BlogTipLikeEntity` (`blog_tip_likes`, unique `(tipId, username)`), `RailAiMessageEntity` (`railai_messages`, indexed `(user_id, createdAt)`), `UserBookmarkEntity` (`user_bookmarks`, unique `(user_id, articleSlug)`), and `UserPnrHistoryEntity` (`user_pnr_history`, unique `(user_id, pnr)`), plus their Spring Data JPA repositories.
+- **Strictly Authenticated Cloud Sync (`UserAccountDataController`):** `/api/v1/user/**` (`settings`, `bookmarks`, `pnr-history`, `railai/history`) is locked by `.anyRequest().authenticated()` and scoped solely to `principal.getName()`.
+- **Guest-Safe Persistence & Ownership Guards:** `RailAiController` saves chat turns only when `principal != null`; `BlogServiceImpl` persists tips/likes (with deterministic `seed-*` IDs for one-time DB seeding) while `BlogController` returns `401` on anonymous tip creation and locks author fields to `principal.getName()`; `NotificationPreferencesController` (`GET`/`PUT /preferences`, `GET /active-reminders`) and `PnrReminderController` (`GET /reminders`) enforce `403` on cross-account access and on guest queries targeting registered account emails while keeping pure guest emails working.
+- **Verified:** Added `UserDataIsolationAndPersistenceTest`; **full Backend suite `170/170` passed** (`0` failures, `0` errors across `30` suites).
+
 
 
 

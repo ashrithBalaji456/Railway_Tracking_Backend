@@ -59,27 +59,36 @@ public class BlogController {
     }
 
     @GetMapping("/{slug}/tips")
-    public ResponseEntity<ApiResponse<List<BlogTipDTO>>> getArticleTips(@PathVariable String slug) {
-        List<BlogTipDTO> tips = blogService.getTipsForArticle(slug);
+    public ResponseEntity<ApiResponse<List<BlogTipDTO>>> getArticleTips(
+            @PathVariable String slug,
+            Principal principal) {
+        String username = (principal != null && principal.getName() != null) ? principal.getName() : null;
+        List<BlogTipDTO> tips = blogService.getTipsForArticle(slug, username);
         return ResponseEntity.ok(ApiResponse.success("Passenger tips retrieved successfully", tips));
     }
 
     @PostMapping("/{slug}/tips")
     public ResponseEntity<ApiResponse<BlogTipDTO>> addArticleTip(
             @PathVariable String slug,
-            @RequestBody BlogTipDTO tipDTO) {
+            @RequestBody BlogTipDTO tipDTO,
+            Principal principal) {
+        if (principal == null || principal.getName() == null || principal.getName().isBlank()) {
+            return ResponseEntity.status(401).body(ApiResponse.error("Please sign in to share a travel tip"));
+        }
         if (tipDTO.tipText() == null || tipDTO.tipText().trim().isEmpty()) {
             return ResponseEntity.badRequest().body(ApiResponse.error("Tip text cannot be empty"));
         }
-        BlogTipDTO created = blogService.addTip(slug, tipDTO);
+        BlogTipDTO created = blogService.addTip(slug, tipDTO, principal.getName());
         return ResponseEntity.ok(ApiResponse.success("Passenger tip shared successfully", created));
     }
 
     @PostMapping("/{slug}/tips/{tipId}/like")
     public ResponseEntity<ApiResponse<BlogTipDTO>> likeArticleTip(
             @PathVariable String slug,
-            @PathVariable String tipId) {
-        BlogTipDTO updated = blogService.likeTip(slug, tipId);
+            @PathVariable String tipId,
+            Principal principal) {
+        String username = (principal != null && principal.getName() != null) ? principal.getName() : null;
+        BlogTipDTO updated = blogService.likeTip(slug, tipId, username);
         if (updated != null) {
             return ResponseEntity.ok(ApiResponse.success("Tip upvoted", updated));
         }

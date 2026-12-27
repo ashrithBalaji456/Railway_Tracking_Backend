@@ -2,13 +2,24 @@ package com.example.railtracker.service.impl;
 
 import com.example.railtracker.dto.BlogArticleDTO;
 import com.example.railtracker.dto.BlogTipDTO;
+import com.example.railtracker.entity.BlogTipEntity;
+import com.example.railtracker.entity.BlogTipLikeEntity;
+import com.example.railtracker.repository.BlogTipLikeRepository;
+import com.example.railtracker.repository.BlogTipRepository;
 import com.example.railtracker.service.BlogService;
+import jakarta.annotation.PostConstruct;
 import java.time.LocalDateTime;
+import java.util.HashSet;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -19,13 +30,55 @@ import java.util.stream.Collectors;
 @Service
 public class BlogServiceImpl implements BlogService {
 
+    private static final Logger log = LoggerFactory.getLogger(BlogServiceImpl.class);
+
     private final List<BlogArticleDTO> articles = new ArrayList<>();
     private final Map<String, List<BlogTipDTO>> tipsMap = new ConcurrentHashMap<>();
+
+    @Autowired(required = false)
+    private BlogTipRepository blogTipRepository;
+
+    @Autowired(required = false)
+    private BlogTipLikeRepository blogTipLikeRepository;
 
     public BlogServiceImpl() {
         loadExternalStories("himachal_stories.json");
         initArticles();
         initTips();
+    }
+
+    @PostConstruct
+    public void seedTipsIntoDatabaseIfMissing() {
+        if (blogTipRepository == null) return;
+        try {
+            if (blogTipRepository.count() > 0) return;
+            List<BlogTipEntity> seeds = new ArrayList<>();
+            for (Map.Entry<String, List<BlogTipDTO>> entry : tipsMap.entrySet()) {
+                int idx = 0;
+                for (BlogTipDTO dto : entry.getValue()) {
+                    idx++;
+                    BlogTipEntity ent = new BlogTipEntity();
+                    ent.setId("seed-" + entry.getKey() + "-" + idx);
+                    ent.setArticleSlug(entry.getKey());
+                    ent.setOwnerUsername(null);
+                    ent.setAuthorName(dto.authorName());
+                    ent.setAuthorHandle(dto.authorHandle());
+                    ent.setCategory(dto.category());
+                    ent.setTipText(dto.tipText());
+                    ent.setPhotoUrl(dto.photoUrl());
+                    ent.setTravelDate(dto.travelDate());
+                    ent.setLikesCount(dto.likesCount());
+                    ent.setCreatedAt(dto.createdAt() != null ? dto.createdAt() : LocalDateTime.now());
+                    seeds.add(ent);
+                }
+            }
+            if (!seeds.isEmpty()) {
+                blogTipRepository.saveAll(seeds);
+                log.info("Seeded {} initial blog tips into PostgreSQL", seeds.size());
+            }
+        } catch (Exception e) {
+            log.warn("Skipped initial blog tip DB seeding: {}", e.getMessage());
+        }
     }
 
     private void loadExternalStories(String resourceName) {
@@ -599,23 +652,72 @@ public class BlogServiceImpl implements BlogService {
 
     @Override
     public List<BlogTipDTO> getTipsForArticle(String slug) {
+        return getTipsForArticle(slug, null);
+    }
+
+    @Override
+    public List<BlogTipDTO> getTipsForArticle(String slug, String authenticatedUsername) {
+        if (blogTipRepository != null) {
+            List<BlogTipEntity> entities = blogTipRepository.findByArticleSlugOrderByCreatedAtDesc(slug);
+            Set<String> likedIds = new HashSet<>();
+            if (authenticatedUsername != null && !authenticatedUsername.isBlank()
+                    && blogTipLikeRepository != null && !entities.isEmpty()) {
+                List<String> ids = entities.stream().map(BlogTipEntity::getId).toList();
+                for (BlogTipLikeEntity like : blogTipLikeRepository.findByUsernameAndTipIdIn(authenticatedUsername.trim(), ids)) {
+                    likedIds.add(like.getTipId());
+                }
+            }
+            return entities.stream()
+                    .map(e -> toTipDto(e, likedIds.contains(e.getId())))
+                    .toList();
+        }
         return tipsMap.getOrDefault(slug, Collections.emptyList());
     }
 
     @Override
     public BlogTipDTO addTip(String slug, BlogTipDTO tip) {
+        return addTip(slug, tip, null);
+    }
+
+    @Override
+    @Transactional
+    public BlogTipDTO addTip(String slug, BlogTipDTO tip, String authenticatedUsername) {
+        String cleanUser = (authenticatedUsername != null && !authenticatedUsername.isBlank())
+                ? authenticatedUsername.trim()
+                : null;
+        String authorName = cleanUser != null
+                ? cleanUser
+                : ((tip.authorName() != null && !tip.authorName().isBlank()) ? tip.authorName().trim() : "Fellow Traveler");
+        String authorHandle = cleanUser != null
+                ? ("@" + cleanUser.toLowerCase().replaceAll("\\s+", "_"))
+                : ((tip.authorHandle() != null && !tip.authorHandle().isBlank()) ? tip.authorHandle().trim() : "@rail_passenger");
+        String category = (tip.category() != null && !tip.category().isBlank()) ? tip.category().trim() : "General Tip";
+        String travelDate = (tip.travelDate() != null && !tip.travelDate().isBlank())
+                ? tip.travelDate().trim()
+                : LocalDateTime.now().toLocalDate().toString();
         String tipId = UUID.randomUUID().toString();
+        LocalDateTime now = LocalDateTime.now();
+
+        if (blogTipRepository != null) {
+            BlogTipEntity ent = new BlogTipEntity();
+            ent.setId(tipId);
+            ent.setArticleSlug(slug);
+            ent.setOwnerUsername(cleanUser);
+            ent.setAuthorName(authorName);
+            ent.setAuthorHandle(authorHandle);
+            ent.setCategory(category);
+            ent.setTipText(tip.tipText().trim());
+            ent.setPhotoUrl(tip.photoUrl());
+            ent.setTravelDate(travelDate);
+            ent.setLikesCount(0);
+            ent.setCreatedAt(now);
+            BlogTipEntity saved = blogTipRepository.save(ent);
+            return toTipDto(saved, false);
+        }
+
         BlogTipDTO newTip = new BlogTipDTO(
-            tipId,
-            slug,
-            (tip.authorName() != null && !tip.authorName().isBlank()) ? tip.authorName() : "Fellow Traveler",
-            (tip.authorHandle() != null && !tip.authorHandle().isBlank()) ? tip.authorHandle() : "@rail_passenger",
-            (tip.category() != null && !tip.category().isBlank()) ? tip.category() : "General Tip",
-            tip.tipText(),
-            tip.photoUrl(),
-            (tip.travelDate() != null && !tip.travelDate().isBlank()) ? tip.travelDate() : LocalDateTime.now().toLocalDate().toString(),
-            0,
-            LocalDateTime.now()
+            tipId, slug, authorName, authorHandle, category,
+            tip.tipText(), tip.photoUrl(), travelDate, 0, now, false
         );
         tipsMap.computeIfAbsent(slug, k -> new CopyOnWriteArrayList<>()).add(0, newTip);
         return newTip;
@@ -623,6 +725,31 @@ public class BlogServiceImpl implements BlogService {
 
     @Override
     public BlogTipDTO likeTip(String slug, String tipId) {
+        return likeTip(slug, tipId, null);
+    }
+
+    @Override
+    @Transactional
+    public BlogTipDTO likeTip(String slug, String tipId, String authenticatedUsername) {
+        if (blogTipRepository != null) {
+            Optional<BlogTipEntity> opt = blogTipRepository.findByIdAndArticleSlug(tipId, slug);
+            if (opt.isEmpty()) return null;
+            BlogTipEntity ent = opt.get();
+            String cleanUser = (authenticatedUsername != null && !authenticatedUsername.isBlank())
+                    ? authenticatedUsername.trim()
+                    : null;
+            if (cleanUser != null && blogTipLikeRepository != null) {
+                if (blogTipLikeRepository.existsByTipIdAndUsername(tipId, cleanUser)) {
+                    return toTipDto(ent, true);
+                }
+                blogTipLikeRepository.save(new BlogTipLikeEntity(tipId, cleanUser, LocalDateTime.now()));
+                ent.setLikesCount(ent.getLikesCount() + 1);
+                return toTipDto(blogTipRepository.save(ent), true);
+            }
+            // Guest like (no account): increments persisted count cleanly
+            ent.setLikesCount(ent.getLikesCount() + 1);
+            return toTipDto(blogTipRepository.save(ent), true);
+        }
         List<BlogTipDTO> tips = tipsMap.get(slug);
         if (tips == null) return null;
         for (int i = 0; i < tips.size(); i++) {
@@ -638,12 +765,29 @@ public class BlogServiceImpl implements BlogService {
                     existing.photoUrl(),
                     existing.travelDate(),
                     existing.likesCount() + 1,
-                    existing.createdAt()
+                    existing.createdAt(),
+                    true
                 );
                 tips.set(i, updated);
                 return updated;
             }
         }
         return null;
+    }
+
+    private static BlogTipDTO toTipDto(BlogTipEntity e, boolean userLiked) {
+        return new BlogTipDTO(
+                e.getId(),
+                e.getArticleSlug(),
+                e.getAuthorName(),
+                e.getAuthorHandle(),
+                e.getCategory(),
+                e.getTipText(),
+                e.getPhotoUrl(),
+                e.getTravelDate(),
+                e.getLikesCount(),
+                e.getCreatedAt(),
+                userLiked
+        );
     }
 }

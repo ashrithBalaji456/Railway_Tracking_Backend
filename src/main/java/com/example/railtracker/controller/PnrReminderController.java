@@ -112,19 +112,31 @@ public class PnrReminderController {
     public ResponseEntity<ApiResponse<List<TravelReminderResponse>>> getUserReminders(
             @RequestParam(required = false) String email,
             Principal principal) {
-
-        String targetEmail = email;
-        if ((targetEmail == null || targetEmail.isBlank()) && principal != null) {
-            targetEmail = userRepository.findByUsername(principal.getName())
+        String cleanSupplied = (email != null && !email.isBlank()) ? email.trim().toLowerCase() : null;
+        String targetEmail;
+        if (principal != null && principal.getName() != null && !principal.getName().isBlank()) {
+            String accountEmail = userRepository.findByUsername(principal.getName())
                     .map(User::getEmail)
+                    .map(e -> e != null ? e.trim().toLowerCase() : null)
                     .orElse(null);
+            if (accountEmail == null) {
+                return ResponseEntity.status(401).body(ApiResponse.error("Unauthorized"));
+            }
+            if (cleanSupplied != null && !cleanSupplied.equalsIgnoreCase(accountEmail)) {
+                return ResponseEntity.status(403).body(ApiResponse.error("Cannot view another user's reminders"));
+            }
+            targetEmail = accountEmail;
+        } else {
+            if (cleanSupplied == null) {
+                return ResponseEntity.ok(ApiResponse.success(List.of()));
+            }
+            if (userRepository.findByEmailIgnoreCase(cleanSupplied).isPresent()) {
+                return ResponseEntity.status(403).body(ApiResponse.error("Please sign in to view this account's reminders"));
+            }
+            targetEmail = cleanSupplied;
         }
 
-        if (targetEmail == null || targetEmail.isBlank()) {
-            return ResponseEntity.ok(ApiResponse.success(List.of()));
-        }
-
-        List<TravelReminderResponse> list = reminderRepository.findByEmailOrderByTravelDateDesc(targetEmail.trim().toLowerCase())
+        List<TravelReminderResponse> list = reminderRepository.findByEmailOrderByTravelDateDesc(targetEmail)
                 .stream()
                 .map(r -> new TravelReminderResponse(
                         r.getId(),

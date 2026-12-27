@@ -3,12 +3,15 @@ package com.example.railtracker.controller;
 import com.example.railtracker.dto.NotificationPreferencesRequest;
 import com.example.railtracker.dto.NotificationPreferencesResponse;
 import com.example.railtracker.entity.TravelReminder;
+import com.example.railtracker.entity.User;
 import com.example.railtracker.entity.UserNotificationPreferences;
 import com.example.railtracker.repository.TravelReminderRepository;
 import com.example.railtracker.repository.UserNotificationPreferencesRepository;
+import com.example.railtracker.repository.UserRepository;
 import jakarta.validation.Valid;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
@@ -30,6 +33,9 @@ public class NotificationPreferencesController {
     private final UserNotificationPreferencesRepository preferencesRepository;
     private final TravelReminderRepository travelReminderRepository;
 
+    @Autowired(required = false)
+    private UserRepository userRepository;
+
     public NotificationPreferencesController(
             UserNotificationPreferencesRepository preferencesRepository,
             TravelReminderRepository travelReminderRepository) {
@@ -37,27 +43,53 @@ public class NotificationPreferencesController {
         this.travelReminderRepository = travelReminderRepository;
     }
 
+    /**
+     * Enforces account isolation while preserving guest functionality:
+     * - Signed-in users can ONLY access/modify their own account email (403 on mismatch).
+     * - Unauthenticated guests CANNOT read/overwrite an email owned by a registered user account (403).
+     * Returns Optional.empty() when forbidden; otherwise returns the normalized authorized email (or null if none).
+     */
+    private Optional<String> resolveAuthorizedEmail(String suppliedEmail, Principal principal) {
+        String cleanSupplied = (suppliedEmail != null && !suppliedEmail.isBlank())
+                ? suppliedEmail.trim().toLowerCase()
+                : null;
+        if (principal != null && principal.getName() != null && !principal.getName().isBlank()) {
+            String accountEmail = null;
+            if (userRepository != null) {
+                accountEmail = userRepository.findByUsername(principal.getName())
+                        .map(User::getEmail)
+                        .map(e -> e != null ? e.trim().toLowerCase() : null)
+                        .orElse(null);
+            }
+            if (accountEmail == null) {
+                accountEmail = principal.getName().trim().toLowerCase();
+            }
+            if (cleanSupplied != null && !cleanSupplied.equalsIgnoreCase(accountEmail)) {
+                return Optional.empty();
+            }
+            return Optional.of(accountEmail);
+        }
+        // Guest caller: block access to any email registered to a real user account
+        if (cleanSupplied != null && userRepository != null && userRepository.findByEmailIgnoreCase(cleanSupplied).isPresent()) {
+            return Optional.empty();
+        }
+        return Optional.ofNullable(cleanSupplied);
+    }
+
     @GetMapping("/preferences")
     public ResponseEntity<NotificationPreferencesResponse> getPreferences(
             @RequestParam(required = false) String email,
             Principal principal) {
-        String effectiveEmail = (email != null && !email.isBlank())
-                ? email.trim()
-                : (principal != null ? principal.getName() : null);
-
-        if (effectiveEmail == null || effectiveEmail.isBlank()) {
+        if ((email == null || email.isBlank()) && principal == null) {
             return ResponseEntity.ok(new NotificationPreferencesResponse(
-                    null,
-                    "",
-                    null,
-                    "",
-                    true,
-                    15,
-                    true,
-                    true,
-                    LocalDateTime.now(IST_ZONE)
+                    null, "", null, "", true, 15, true, true, LocalDateTime.now(IST_ZONE)
             ));
         }
+        Optional<String> authEmail = resolveAuthorizedEmail(email, principal);
+        if (authEmail.isEmpty()) {
+            return ResponseEntity.status(403).build();
+        }
+        String effectiveEmail = authEmail.get();
 
         Optional<UserNotificationPreferences> existing = preferencesRepository.findByEmailIgnoreCase(effectiveEmail);
         if (existing.isPresent()) {
@@ -83,13 +115,14 @@ public class NotificationPreferencesController {
     public ResponseEntity<NotificationPreferencesResponse> updatePreferences(
             @Valid @RequestBody NotificationPreferencesRequest req,
             Principal principal) {
-        String effectiveEmail = (req.email() != null && !req.email().isBlank())
-                ? req.email().trim().toLowerCase()
-                : (principal != null ? principal.getName() : null);
-
-        if (effectiveEmail == null || effectiveEmail.isBlank()) {
+        if ((req.email() == null || req.email().isBlank()) && principal == null) {
             return ResponseEntity.badRequest().build();
         }
+        Optional<String> authEmail = resolveAuthorizedEmail(req.email(), principal);
+        if (authEmail.isEmpty()) {
+            return ResponseEntity.status(403).build();
+        }
+        String effectiveEmail = authEmail.get();
 
         UserNotificationPreferences prefs = preferencesRepository.findByEmailIgnoreCase(effectiveEmail)
                 .orElseGet(() -> {
@@ -129,13 +162,14 @@ public class NotificationPreferencesController {
     public ResponseEntity<List<TravelReminder>> getActiveReminders(
             @RequestParam(required = false) String email,
             Principal principal) {
-        String effectiveEmail = (email != null && !email.isBlank())
-                ? email.trim()
-                : (principal != null ? principal.getName() : null);
-
-        if (effectiveEmail == null || effectiveEmail.isBlank()) {
+        if ((email == null || email.isBlank()) && principal == null) {
             return ResponseEntity.ok(Collections.emptyList());
         }
+        Optional<String> authEmail = resolveAuthorizedEmail(email, principal);
+        if (authEmail.isEmpty()) {
+            return ResponseEntity.status(403).build();
+        }
+        String effectiveEmail = authEmail.get();
 
         List<TravelReminder> list = travelReminderRepository.findByEmailOrderByTravelDateDesc(effectiveEmail);
         return ResponseEntity.ok(list);
