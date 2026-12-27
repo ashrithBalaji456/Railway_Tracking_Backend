@@ -3860,6 +3860,11 @@ Because RailRadar's public API has no pan-India bounding-box live stream, `Radar
 - **Missing / Placeholder `newCategory` (`32` rows with `"-"` / `"--"` incl. `BRY`, `MYGL`, `EKNR`):** Added `isMissingCategory(...)` (`null`, blank, `-`, `--`, `NA`, `N/A`, `NONE`, `NULL`), `isJunctionOrMajorHubWithMeta(...)`, and `effectiveHubTierRank(...)`, promoting only verified/live `>= 4`-platform hubs to tier `4` (all explicit categories `NSG1..6`/`SG1..3`/`HG1..3` stay untouched; avoids heavier open-line adjacency self-joins).
 - **Verified:** Added `handlesReversalLoopsMissingEdgeCoordsAndMissingCategoryMetadataSafely` (testing `-` placeholder promotion on `B`, explicit `NSG6` non-promotion on `C`, `14001` return-leg `-1`, interior `winVec` `BR1` `LEFT`, and zero-coord `XNO` balanced `RIGHT`); **`TrainCorridorServiceTest` `25/25` green** (`167/167` Backend tests overall).
 
+## 55. Passenger-Friendly Branch Direction Naming (`TrainCorridorService`, Dec 27, 2026)
+- **Technical Point Detection & Resolution:** Added `isTechnicalJunctionPoint(...)`, `resolveReadableBranchName(...)`, and `formatReadableBranchLabel(...)` skipping `CABIN`, `BULB`, `BYPASS`, `YARD`, `OUTER`, `SIDING`, `GOODS`, `PANEL`, `BLOCK HUT`, `CHORD`, `DEPOT`, `WORKSHOP`, `LOCO`, `SHED`, `TRIANGLE`, `REVERSAL`, and `E/W/N/S/F CABIN`.
+- **Single-Spur Grouping + Majority Vote:** Keeps `neighborCode` for grouping and geographic bearing so all live trains traversing `Howrah Cabin` stay on one steel spur while voting the most frequent real passenger station beyond it (e.g., `Liluah side`), leaving normal names untouched and skipping empty technical structural stubs (`0` live trains).
+- **Verified:** Added `replacesTechnicalCabinBranchNamesWithReadablePassengerStationAndSkipsEmptyBulbStubs`; **`TrainCorridorServiceTest` `26/26` green** (`168/168` total).
+
 
 
 

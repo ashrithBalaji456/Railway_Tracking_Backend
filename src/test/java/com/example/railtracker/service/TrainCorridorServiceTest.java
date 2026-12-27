@@ -2036,6 +2036,75 @@ class TrainCorridorServiceTest {
         assertEquals("RIGHT", xno.side());
     }
 
+    @Test
+    void replacesTechnicalCabinBranchNamesWithReadablePassengerStationAndSkipsEmptyBulbStubs() {
+        TrainService trainService = mock(TrainService.class);
+        StationService stationService = mock(StationService.class);
+        TrainStationRepository tsRepo = mock(TrainStationRepository.class);
+        com.example.railtracker.repository.StationRepository stRepo = mock(com.example.railtracker.repository.StationRepository.class);
+        ConcurrentMapCacheManager cacheManager = new ConcurrentMapCacheManager("train:live");
+
+        LocalDate today = LocalDate.of(2026, 12, 27);
+        LocalTime now = LocalTime.of(15, 20);
+        List<RouteStationDto> stops = List.of(
+                new RouteStationDto("HWH", "Howrah Jn", 1, LocalTime.of(14, 35), LocalTime.of(14, 35), 1, 1, 1, "STOPPING", true, 22.5839, 88.3426, 0.0, 60.0),
+                new RouteStationDto("TPKR", "Tikiapara", 2, LocalTime.of(14, 42), LocalTime.of(14, 43), 1, 1, 1, "STOPPING", true, 22.5920, 88.3320, 2.3, 60.0),
+                new RouteStationDto("SRC", "Santragachi Jn", 3, LocalTime.of(14, 52), LocalTime.of(14, 54), 1, 1, 1, "STOPPING", true, 22.5820, 88.2840, 8.0, 60.0)
+        );
+        when(trainService.getTrainRoute("20897")).thenReturn(new TrainRouteDto(
+                "20897", "Howrah - Ranchi Vande Bharat", "Vande Bharat", "HWH", "SRC", 19, 20, "DAILY", null, stops
+        ));
+        cacheManager.getCache("train:live").put("20897_current", new TrainLiveStatusDto(
+                "20897", "Howrah - Ranchi Vande Bharat", "AT_STATION", "HWH", "Howrah Jn", "TPKR", "Tikiapara", 42,
+                22.5839, 88.3426, 0.0, 0.0, 0.0, "Yet to start", LocalDateTime.now(),
+                List.of(new TrainLiveStatusDto.StationStatusDto("HWH", "Howrah Jn", 1, "14:35", "14:35", "15:17", null, 42, "AT_STATION", true, "23"))
+        ));
+
+        Station sHwh = mkStation("HWH", "Howrah Jn", "NSG1");
+        Train t37252 = mkTrain("37252", "Bandel - Howrah Local", "Suburban", "DAILY");
+        Train t37255 = mkTrain("37255", "Howrah - Bandel Local", "Suburban", "DAILY");
+        when(tsRepo.findByStationCodesWithDetails(anyCollection())).thenReturn(List.of(
+                mkTs(t37252, sHwh, 5, LocalTime.of(15, 25), LocalTime.of(15, 25)),
+                mkTs(t37255, sHwh, 1, LocalTime.of(15, 10), LocalTime.of(15, 10))
+        ));
+        cacheManager.getCache("train:live").put("37252_current", new TrainLiveStatusDto(
+                "37252", "Bandel - Howrah Local", "AT_STATION", "LLH", "LILUAH", "HWHC", "Howrah Cabin", 11,
+                22.62, 88.34, 0.0, 0.0, 10.0, "At Liluah", LocalDateTime.now(),
+                List.of(
+                        new TrainLiveStatusDto.StationStatusDto("LLH", "LILUAH", 1, "15:05", "15:06", "15:16", null, 11, "AT_STATION", true, "1"),
+                        new TrainLiveStatusDto.StationStatusDto("HWHC", "Howrah Cabin", 2, "15:12", "15:12", null, null, 11, "UPCOMING", true, null),
+                        new TrainLiveStatusDto.StationStatusDto("HWH", "Howrah Jn", 3, "15:25", null, null, null, 11, "UPCOMING", true, "1")
+                )
+        ));
+        cacheManager.getCache("train:live").put("37255_current", new TrainLiveStatusDto(
+                "37255", "Howrah - Bandel Local", "AT_STATION", "LLH", "LILUAH", "BDC", "Bandel Jn", 9,
+                22.62, 88.34, 0.0, 0.0, 5.0, "At Liluah", LocalDateTime.now(),
+                List.of(
+                        new TrainLiveStatusDto.StationStatusDto("HWH", "Howrah Jn", 1, "15:10", "15:10", "15:19", "15:19", 9, "DEPARTED", true, "8"),
+                        new TrainLiveStatusDto.StationStatusDto("HWHC", "Howrah Cabin", 2, "15:14", "15:14", null, null, 9, "DEPARTED", true, null),
+                        new TrainLiveStatusDto.StationStatusDto("LLH", "LILUAH", 3, "15:18", "15:19", "15:27", null, 9, "AT_STATION", true, "2")
+                )
+        ));
+        when(stationService.getStationLiveBoard(anyString(), eq(4), eq("ALL"))).thenReturn(List.of());
+        when(stRepo.findByStationCodeIn(anyCollection())).thenReturn(List.of());
+        when(tsRepo.findJunctionAdjacentStations(anyCollection())).thenReturn(List.<Object[]>of(
+                new Object[]{"HWH", "BZAB", "Vijayawada Bulb", 22.59, 88.36, 10L},
+                new Object[]{"HWH", "LLH", "Liluah", 22.62, 88.34, 25L}
+        ));
+
+        TrainCorridorService svc = new TrainCorridorService(trainService, stationService, tsRepo, cacheManager, null, stRepo);
+        TrainCorridorDto dto = svc.getTrainCorridor("20897", "HWH", 4, null, today, now);
+
+        // 1) Both trains via Howrah Cabin stay grouped on the HWHC spur, renamed to passenger-friendly "Liluah side"!
+        TrainCorridorDto.CorridorBranchDto hwhc = dto.branches().stream()
+                .filter(b -> "HWHC".equals(b.towardStationCode())).findFirst().orElseThrow();
+        assertEquals("Liluah side", hwhc.branchLabel());
+        assertEquals(2, hwhc.trains().size());
+
+        // 2) Empty technical structural stub "Vijayawada Bulb" is suppressed completely!
+        assertTrue(dto.branches().stream().noneMatch(b -> "BZAB".equals(b.towardStationCode())));
+    }
+
     private static Station sS5Stub(RouteStationDto s) {
         return mkStation(s.stationCode(), s.stationName(), "NSG6");
     }

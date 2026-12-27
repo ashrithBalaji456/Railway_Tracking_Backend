@@ -910,6 +910,7 @@ public class TrainCorridorService {
                 String junctionName,
                 String neighborCode,
                 String neighborName,
+                String displayName,
                 String fallbackBearingCode,
                 TrainCorridorDto.CorridorBranchTrainDto dto
         ) {}
@@ -996,6 +997,10 @@ public class TrainCorridorService {
                 if (nbCode.isEmpty() || windowIdxByCode.containsKey(nbCode)
                         || (allRouteCodes != null && allRouteCodes.contains(nbCode))) continue;
                 String nbName = firstNonBlank(nbStop.stationName(), nbCode);
+                int stepOut = latestIdx < bestJLiveIdx ? -1 : 1;
+                String displayName = resolveReadableBranchName(
+                        stops, neighborLiveIdx, stepOut, nbName, windowIdxByCode, allRouteCodes
+                );
 
                 String curName = firstNonBlank(cur.stationName(), curCode);
                 String st = normalizeStatus(cur.status());
@@ -1054,7 +1059,7 @@ public class TrainCorridorService {
                 String fallbackBearingCode = (!curCode.isEmpty() && !curCode.equals(nbCode)) ? curCode : null;
                 if (fallbackBearingCode != null) coordCodesNeeded.add(fallbackBearingCode);
                 pending.add(new PendingBranchTrain(
-                        jCode, jName, nbCode, nbName, fallbackBearingCode,
+                        jCode, jName, nbCode, nbName, displayName, fallbackBearingCode,
                         new TrainCorridorDto.CorridorBranchTrainDto(
                                 candNum, tName, toCategoryBadge(tType, tName),
                                 inbound ? "INBOUND" : "OUTBOUND",
@@ -1138,6 +1143,7 @@ public class TrainCorridorService {
 
         Map<String, List<TrainCorridorDto.CorridorBranchTrainDto>> grouped = new LinkedHashMap<>();
         Map<String, String[]> metaByKey = new LinkedHashMap<>();
+        Map<String, Map<String, Integer>> displayNameVotesByKey = new HashMap<>();
         Map<String, Integer> sideCountsByJunction = new HashMap<>();
 
         // 1. Place live branch trains first (highest priority)
@@ -1151,19 +1157,40 @@ public class TrainCorridorService {
                 if (existingOnSide >= 3) continue; // Cap at 3 fanned spurs per side per junction for readability
                 sideCountsByJunction.put(sideKey, existingOnSide + 1);
                 grouped.put(key, new ArrayList<>());
-                String shortLabel = pb.neighborName().replaceAll("(?i)\\s+(JN|JUNCTION)$", "").trim();
+                String shortLabel = formatReadableBranchLabel(pb.displayName());
                 metaByKey.put(key, new String[]{pb.junctionCode(), shortLabel + " side", side, pb.neighborCode()});
+            }
+            if (pb.displayName() != null && !pb.displayName().isBlank()) {
+                displayNameVotesByKey.computeIfAbsent(key, k -> new LinkedHashMap<>())
+                        .merge(formatReadableBranchLabel(pb.displayName()), 1, Integer::sum);
             }
             List<TrainCorridorDto.CorridorBranchTrainDto> list = grouped.get(key);
             if (list.size() < 4) list.add(pb.dto());
         }
+        // Pick the most frequent passenger-facing branch name when multiple trains share a technical cabin spur
+        for (Map.Entry<String, Map<String, Integer>> ve : displayNameVotesByKey.entrySet()) {
+            String bestName = null;
+            int bestVotes = -1;
+            for (Map.Entry<String, Integer> ce : ve.getValue().entrySet()) {
+                if (ce.getValue() > bestVotes) {
+                    bestVotes = ce.getValue();
+                    bestName = ce.getKey();
+                }
+            }
+            if (bestName != null && !bestName.isBlank()) {
+                String[] m = metaByKey.get(ve.getKey());
+                if (m != null) m[1] = bestName + " side";
+            }
+        }
 
         // 2. Add quiet structural junction lines (max 2 per side total) so junctions like RU/KZJ/SC always show real tracks!
+        // Skip empty technical operating points (e.g. "Vijayawada Bulb", "Howrah Cabin") with 0 live trains to avoid confusion.
         for (String jCode : structuralJunctions) {
             List<JunctionNeighbor> nbs = topoByHub.getOrDefault(jCode, List.of());
             for (JunctionNeighbor nb : nbs) {
                 if (windowIdxByCode.containsKey(nb.code())
                         || (allRouteCodes != null && allRouteCodes.contains(nb.code()))) continue; // Already on our train's route!
+                if (isTechnicalJunctionPoint(nb.name())) continue;
                 String key = jCode + "::" + nb.code();
                 if (grouped.containsKey(key)) continue;
                 String side = resolveBranchSide(jCode, nb.code(), null, coords, winVec, sideCountsByJunction);
@@ -1172,7 +1199,7 @@ public class TrainCorridorService {
                 if (existingOnSide >= 2) continue;
                 sideCountsByJunction.put(sideKey, existingOnSide + 1);
                 grouped.put(key, new ArrayList<>());
-                String shortLabel = nb.name().replaceAll("(?i)\\s+(JN|JUNCTION)$", "").trim();
+                String shortLabel = formatReadableBranchLabel(nb.name());
                 metaByKey.put(key, new String[]{jCode, shortLabel + " side", side, nb.code()});
             }
         }
@@ -1237,6 +1264,70 @@ public class TrainCorridorService {
             }
         }
         return result;
+    }
+
+    private static boolean isTechnicalJunctionPoint(String name) {
+        if (name == null || name.isBlank()) return true;
+        return name.matches("(?i).*\\b(CABIN|BULB|BYPASS|BY\\s*PASS|YARD|OUTER|SIDING|GOODS|PANEL|BLOCK\\s*HUT|CHORD|DEPOT|WORKSHOP|LOCO|SHED|CAR\\s*SHED|TRIANGLE|REVERSAL)\\b.*")
+                || name.matches("(?i).*[\\s\\-][A-Z]\\s+CABIN$");
+    }
+
+    private static String resolveReadableBranchName(
+            List<TrainLiveStatusDto.StationStatusDto> stops,
+            int neighborLiveIdx,
+            int stepOut,
+            String nbName,
+            Map<String, Integer> windowIdxByCode,
+            Set<String> allRouteCodes
+    ) {
+        if (!isTechnicalJunctionPoint(nbName)) return nbName;
+        if (stops != null) {
+            int maxScan = 8;
+            for (int hop = 1; hop <= maxScan; hop++) {
+                int idx = neighborLiveIdx + hop * stepOut;
+                if (idx < 0 || idx >= stops.size()) break;
+                TrainLiveStatusDto.StationStatusDto st = stops.get(idx);
+                String code = norm(st.stationCode());
+                if (code.isEmpty() || windowIdxByCode.containsKey(code)
+                        || (allRouteCodes != null && allRouteCodes.contains(code))) continue;
+                String candidate = firstNonBlank(st.stationName(), null);
+                if (candidate != null && !isTechnicalJunctionPoint(candidate)) {
+                    return candidate;
+                }
+            }
+            // Fallback to the branch's outer endpoint if every nearby point is a cabin/yard
+            for (int idx = stepOut < 0 ? 0 : stops.size() - 1;
+                 stepOut < 0 ? idx < neighborLiveIdx : idx > neighborLiveIdx;
+                 idx += stepOut < 0 ? 1 : -1) {
+                TrainLiveStatusDto.StationStatusDto st = stops.get(idx);
+                String code = norm(st.stationCode());
+                if (code.isEmpty() || windowIdxByCode.containsKey(code)
+                        || (allRouteCodes != null && allRouteCodes.contains(code))) continue;
+                String candidate = firstNonBlank(st.stationName(), null);
+                if (candidate != null && !isTechnicalJunctionPoint(candidate)) {
+                    return candidate;
+                }
+            }
+        }
+        return nbName;
+    }
+
+    private static String formatReadableBranchLabel(String rawName) {
+        if (rawName == null || rawName.isBlank()) return "Branch";
+        String cleaned = rawName.replaceAll("(?i)\\s+(JN|JUNCTION)\\.?$", "").trim();
+        if (cleaned.isEmpty()) return "Branch";
+        if (cleaned.equals(cleaned.toUpperCase(Locale.ROOT))) {
+            String[] words = cleaned.split("\\s+");
+            StringBuilder sb = new StringBuilder();
+            for (String w : words) {
+                if (w.isEmpty()) continue;
+                if (sb.length() > 0) sb.append(' ');
+                sb.append(Character.toUpperCase(w.charAt(0)));
+                if (w.length() > 1) sb.append(w.substring(1).toLowerCase(Locale.ROOT));
+            }
+            return sb.toString();
+        }
+        return cleaned;
     }
 
     /** Real geographic side (LEFT vs RIGHT) using 2D cross product of corridor forward vector vs branch bearing. */
