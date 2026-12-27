@@ -3843,6 +3843,11 @@ Because RailRadar's public API has no pan-India bounding-box live stream, `Radar
 - **`TrainCorridorService` `Priority 3` `SCHEDULE_EST`:** Evaluates `candDate.atTime(schedRef).plusMinutes(estShiftMins)` across `todayIst - 1 .. todayIst + 1`, checking `runsForBoardingDate` on the unshifted scheduled date (`SAT 23:40 + 30m → 00:10 Sun` checks `SAT`) and filtering stops behind `departedHubIdx` when `hubRow` is `DEPARTED`.
 - **Verified:** Added `observedDelaySentinelOverridesWildcardAndEstHandlesMidnightWeeklyRollover`; **full Backend suite `163/163` green** (`TrainCorridorServiceTest` `22/22`, `StationServiceRegressionAndQuotaTest` `21/21`).
 
+## 52. Zero-Quota Warm `train:live` Re-Overlay on Cached Live Boards (`StationServiceImpl`, Dec 27, 2026)
+- **Root Cause (`67771` at `MCI`, `12:24 PM`):** RailRadar's `/stations/MCI/live` board returned `12:21 PM` (`+0h 17m`, `PF 3`) based on the last confirmed stop (`RLW`), while `67771`'s live tracking endpoint returned the propagated per-station ETA `12:50 PM` (`+0h 47m`, `PF 2`). On 5-min `live-station` cache hits, `getLiveStationBoardDetails(...)` returned `cachedRes` immediately without checking newer 2-min `train:live` entries.
+- **Fix (`overlayWarmTrainLiveCache`, `0` extra API calls):** Runs on `live-station` cache hits before `enrichLiveBoardWithDbRakeTypes(...)`, skipping full-cancelled and already-`DEPARTED` rows, calling `getCachedTrainLiveStatus(...)` + `resolveFromLiveDto(...)`, recomputing stale `expArr`/`expDep` when `delay` updates, and re-filtering/re-sorting only when a row changes.
+- **Verified:** Added `overlaysWarmTrainLiveCacheOntoCachedLiveStationBoardWithZeroExtraCalls`; **`67/67` passed** (`BoardAndJourneyDisruptionEnrichmentTest` `10/10`, `StationServiceLiveBoardReconciliationTest` `14/14`, `StationServiceRegressionAndQuotaTest` `21/21`, `TrainCorridorServiceTest` `22/22`).
+
 
 
 

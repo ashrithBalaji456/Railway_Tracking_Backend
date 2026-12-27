@@ -1506,7 +1506,7 @@ public class StationServiceImpl implements StationService {
 
                         logger.debug("Cache hit for live-station key: {}", cacheKey);
 
-                        return enrichLiveBoardWithDbRakeTypes(cachedRes);
+                        return enrichLiveBoardWithDbRakeTypes(overlayWarmTrainLiveCache(cachedRes, stationCode));
 
                     }
 
@@ -4014,6 +4014,144 @@ public class StationServiceImpl implements StationService {
             logger.debug("Skipped DB rakeType/disruption enrichment for station board: {}", e.getMessage());
             return list;
         }
+    }
+
+    /**
+     * Zero-quota overlay on 5-min `live-station` cache hits:
+     * merges any fresher 2-min `train:live` cache entry (e.g. 67771 viewed after MCI board load)
+     * so per-station propagated ETAs, delays, platforms, and departures update without extra API calls.
+     */
+    private LiveStationBoardResponse overlayWarmTrainLiveCache(LiveStationBoardResponse response, String stationCode) {
+        if (response == null || response.trains() == null || response.trains().isEmpty()
+                || cacheManager == null || stationCode == null || stationCode.isBlank()) {
+            return response;
+        }
+        ZonedDateTime nowIst = ZonedDateTime.now(IST_ZONE);
+        int windowHours = (response.window() != null && response.window().hours() != null && response.window().hours() > 0)
+                ? response.window().hours()
+                : 4;
+        ZonedDateTime windowStart = nowIst;
+        ZonedDateTime windowEnd = nowIst.plusHours(windowHours);
+        if (response.window() != null) {
+            try {
+                if (response.window().fromDateTime() != null && !response.window().fromDateTime().isBlank()) {
+                    windowStart = ZonedDateTime.parse(response.window().fromDateTime()).withZoneSameInstant(IST_ZONE);
+                }
+                if (response.window().toDateTime() != null && !response.window().toDateTime().isBlank()) {
+                    windowEnd = ZonedDateTime.parse(response.window().toDateTime()).withZoneSameInstant(IST_ZONE);
+                }
+            } catch (Exception ignored) {
+                windowStart = nowIst;
+                windowEnd = nowIst.plusHours(windowHours);
+            }
+        }
+
+        boolean anyChanged = false;
+        List<LiveStationBoardResponse.LiveStationBoardTrain> overlaid = new ArrayList<>(response.trains().size());
+        for (LiveStationBoardResponse.LiveStationBoardTrain t : response.trains()) {
+            if (t == null || t.trainNumber() == null || t.trainNumber().isBlank()) {
+                overlaid.add(t);
+                continue;
+            }
+            boolean isFullCancel = t.liveStatus() == StationTrainLiveStatus.STATUS_UNAVAILABLE
+                    && t.disruptionStatus() != null
+                    && t.disruptionStatus().toUpperCase().contains("CANCEL")
+                    && !t.disruptionStatus().toUpperCase().contains("PARTIAL");
+            if (isFullCancel || t.liveStatus() == StationTrainLiveStatus.DEPARTED) {
+                overlaid.add(t);
+                continue;
+            }
+
+            LocalDate candDate = resolvePassageDateTime(t, windowStart).toLocalDate();
+            LocalTime schedTime = parseLocalTime(
+                    (t.scheduledArrival() != null && !t.scheduledArrival().isBlank())
+                            ? t.scheduledArrival()
+                            : t.scheduledDeparture()
+            );
+            TrainLiveStatusDto cachedLive = getCachedTrainLiveStatus(
+                    t.trainNumber(), t.journeyDate(), stationCode, candDate, schedTime
+            );
+            if (cachedLive == null || Boolean.TRUE.equals(cachedLive.isCancelled())) {
+                overlaid.add(t);
+                continue;
+            }
+
+            LiveTelemetryState liveState = resolveFromLiveDto(
+                    cachedLive, stationCode, t.passType(), t.liveStatus(),
+                    t.delayMinutes(), t.actualArrival(), t.actualDeparture(),
+                    t.expectedArrival(), t.expectedDeparture(), t.platform(), windowStart
+            );
+            StationTrainLiveStatus resolvedStatus = liveState.status();
+            Integer delay = liveState.delay();
+            String actArr = liveState.actArr();
+            String actDep = liveState.actDep();
+            String expArr = liveState.expArr();
+            String expDep = liveState.expDep();
+            String platform = liveState.platform();
+
+            if (actDep != null && !actDep.isBlank()) {
+                resolvedStatus = StationTrainLiveStatus.DEPARTED;
+            }
+            boolean delayUpdated = !java.util.Objects.equals(delay, t.delayMinutes()) && delay != null && delay != 0;
+            LocalTime sArrTime = parseLocalTime(t.scheduledArrival());
+            LocalTime eArrTime = parseLocalTime(expArr);
+            if ((expArr == null || expArr.isBlank()
+                    || expArr.equalsIgnoreCase(t.scheduledArrival())
+                    || (sArrTime != null && sArrTime.equals(eArrTime))
+                    || (delayUpdated && java.util.Objects.equals(expArr, t.expectedArrival())))) {
+                if (actArr != null && !actArr.isBlank()) {
+                    expArr = actArr;
+                } else if (delay != null && delay != 0 && sArrTime != null) {
+                    expArr = formatDelayedIso(sArrTime, delay, windowStart);
+                }
+            }
+            LocalTime sDepTime = parseLocalTime(t.scheduledDeparture());
+            LocalTime eDepTime = parseLocalTime(expDep);
+            if ((expDep == null || expDep.isBlank()
+                    || expDep.equalsIgnoreCase(t.scheduledDeparture())
+                    || (sDepTime != null && sDepTime.equals(eDepTime))
+                    || (delayUpdated && java.util.Objects.equals(expDep, t.expectedDeparture())))) {
+                if (actDep != null && !actDep.isBlank() && resolvedStatus == StationTrainLiveStatus.DEPARTED) {
+                    expDep = actDep;
+                } else if (delay != null && delay != 0 && sDepTime != null) {
+                    expDep = formatDelayedIso(sDepTime, delay, windowStart);
+                }
+            }
+
+            boolean rowChanged = resolvedStatus != t.liveStatus()
+                    || !java.util.Objects.equals(delay, t.delayMinutes())
+                    || !java.util.Objects.equals(actArr, t.actualArrival())
+                    || !java.util.Objects.equals(actDep, t.actualDeparture())
+                    || !java.util.Objects.equals(expArr, t.expectedArrival())
+                    || !java.util.Objects.equals(expDep, t.expectedDeparture())
+                    || !java.util.Objects.equals(platform, t.platform());
+            if (!rowChanged) {
+                overlaid.add(t);
+                continue;
+            }
+            anyChanged = true;
+            LiveStationBoardResponse.LiveStationBoardTrain updated = new LiveStationBoardResponse.LiveStationBoardTrain(
+                    t.trainNumber(), t.trainName(), t.trainType(), t.source(), t.destination(),
+                    t.passType(), t.scheduledArrival(), t.scheduledDeparture(),
+                    expArr, expDep, delay, platform, resolvedStatus, t.runningDays(),
+                    actArr, actDep, t.journeyDate(), t.rakeType(),
+                    t.disruptionStatus(), t.disruptionMessage()
+            );
+            if (shouldIncludeInLiveBoard(updated, windowStart, windowEnd)) {
+                overlaid.add(updated);
+            }
+        }
+        if (!anyChanged) {
+            return response;
+        }
+        ZonedDateTime sortRef = windowStart;
+        overlaid.sort((t1, t2) -> {
+            int p1 = getLiveStatusPriority(t1.liveStatus());
+            int p2 = getLiveStatusPriority(t2.liveStatus());
+            if (p1 != p2) return Integer.compare(p1, p2);
+            return resolvePassageDateTime(t1, sortRef).compareTo(resolvePassageDateTime(t2, sortRef));
+        });
+        return new LiveStationBoardResponse(response.station(), response.window(), overlaid);
     }
 
     private LiveStationBoardResponse enrichLiveBoardWithDbRakeTypes(LiveStationBoardResponse response) {

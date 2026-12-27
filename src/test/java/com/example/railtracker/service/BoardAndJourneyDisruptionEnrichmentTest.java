@@ -515,4 +515,68 @@ class BoardAndJourneyDisruptionEnrichmentTest {
         assertTrue(res4h.trains().stream().noneMatch(t -> "12626".equals(t.trainNumber())),
                 "Must NOT re-insert stale 9:40 PM origin fallback when live confirmed arrival (+437m) is outside the 4h window!");
     }
+
+    @Test
+    void overlaysWarmTrainLiveCacheOntoCachedLiveStationBoardWithZeroExtraCalls() {
+        // Reproduce 67771 at MCI: live-station cache has stale 12:21 PM (+17m, PF 3) from last-stop delay,
+        // while fresher train:live cache (opened by user on 67771 page) has MCI 12:50 PM (+47m, PF 2).
+        StationRepository stationRepo = Mockito.mock(StationRepository.class);
+        RailwayDataProvider provider = Mockito.mock(RailwayDataProvider.class);
+        TrainStationRepository tsRepo = Mockito.mock(TrainStationRepository.class);
+        TrainRepository trainRepo = Mockito.mock(TrainRepository.class);
+        TrainService trainService = Mockito.mock(TrainService.class);
+        java.time.ZonedDateTime nowIst = java.time.ZonedDateTime.now(java.time.ZoneId.of("Asia/Kolkata"));
+        String today = nowIst.toLocalDate().toString();
+        String schArr = nowIst.minusMinutes(20).format(java.time.format.DateTimeFormatter.ofPattern("HH:mm"));
+        String schDep = nowIst.minusMinutes(19).format(java.time.format.DateTimeFormatter.ofPattern("HH:mm"));
+        String staleExpArr = nowIst.minusMinutes(3).format(java.time.format.DateTimeFormatter.ISO_OFFSET_DATE_TIME);
+        String staleExpDep = nowIst.minusMinutes(2).format(java.time.format.DateTimeFormatter.ISO_OFFSET_DATE_TIME);
+        String freshExpArr = nowIst.plusMinutes(26).format(java.time.format.DateTimeFormatter.ISO_OFFSET_DATE_TIME);
+        String freshExpDep = nowIst.plusMinutes(27).format(java.time.format.DateTimeFormatter.ISO_OFFSET_DATE_TIME);
+
+        LiveStationBoardResponse cachedBoard = new LiveStationBoardResponse(
+                new LiveStationBoardResponse.StationInfo("MCI", "Mancheral", "Mancheral", 18.87, 79.44),
+                new LiveStationBoardResponse.WindowInfo(
+                        nowIst.format(java.time.format.DateTimeFormatter.ofPattern("HH:mm")),
+                        nowIst.plusHours(4).format(java.time.format.DateTimeFormatter.ofPattern("HH:mm")),
+                        4,
+                        nowIst.format(java.time.format.DateTimeFormatter.ISO_OFFSET_DATE_TIME),
+                        nowIst.plusHours(4).format(java.time.format.DateTimeFormatter.ISO_OFFSET_DATE_TIME)
+                ),
+                List.of(new LiveStationBoardResponse.LiveStationBoardTrain(
+                        "67771", "Sirpur Town - Karimnagar MEMU", "MEMU",
+                        new LiveStationBoardResponse.StationCodeName("SRUR", "Sirpur Town"),
+                        new LiveStationBoardResponse.StationCodeName("KRMR", "Karimnagar"),
+                        StationPassType.STOPPING, schArr, schDep, staleExpArr, staleExpDep, 17, "3",
+                        StationTrainLiveStatus.UPCOMING, "Daily", null, null, today, "TRAINSET"
+                ))
+        );
+
+        org.springframework.cache.concurrent.ConcurrentMapCacheManager cm =
+                new org.springframework.cache.concurrent.ConcurrentMapCacheManager("train:live", "live-station");
+        cm.getCache("live-station").put("MCI:4", cachedBoard);
+        cm.getCache("train:live").put("67771_" + today, new TrainLiveStatusDto(
+                "67771", "Sirpur Town - Karimnagar MEMU", "RUNNING", "RLW", "Repalliwada", "RECH", "Rechni Road", 17,
+                19.1, 79.4, 0.0, 6.0, 39.8, "6 km to Rechni Road", java.time.LocalDateTime.now(),
+                List.of(new TrainLiveStatusDto.StationStatusDto(
+                        "MCI", "Mancheral", 12, schArr, schDep, null, null, 47,
+                        "UPCOMING", true, "2", freshExpArr, freshExpDep, true
+                )),
+                false, false, false, null, List.of(), today
+        ));
+
+        StationServiceImpl svc = new StationServiceImpl(stationRepo, provider, tsRepo, trainRepo, null);
+        ReflectionTestUtils.setField(svc, "cacheManager", cm);
+        ReflectionTestUtils.setField(svc, "trainService", trainService);
+
+        LiveStationBoardResponse out = svc.getLiveStationBoardDetails("MCI", 4, false);
+        assertEquals(1, out.trains().size());
+        LiveStationBoardResponse.LiveStationBoardTrain row = out.trains().get(0);
+        assertEquals(freshExpArr, row.expectedArrival());
+        assertEquals(freshExpDep, row.expectedDeparture());
+        assertEquals(47, row.delayMinutes());
+        assertEquals("2", row.platform());
+        // Strictly 0 extra upstream API calls!
+        Mockito.verifyNoInteractions(provider, trainService);
+    }
 }
