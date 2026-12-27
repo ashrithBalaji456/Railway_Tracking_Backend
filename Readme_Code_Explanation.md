@@ -3837,6 +3837,12 @@ Because RailRadar's public API has no pan-India bounding-box live stream, `Radar
   - `structuralJunctions` adds expanded major hubs ranked by `hubTierRank` then distance (cap `5`, `initWindowCodes` first).
 - **Verified:** Added `breaksHubBoardTiesByTimestampAdvancesStaleDepartedAheadPreservesBehindAndOppositeAndDrawsExpandedJunction` and `probesStaleDepartedAheadTrainBeforeExcessBehindTrains`; **40/40 passed** (`TrainCorridorServiceTest` `21/21`, `BoardAndJourneyDisruptionEnrichmentTest` `9/9`, `CorridorTrackServiceTest` `6/6`, `DisruptionLookupHelperTest` `4/4`).
 
+## 51. Deep Audit Fixes — `15h` Pass 2C Cap, `observedDelay` `0` Sentinel & `LocalDateTime` `SCHEDULE_EST` (`StationServiceImpl`, `TrainCorridorService`, Dec 27, 2026)
+- **`StationServiceImpl` Pass 2C Quota Fix:** Kept `hasActiveReschedule` (Pass 2A) at `48h`, capped un-rescheduled `delayedStoppingProbes` (Pass 2C) at **`15h`** (`240m < minsInPast <= 15h`), and capped normal Pass 2B `pendingProbes` at `<= 240m`, preventing yesterday's and 2-days-ago's daily trains from consuming live probe slots.
+- **`TrainCorridorService.observedDelayCache` `0` Sentinel:** Writing `delayMinutes < 30` with an explicit `originDate` now stores `0` on `trainNum@<originDate>` so `getObservedDelayMinutes` returns `null` immediately instead of falling through to a stale wildcard `@*` delay for `6h`.
+- **`TrainCorridorService` `Priority 3` `SCHEDULE_EST`:** Evaluates `candDate.atTime(schedRef).plusMinutes(estShiftMins)` across `todayIst - 1 .. todayIst + 1`, checking `runsForBoardingDate` on the unshifted scheduled date (`SAT 23:40 + 30m → 00:10 Sun` checks `SAT`) and filtering stops behind `departedHubIdx` when `hubRow` is `DEPARTED`.
+- **Verified:** Added `observedDelaySentinelOverridesWildcardAndEstHandlesMidnightWeeklyRollover`; **full Backend suite `163/163` green** (`TrainCorridorServiceTest` `22/22`, `StationServiceRegressionAndQuotaTest` `21/21`).
+
 
 
 

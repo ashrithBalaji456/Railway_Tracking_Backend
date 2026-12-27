@@ -1721,6 +1721,69 @@ class TrainCorridorServiceTest {
         assertEquals("SKZR", raj.trackStationCode());
     }
 
+    @Test
+    void observedDelaySentinelOverridesWildcardAndEstHandlesMidnightWeeklyRollover() {
+        // 1) A hub board writes wildcard 12951@* = 480m; live probe later confirms 12951 on 2026-12-27 is on time (0m).
+        //    The 0 sentinel on 12951@2026-12-27 must override @* so today's run is NOT falsely shifted +480m!
+        // 2) Weekly Saturday train 12194 scheduled at RDM 23:40 Sat + 30m delayed (00:10 Sun) viewed at 00:05 Sun
+        //    must check SAT (origin/scheduled day), NOT SUN, and appear as SCHEDULE_EST instead of disappearing!
+        TrainService trainService = mock(TrainService.class);
+        StationService stationService = mock(StationService.class);
+        TrainStationRepository tsRepo = mock(TrainStationRepository.class);
+        com.example.railtracker.repository.StationRepository stRepo = mock(com.example.railtracker.repository.StationRepository.class);
+        ConcurrentMapCacheManager cacheManager = new ConcurrentMapCacheManager("train:live");
+
+        LocalDate sun = LocalDate.of(2026, 12, 27);
+        LocalTime now = LocalTime.of(0, 5);
+        List<RouteStationDto> stops = List.of(
+                new RouteStationDto("PDPL", "Peddapalli", 1, LocalTime.of(23, 25), LocalTime.of(23, 26), 1, 1, 1, "STOPPING", true, 18.61, 79.38, 222.9, 60.0),
+                new RouteStationDto("RDM", "Ramgundam", 2, LocalTime.of(23, 45), LocalTime.of(23, 46), 1, 1, 1, "STOPPING", true, 18.75, 79.49, 240.5, 60.0),
+                new RouteStationDto("MCI", "Mancheral", 3, LocalTime.of(0, 5), LocalTime.of(0, 6), 2, 2, 1, "STOPPING", true, 18.87, 79.44, 254.3, 60.0)
+        );
+        when(trainService.getTrainRoute("17033")).thenReturn(new TrainRouteDto(
+                "17033", "Test Exp", "Express", "PDPL", "MCI", 31, 40, "DAILY", null, stops
+        ));
+        cacheManager.getCache("train:live").put("17033_current", new TrainLiveStatusDto(
+                "17033", "Test Exp", "AT_STATION", "RDM", "Ramgundam", "MCI", "Mancheral", 0,
+                18.75, 79.49, 0.0, 0.0, 240.5, "At Ramgundam", LocalDateTime.now(),
+                List.of(new TrainLiveStatusDto.StationStatusDto("RDM", "Ramgundam", 2, "23:45", "23:46", "23:45", null, 0, "AT_STATION", true, "1"))
+        ));
+
+        Station sPdpl = mkStation("PDPL", "Peddapalli", "NSG3");
+        Station sRdm = mkStation("RDM", "Ramgundam", "NSG3");
+        Station sMci = mkStation("MCI", "Mancheral", "NSG4");
+        Train t12951 = mkTrain("12951", "Rajdhani", "Rajdhani", "DAILY");
+        Train t12194 = mkTrain("12194", "Sat Weekly SF", "Superfast", "SAT");
+        when(tsRepo.findByStationCodesWithDetails(anyCollection())).thenReturn(List.of(
+                mkTs(t12951, sPdpl, 1, LocalTime.of(23, 50), LocalTime.of(23, 51)),
+                mkTs(t12951, sRdm, 2, LocalTime.of(0, 8), LocalTime.of(0, 9)),
+                mkTs(t12194, sPdpl, 1, LocalTime.of(23, 20), LocalTime.of(23, 21)),
+                mkTs(t12194, sRdm, 2, LocalTime.of(23, 40), LocalTime.of(23, 41))
+        ));
+        when(stationService.getStationLiveBoard(eq("RDM"), eq(4), eq("ALL"))).thenReturn(List.of(
+                new StationBoardTrainDto("12194", "Sat Weekly SF", "Superfast", "SAT", "YPR", "JBP",
+                        LocalTime.of(23, 40), LocalTime.of(23, 41), null, null, 30, "STOPPING", true, "UPCOMING", 1, 1, "1", "LHB")
+        ));
+        when(stationService.getStationLiveBoard(eq("MCI"), eq(4), eq("ALL"))).thenReturn(List.of());
+        when(trainService.getTrainLiveStatus(anyString())).thenReturn(null);
+        when(trainService.getTrainLiveStatus(anyString(), anyString())).thenReturn(null);
+        when(stRepo.findByStationCodeIn(anyCollection())).thenReturn(List.of());
+
+        TrainCorridorService svc = new TrainCorridorService(trainService, stationService, tsRepo, cacheManager, null, stRepo);
+        // Stale wildcard @* = 480m from an older rake, overridden for 2026-12-27 by an explicit 0m live reading!
+        svc.recordObservedDelay("12951", null, 480);
+        svc.recordObservedDelay("12951", sun.toString(), 0);
+        // Also ensure 12951 at 2026-12-26 (yesterday) is not masked by today's sentinel — check today's 12951 runs unshifted
+        TrainCorridorDto dto = svc.getTrainCorridor("17033", "RDM", 4, null, sun, now);
+
+        CorridorTrainDto satWeekly = dto.trains().stream().filter(t -> "12194".equals(t.trainNumber())).findFirst().orElseThrow();
+        assertEquals("SCHEDULE_EST", satWeekly.dataSource());
+        assertEquals("RDM", satWeekly.trackStationCode(), "SAT 23:40 + 30m (= 00:10 Sun) must check SAT and stay visible!");
+        // 12951 was probed with unshifted schedule (no @* 480m shift pulling in yesterday's 16:08 run)
+        verify(trainService, times(1)).getTrainLiveStatus("12951");
+        verify(trainService, never()).getTrainLiveStatus(eq("12951"), anyString());
+    }
+
     private static Station sS5Stub(RouteStationDto s) {
         return mkStation(s.stationCode(), s.stationName(), "NSG6");
     }

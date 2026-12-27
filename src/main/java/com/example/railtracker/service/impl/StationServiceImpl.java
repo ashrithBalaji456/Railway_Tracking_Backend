@@ -1898,26 +1898,22 @@ public class StationServiceImpl implements StationService {
 
                             long minsInPast = Duration.between(effectivePassage, refStart).toMinutes();
 
-                            if (minsInPast >= 0 && minsInPast <= 48L * 60L) {
-
-                                if (hasActiveReschedule) {
-                                    rescheduledProbes.add(new PendingLiveProbe(
-                                            sbt, candDate, schedTime, candPassage,
-                                            expectedJourneyDate, compKey, jKey, 0, minsInPast, reschedDelay
-                                    ));
-                                } else if (Boolean.TRUE.equals(sbt.isHalt()) && minsInPast > 240L) {
-                                    delayedStoppingProbes.add(new PendingLiveProbe(
-                                            sbt, candDate, schedTime, candPassage,
-                                            expectedJourneyDate, compKey, jKey, 1, minsInPast, null
-                                    ));
-                                } else {
-                                    int stopPriority = Boolean.TRUE.equals(sbt.isHalt()) ? 1 : 2;
-                                    pendingProbes.add(new PendingLiveProbe(
-                                            sbt, candDate, schedTime, candPassage,
-                                            expectedJourneyDate, compKey, jKey, stopPriority, minsInPast, null
-                                    ));
-                                }
-
+                            if (hasActiveReschedule && minsInPast >= 0 && minsInPast <= 48L * 60L) {
+                                rescheduledProbes.add(new PendingLiveProbe(
+                                        sbt, candDate, schedTime, candPassage,
+                                        expectedJourneyDate, compKey, jKey, 0, minsInPast, reschedDelay
+                                ));
+                            } else if (Boolean.TRUE.equals(sbt.isHalt()) && minsInPast > 240L && minsInPast <= 15L * 60L) {
+                                delayedStoppingProbes.add(new PendingLiveProbe(
+                                        sbt, candDate, schedTime, candPassage,
+                                        expectedJourneyDate, compKey, jKey, 1, minsInPast, null
+                                ));
+                            } else if (minsInPast >= 0 && minsInPast <= 240L) {
+                                int stopPriority = Boolean.TRUE.equals(sbt.isHalt()) ? 1 : 2;
+                                pendingProbes.add(new PendingLiveProbe(
+                                        sbt, candDate, schedTime, candPassage,
+                                        expectedJourneyDate, compKey, jKey, stopPriority, minsInPast, null
+                                ));
                             }
 
                         }

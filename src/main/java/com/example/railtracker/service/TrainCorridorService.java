@@ -75,13 +75,23 @@ public class TrainCorridorService {
 
     void recordObservedDelay(String trainNum, String originDate, Integer delayMinutes) {
         if (trainNum == null || trainNum.isBlank() || delayMinutes == null) return;
-        String datePart = (originDate != null && !originDate.isBlank()) ? originDate.trim().substring(0, Math.min(10, originDate.trim().length())) : "*";
+        boolean hasExplicitDate = originDate != null && !originDate.isBlank();
+        String datePart = hasExplicitDate ? originDate.trim().substring(0, Math.min(10, originDate.trim().length())) : "*";
         String key = norm(trainNum) + "@" + datePart;
+        long now = System.currentTimeMillis();
         if (delayMinutes < 30) {
-            observedDelayCache.remove(key);
+            if (hasExplicitDate) {
+                // Store a 0 sentinel on this exact originDate so lookups don't fall through to a stale wildcard @* delay
+                if (observedDelayCache.size() >= MAX_OBSERVED_DELAY_ENTRIES) {
+                    observedDelayCache.entrySet().removeIf(e -> now > e.getValue().expiresAtMs());
+                    if (observedDelayCache.size() >= MAX_OBSERVED_DELAY_ENTRIES) observedDelayCache.clear();
+                }
+                observedDelayCache.put(key, new ObservedDelay(0, now + OBSERVED_DELAY_TTL_MS));
+            } else {
+                observedDelayCache.remove(key);
+            }
             return;
         }
-        long now = System.currentTimeMillis();
         if (observedDelayCache.size() >= MAX_OBSERVED_DELAY_ENTRIES) {
             observedDelayCache.entrySet().removeIf(e -> now > e.getValue().expiresAtMs());
             if (observedDelayCache.size() >= MAX_OBSERVED_DELAY_ENTRIES) {
@@ -99,13 +109,13 @@ public class TrainCorridorService {
             String key = normT + "@" + originDate.trim().substring(0, Math.min(10, originDate.trim().length()));
             ObservedDelay od = observedDelayCache.get(key);
             if (od != null) {
-                if (now <= od.expiresAtMs()) return od.delayMinutes();
+                if (now <= od.expiresAtMs()) return od.delayMinutes() >= 30 ? od.delayMinutes() : null;
                 observedDelayCache.remove(key, od);
             }
         }
         ObservedDelay wildcard = observedDelayCache.get(normT + "@*");
         if (wildcard != null) {
-            if (now <= wildcard.expiresAtMs()) return wildcard.delayMinutes();
+            if (now <= wildcard.expiresAtMs()) return wildcard.delayMinutes() >= 30 ? wildcard.delayMinutes() : null;
             observedDelayCache.remove(normT + "@*", wildcard);
         }
         return null;
@@ -1356,35 +1366,39 @@ public class TrainCorridorService {
         int estShiftMins = (hubRow != null && hubRow.delayMinutes() != null && Math.abs(hubRow.delayMinutes()) <= 45)
                 ? hubRow.delayMinutes()
                 : 0;
+        Integer departedHubIdx = (hubRow != null && "DEPARTED".equals(normalizeStatus(hubRow.currentStatus())))
+                ? windowIdxByCode.get(focalHubCode)
+                : null;
+        java.time.LocalDateTime nowDtEst = todayIst.atTime(nowMin / 60, nowMin % 60);
+        LocalDate[] estDates = new LocalDate[]{todayIst.minusDays(1), todayIst, todayIst.plusDays(1)};
         TrainStation bestStop = null;
         int bestAbsDiff = Integer.MAX_VALUE;
         int bestSignedDiff = 0;
         LocalTime bestEffRef = null;
         for (TrainStation ts : sharedStops) {
+            if (ts.getStation() == null) continue;
+            Integer wIdx = windowIdxByCode.get(norm(ts.getStation().getStationCode()));
+            if (wIdx == null) continue;
+            if (departedHubIdx != null && ((dirSign > 0 && wIdx < departedHubIdx) || (dirSign < 0 && wIdx > departedHubIdx))) {
+                continue;
+            }
             LocalTime schedRef = ts.getArrivalTime() != null ? ts.getArrivalTime() : ts.getDepartureTime();
             if (schedRef == null) continue;
-            LocalTime ref = estShiftMins != 0 ? schedRef.plusMinutes(estShiftMins) : schedRef;
             int dayOffset = ts.getArrivalDay() != null && ts.getArrivalDay() > 0 ? ts.getArrivalDay() : 1;
-
-            int rawDiff = (ref.getHour() * 60 + ref.getMinute()) - nowMin;
-            int diff = rawDiff;
-            LocalDate boardingDate = todayIst;
-            if (rawDiff < -720) {
-                diff = rawDiff + 1440;
-                boardingDate = todayIst.plusDays(1);
-            } else if (rawDiff > 720) {
-                diff = rawDiff - 1440;
-                boardingDate = todayIst.minusDays(1);
-            }
-            if (!runsForBoardingDate(trainEntity.getRunningDays(), boardingDate, dayOffset)) continue;
-
-            if (diff >= -SCHEDULE_LOOKBACK_MINS && diff <= SCHEDULE_LOOKAHEAD_MINS) {
-                int abs = Math.abs(diff);
-                if (abs < bestAbsDiff) {
-                    bestAbsDiff = abs;
-                    bestSignedDiff = diff;
-                    bestStop = ts;
-                    bestEffRef = ref;
+            for (LocalDate candDate : estDates) {
+                // Check runningDays against unshifted scheduled boarding date so 23:40 + 30m -> 00:10 checks SAT, not SUN!
+                if (!runsForBoardingDate(trainEntity.getRunningDays(), candDate, dayOffset)) continue;
+                java.time.LocalDateTime effDt = candDate.atTime(schedRef).plusMinutes(estShiftMins);
+                long diffLong = java.time.Duration.between(nowDtEst, effDt).toMinutes();
+                if (diffLong >= -SCHEDULE_LOOKBACK_MINS && diffLong <= SCHEDULE_LOOKAHEAD_MINS) {
+                    int diff = (int) diffLong;
+                    int abs = Math.abs(diff);
+                    if (abs < bestAbsDiff) {
+                        bestAbsDiff = abs;
+                        bestSignedDiff = diff;
+                        bestStop = ts;
+                        bestEffRef = effDt.toLocalTime();
+                    }
                 }
             }
         }
