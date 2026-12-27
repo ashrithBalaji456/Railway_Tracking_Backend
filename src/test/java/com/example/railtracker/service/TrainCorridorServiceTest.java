@@ -1890,6 +1890,55 @@ class TrainCorridorServiceTest {
         assertEquals(Integer.valueOf(140), cacheManager.getCache("corridor:delay").get("22647@" + today, Integer.class));
     }
 
+    @Test
+    void honorsConfigurableMaxProbesBetween8And18AndClampsOutOfRange() {
+        TrainService trainService = mock(TrainService.class);
+        StationService stationService = mock(StationService.class);
+        TrainStationRepository tsRepo = mock(TrainStationRepository.class);
+        com.example.railtracker.repository.StationRepository stRepo = mock(com.example.railtracker.repository.StationRepository.class);
+        ConcurrentMapCacheManager cacheManager = new ConcurrentMapCacheManager("train:live");
+
+        LocalDate today = LocalDate.of(2026, 12, 27);
+        LocalTime now = LocalTime.of(12, 0);
+        List<RouteStationDto> stops = List.of(
+                new RouteStationDto("A", "Alpha", 1, LocalTime.of(11, 45), LocalTime.of(11, 46), 1, 1, 1, "STOPPING", true, 18.0, 79.0, 0.0, 60.0),
+                new RouteStationDto("B", "Beta", 2, LocalTime.of(12, 0), LocalTime.of(12, 1), 1, 1, 1, "STOPPING", true, 18.1, 79.1, 15.0, 60.0),
+                new RouteStationDto("C", "Gamma", 3, LocalTime.of(12, 15), LocalTime.of(12, 16), 1, 1, 1, "STOPPING", true, 18.2, 79.2, 30.0, 60.0)
+        );
+        when(trainService.getTrainRoute("12000")).thenReturn(new TrainRouteDto(
+                "12000", "Own Exp", "Express", "A", "C", 30, 31, "DAILY", null, stops
+        ));
+        cacheManager.getCache("train:live").put("12000_current", new TrainLiveStatusDto(
+                "12000", "Own Exp", "AT_STATION", "B", "Beta", "C", "Gamma", 0,
+                18.1, 79.1, 0.0, 0.0, 15.0, "At Beta", LocalDateTime.now(),
+                List.of(new TrainLiveStatusDto.StationStatusDto("B", "Beta", 2, "12:00", "12:01", "12:00", null, 0, "AT_STATION", true, "1"))
+        ));
+        Station sA = mkStation("A", "Alpha", "NSG5");
+        Station sB = mkStation("B", "Beta", "NSG5");
+        List<TrainStation> rows = new java.util.ArrayList<>();
+        for (int i = 0; i < 20; i++) {
+            Train t = mkTrain(String.valueOf(13000 + i), "Cand " + i, "Express", "DAILY");
+            rows.add(mkTs(t, sA, 1, LocalTime.of(11, 50 + (i % 8)), LocalTime.of(11, 51 + (i % 8))));
+            rows.add(mkTs(t, sB, 2, LocalTime.of(12, 5 + (i % 8)), LocalTime.of(12, 6 + (i % 8))));
+        }
+        when(tsRepo.findByStationCodesWithDetails(anyCollection())).thenReturn(rows);
+        when(stationService.getStationLiveBoard(anyString(), eq(4), eq("ALL"))).thenReturn(List.of());
+        when(stRepo.findByStationCodeIn(anyCollection())).thenReturn(List.of());
+        when(trainService.getTrainLiveStatus(anyString())).thenReturn(null);
+
+        TrainCorridorService svc = new TrainCorridorService(trainService, stationService, tsRepo, cacheManager, null, stRepo);
+        assertEquals(18, svc.resolveMaxLiveTrainProbes());
+        svc.setMaxLiveTrainProbes(3);
+        assertEquals(8, svc.resolveMaxLiveTrainProbes());
+        svc.setMaxLiveTrainProbes(50);
+        assertEquals(18, svc.resolveMaxLiveTrainProbes());
+        svc.setMaxLiveTrainProbes(10);
+        assertEquals(10, svc.resolveMaxLiveTrainProbes());
+
+        svc.getTrainCorridor("12000", "B", 4, null, today, now);
+        verify(trainService, times(10)).getTrainLiveStatus(anyString());
+    }
+
     private static Station sS5Stub(RouteStationDto s) {
         return mkStation(s.stationCode(), s.stationName(), "NSG6");
     }

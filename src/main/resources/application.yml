@@ -41,6 +41,8 @@ app:
     api-key: ${RAILRADAR_API_KEY:}
     base-url: ${RAILRADAR_BASE_URL:https://api.railradar.in/v1}
     trust-all-ssl: ${RAILRADAR_TRUST_ALL_SSL:false}
+  corridor:
+    max-probes: ${APP_CORRIDOR_MAX_PROBES:18} # Tunable in Render env vars: 8..18 (e.g. 8, 10, 12, 18)
 
 brevo:
   api-key: ${BREVO_API_KEY:}

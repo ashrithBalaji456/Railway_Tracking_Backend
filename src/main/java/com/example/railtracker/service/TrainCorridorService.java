@@ -48,8 +48,20 @@ public class TrainCorridorService {
     private static final int MIN_BUCKET_TRAINS = 2; // Target >= 2 AHEAD, >= 2 BEHIND, >= 2 OPPOSITE (may be more, never less when available)
     private static final int MAX_EXPANSION_RADIUS = 25; // Hard safety cap per side (~250 km) during DB/cache expansion
     private static final int EXPANSION_STEP_STOPS = 4;
-    private static final int MAX_LIVE_TRAIN_PROBES = 18; // <= 2 boards + <= 18 probes = <= 20 API calls worst-case cold (0 warm)
+    private static final int MIN_CONFIGURABLE_PROBES = 8;
+    private static final int MAX_LIVE_TRAIN_PROBES = 18; // Default/upper cap: <= 2 boards + <= 18 probes = <= 20 API calls cold (0 warm)
     private static final int LIVE_PROBE_THREADS = 12;
+
+    @org.springframework.beans.factory.annotation.Value("${app.corridor.max-probes:18}")
+    private int configuredMaxLiveProbes = MAX_LIVE_TRAIN_PROBES;
+
+    void setMaxLiveTrainProbes(int value) {
+        this.configuredMaxLiveProbes = value;
+    }
+
+    int resolveMaxLiveTrainProbes() {
+        return Math.max(MIN_CONFIGURABLE_PROBES, Math.min(MAX_LIVE_TRAIN_PROBES, configuredMaxLiveProbes));
+    }
     private static final long JUNCTION_TOPOLOGY_TTL_MS = 24L * 60L * 60L * 1000L;
     private static final int MAX_JUNCTION_TOPOLOGY_ENTRIES = 1000;
 
@@ -2413,11 +2425,13 @@ public class TrainCorridorService {
             if (ob < oppBehindCorridor.size()) oppCorridor.add(oppBehindCorridor.get(ob++));
         }
 
-        // Pass 1: Reserve up to 2 AHEAD same-dir + 2 BEHIND same-dir + 2 OPPOSITE (<= 6 of 8 slots)
-        List<ProbeTarget> selected = new ArrayList<>(MAX_LIVE_TRAIN_PROBES);
+        // Pass 1: Reserve up to 2 AHEAD same-dir + 2 BEHIND same-dir + 2 OPPOSITE (<= 6 slots)
+        int maxProbes = resolveMaxLiveTrainProbes();
+        int dedicatedDelayedCap = Math.min(MAX_DEDICATED_DELAYED_PROBES, Math.max(1, maxProbes - 6));
+        List<ProbeTarget> selected = new ArrayList<>(maxProbes);
         Set<String> seen = new HashSet<>();
         int a = 0, b = 0, o = 0;
-        while (selected.size() < MAX_LIVE_TRAIN_PROBES
+        while (selected.size() < maxProbes
                 && (a < Math.min(MIN_BUCKET_TRAINS, aheadSameCorridor.size())
                 || b < Math.min(MIN_BUCKET_TRAINS, behindSameCorridor.size())
                 || o < Math.min(MIN_BUCKET_TRAINS, oppCorridor.size()))) {
@@ -2425,25 +2439,24 @@ public class TrainCorridorService {
                 selected.add(new ProbeTarget(aheadSameCorridor.get(a).num(), aheadSameCorridor.get(a).originDateOrNull()));
             }
             a++;
-            if (selected.size() >= MAX_LIVE_TRAIN_PROBES) break;
+            if (selected.size() >= maxProbes) break;
             if (b < Math.min(MIN_BUCKET_TRAINS, behindSameCorridor.size()) && seen.add(behindSameCorridor.get(b).num())) {
                 selected.add(new ProbeTarget(behindSameCorridor.get(b).num(), behindSameCorridor.get(b).originDateOrNull()));
             }
             b++;
-            if (selected.size() >= MAX_LIVE_TRAIN_PROBES) break;
+            if (selected.size() >= maxProbes) break;
             if (o < Math.min(MIN_BUCKET_TRAINS, oppCorridor.size()) && seen.add(oppCorridor.get(o).num())) {
                 selected.add(new ProbeTarget(oppCorridor.get(o).num(), oppCorridor.get(o).originDateOrNull()));
             }
             o++;
         }
 
-        // Pass 1B: Always reserve 1 dedicated slot (still <= 8 total probes) for the closest un-rescheduled
-        // heavily delayed stopping corridor train (91m..12h overdue) even on busy junctions!
+        // Pass 1B: Reserve dedicated slots (1..5 scaled to maxProbes) for closest >90m..15h overdue stopping trains
         int delayedAdded = 0;
         if (!delayedCorridorFallback.isEmpty()) {
             delayedCorridorFallback.sort(Comparator.comparingInt(ScoredProbe::timeAbsDiff));
             for (ScoredProbe dp : delayedCorridorFallback) {
-                if (selected.size() >= MAX_LIVE_TRAIN_PROBES || delayedAdded >= MAX_DEDICATED_DELAYED_PROBES) break;
+                if (selected.size() >= maxProbes || delayedAdded >= dedicatedDelayedCap) break;
                 if (seen.add(dp.num())) {
                     selected.add(new ProbeTarget(dp.num(), dp.originDateOrNull()));
                     delayedAdded++;
@@ -2451,40 +2464,40 @@ public class TrainCorridorService {
             }
         }
 
-        // Pass 2: Fill remaining probe slots round-robin across extra corridor trains (total still <= MAX_LIVE_TRAIN_PROBES)
-        while (selected.size() < MAX_LIVE_TRAIN_PROBES
+        // Pass 2: Fill remaining probe slots round-robin across extra corridor trains (total still <= maxProbes)
+        while (selected.size() < maxProbes
                 && (a < aheadSameCorridor.size() || b < behindSameCorridor.size() || o < oppCorridor.size())) {
             if (a < aheadSameCorridor.size() && seen.add(aheadSameCorridor.get(a).num())) {
                 selected.add(new ProbeTarget(aheadSameCorridor.get(a).num(), aheadSameCorridor.get(a).originDateOrNull()));
             }
             a++;
-            if (selected.size() >= MAX_LIVE_TRAIN_PROBES) break;
+            if (selected.size() >= maxProbes) break;
             if (b < behindSameCorridor.size() && seen.add(behindSameCorridor.get(b).num())) {
                 selected.add(new ProbeTarget(behindSameCorridor.get(b).num(), behindSameCorridor.get(b).originDateOrNull()));
             }
             b++;
-            if (selected.size() >= MAX_LIVE_TRAIN_PROBES) break;
+            if (selected.size() >= maxProbes) break;
             if (o < oppCorridor.size() && seen.add(oppCorridor.get(o).num())) {
                 selected.add(new ProbeTarget(oppCorridor.get(o).num(), oppCorridor.get(o).originDateOrNull()));
             }
             o++;
         }
         int ao = 0, bo = 0;
-        while (selected.size() < MAX_LIVE_TRAIN_PROBES && (ao < aheadOther.size() || bo < behindOther.size())) {
+        while (selected.size() < maxProbes && (ao < aheadOther.size() || bo < behindOther.size())) {
             if (ao < aheadOther.size() && seen.add(aheadOther.get(ao).num())) {
                 selected.add(new ProbeTarget(aheadOther.get(ao).num(), aheadOther.get(ao).originDateOrNull()));
             }
             ao++;
-            if (selected.size() >= MAX_LIVE_TRAIN_PROBES) break;
+            if (selected.size() >= maxProbes) break;
             if (bo < behindOther.size() && seen.add(behindOther.get(bo).num())) {
                 selected.add(new ProbeTarget(behindOther.get(bo).num(), behindOther.get(bo).originDateOrNull()));
             }
             bo++;
         }
-        // Pass 2C spare-slot lane: add a 2nd un-rescheduled heavily delayed corridor train when slots remain
-        if (selected.size() < MAX_LIVE_TRAIN_PROBES && !delayedCorridorFallback.isEmpty()) {
+        // Pass 2C spare-slot lane: add extra un-rescheduled heavily delayed corridor trains when slots remain
+        if (selected.size() < maxProbes && !delayedCorridorFallback.isEmpty()) {
             for (ScoredProbe dp : delayedCorridorFallback) {
-                if (selected.size() >= MAX_LIVE_TRAIN_PROBES || delayedAdded >= MAX_SPARE_DELAYED_PROBES) break;
+                if (selected.size() >= maxProbes || delayedAdded >= MAX_SPARE_DELAYED_PROBES) break;
                 if (seen.add(dp.num())) {
                     selected.add(new ProbeTarget(dp.num(), dp.originDateOrNull()));
                     delayedAdded++;
